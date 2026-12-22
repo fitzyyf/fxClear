@@ -37,6 +37,8 @@ pub struct GitLargeBlob {
     pub head_path: String,
     pub last_touch_date: String,
     pub commit_refs: u32,
+    #[serde(default)]
+    pub in_remote_tracking_only: bool, // 仅存在于 refs/remotes/* 远程跟踪分支（本地分支已清理）
 }
 
 impl GitLargeBlob {
@@ -251,9 +253,31 @@ where
     F: FnMut(&str),
 {
     let info = inspect_repo(repo_input)?;
-    on_progress("正在枚举所有分支与 Tag 可达的 Git 对象…");
-
-    let rev = run_git(&info.path, &["rev-list", "--objects", "--all"], 60);
+    let local_only_res = {
+        let refs_local = list_local_branch_refs(&info.path);
+        if refs_local.is_empty() {
+            String::new()
+        } else {
+            let mut a: Vec<String> = vec!["rev-list".into(), "--objects".into()];
+            a.extend(refs_local);
+            let ar: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
+            run_git(&info.path, &ar, 45).stdout
+        }
+    };
+    let mut local_shas: HashSet<String> = HashSet::new();
+    for l in local_only_res.lines() {
+        let s = l.split(' ').next().unwrap_or("").trim();
+        if s.len() == 40 { local_shas.insert(s.to_string()); }
+    }
+    on_progress("正在枚举正式分支与 Tag 可达的 Git 对象（忽略回滚备份引用）…");
+    let formal_ref_names = list_formal_refs(&info.path);
+    if formal_ref_names.is_empty() {
+        return Ok((info, Vec::new()));
+    }
+    let mut rev_args: Vec<String> = vec!["rev-list".into(), "--objects".into()];
+    rev_args.extend(formal_ref_names.iter().cloned());
+    let rev_ref: Vec<&str> = rev_args.iter().map(|s| s.as_str()).collect();
+    let rev = run_git(&info.path, &rev_ref, 60);
     if !rev.ok() {
         return Err(format!("git rev-list 失败：{}", rev.stderr.chars().take(200).collect::<String>()));
     }
@@ -383,11 +407,12 @@ where
             head_path,
             last_touch_date: last_touch,
             commit_refs: max_refs.max(1),
+            in_remote_tracking_only: !in_head && !local_shas.is_empty() && !local_shas.contains(&sha),
         });
     }
 
-    // 排序：仍在 HEAD 中的优先展示，其次按大小降序
-    out.sort_by(|a, b| b.in_head.cmp(&a.in_head).then(b.size_bytes.cmp(&a.size_bytes)));
+    // 排序：仍在 HEAD 中的优先，其次本地分支，最后仅远程跟踪分支；同级按大小降序
+    out.sort_by(|a, b| b.in_head.cmp(&a.in_head).then(a.in_remote_tracking_only.cmp(&b.in_remote_tracking_only)).then(b.size_bytes.cmp(&a.size_bytes)));
     on_progress(&format!("扫描完成：找到 {} 个大于阈值的历史大 blob 对象", out.len()));
     Ok((info, out))
 }
@@ -447,6 +472,79 @@ fn write_refs_transaction(repo: &str, instructions: &str) -> Result<(), String> 
     }
 }
 
+
+/// 收集正式引用（本地分支 refs/heads + 正式 tags + 远程跟踪分支 refs/remotes，排除符号引用如 origin/HEAD 以及我们的备份引用）
+pub fn list_formal_refs(repo: &str) -> Vec<String> {
+    let out = run_git(repo, &["for-each-ref", "--format=%(refname)%00%(symref)", "refs/heads", "refs/tags", "refs/remotes"], 15);
+    let mut refs = Vec::new();
+    for line in out.stdout.lines() {
+        let parts: Vec<&str> = line.split('\0').collect();
+        if parts.is_empty() || parts[0].is_empty() { continue; }
+        let name = parts[0];
+        let sym = parts.get(1).copied().unwrap_or("");
+        if !sym.is_empty() { continue; } // 跳过符号引用（fast-import 需单独处理或直接略过）
+        if name.starts_with("refs/tags/fxclear-backup") { continue; }
+        refs.push(name.to_string());
+    }
+    refs
+}
+
+fn list_local_branch_refs(repo: &str) -> Vec<String> {
+    let out = run_git(repo, &["for-each-ref", "--format=%(refname)", "refs/heads"], 15);
+    out.stdout.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// 列出该仓库所有历史遗留的回滚备份引用（包含旧版本产生的 refs/fxclear-backup/* 与 refs/tags/fxclear-backup-*）
+pub fn list_backup_ref_names(repo: &str) -> Vec<String> {
+    let out = run_git(repo, &["for-each-ref", "--format=%(refname)%00%(symref)", "refs/fxclear-backup", "refs/tags"], 15);
+    let mut out_refs = Vec::new();
+    for line in out.stdout.lines() {
+        let parts: Vec<&str> = line.split('\0').collect();
+        if parts.is_empty() || parts[0].is_empty() { continue; }
+        let name = parts[0];
+        let sym = parts.get(1).copied().unwrap_or("");
+        if !sym.is_empty() { continue; }
+        if name.starts_with("refs/fxclear-backup/") || name.starts_with("refs/tags/fxclear-backup") {
+            out_refs.push(name.to_string());
+        }
+    }
+    out_refs
+}
+
+/// 清理仓库中全部备份引用并执行 GC（用于「清理旧备份释放空间」与最终确认 GC，彻底回收所有旧 pack）
+pub fn purge_all_backups_and_gc(repo_path: &str) -> Result<(u64, u64), String> {
+    if !Path::new(repo_path).is_dir() {
+        return Err("仓库目录不存在".into());
+    }
+    let cancel = AtomicBool::new(false);
+    let git_dir = run_git(repo_path, &["rev-parse", "--absolute-git-dir"], 10).stdout.trim().to_string();
+    let size_target = if !git_dir.is_empty() { git_dir } else { format!("{repo_path}/.git") };
+    let before = fsutil::total_size(&size_target, &cancel);
+
+    let backups = list_backup_ref_names(repo_path);
+    if !backups.is_empty() {
+        let mut instr = String::new();
+        for r in &backups {
+            instr.push_str(&format!("delete {r}\n"));
+        }
+        write_refs_transaction(repo_path, &instr)?;
+    }
+
+    // 同时清理我们自己写的 GitBackups JSON 记录中对应此仓库的记录
+    for rec in list_git_backups(Some(repo_path)) {
+        let p = backups_dir().join(format!("{}.json", rec.id));
+        let _ = fs::remove_file(p);
+    }
+
+    let _ = run_git(repo_path, &["reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all"], 60);
+    let gc = run_git(repo_path, &["gc", "--prune=now", "--quiet"], 600);
+    if !gc.ok() {
+        return Err(format!("git gc 执行失败：{}", gc.stderr.chars().take(200).collect::<String>()));
+    }
+    let after = fsutil::total_size(&size_target, &cancel);
+    Ok((before, after))
+}
+
 fn make_backup_refs(info: &GitRepoInfo, reason: &str) -> Result<GitBackupRecord, String> {
     let ts = crate::fsutil::now_timestamp();
     let id = format!("gitbk-{}-{}", ts, std::process::id());
@@ -474,7 +572,7 @@ fn make_backup_refs(info: &GitRepoInfo, reason: &str) -> Result<GitBackupRecord,
         backup_refs.push(bref);
     }
 
-    let backup_tag = format!("refs/tags/fxclear-backup-{ts}");
+    let backup_tag = format!("refs/fxclear-backup/{id}/HEAD-backup-tag");
     let tag_sha_res = run_git(&info.path, &["rev-parse", "HEAD"], 10);
     if tag_sha_res.ok() {
         let hsha = tag_sha_res.stdout.trim();
@@ -496,7 +594,7 @@ fn make_backup_refs(info: &GitRepoInfo, reason: &str) -> Result<GitBackupRecord,
         old_dot_git_bytes: info.dot_git_bytes,
         cleaned_gc_done: false,
         head_branch: info.branch.clone(),
-        backup_tag: backup_tag.strip_prefix("refs/tags/").unwrap_or(&backup_tag).to_string(),
+        backup_tag: "HEAD".to_string(),
     };
     save_backup_record(&rec)?;
     Ok(rec)
@@ -556,29 +654,12 @@ pub fn finalize_git_gc(batch_id: &str) -> Result<(u64, u64), String> {
     if rec.cleaned_gc_done {
         return Err("该批次已执行过 GC".into());
     }
-
-    // 1. 删除所有备份引用（释放原 commit/blob 的可达性）
-    let mut instructions = String::new();
-    for bref in &rec.backup_refs {
-        instructions.push_str(&format!("delete {bref}\n"));
+    if !Path::new(&rec.repo_path).is_dir() {
+        return Err("原 Git 仓库目录已不存在".into());
     }
-    write_refs_transaction(&rec.repo_path, &instructions)?;
-
-    // 2. 过期 reflog 并执行 git gc --prune=now
-    let _ = run_git(&rec.repo_path, &["reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all"], 60);
-    let gc = run_git(&rec.repo_path, &["gc", "--prune=now", "--quiet"], 600);
-    if !gc.ok() {
-        return Err(format!("git gc 执行失败（原对象可能已部分回收）：{}", gc.stderr.chars().take(200).collect::<String>()));
-    }
-
-    let cancel = AtomicBool::new(false);
-    let new_size = fsutil::total_size(&Path::new(&rec.repo_path).join(".git").to_string_lossy(), &cancel);
-
-    let mut updated = rec.clone();
-    updated.cleaned_gc_done = true;
-    let _ = save_backup_record(&updated);
-
-    Ok((rec.old_dot_git_bytes, new_size))
+    // 删除该仓库的全部备份引用（含历史多批次积累的旧备份与旧版污染 tag），确保所有旧 commit/blob 不可达
+    let (before, after) = purge_all_backups_and_gc(&rec.repo_path)?;
+    Ok((before, after))
 }
 
 /// 模式 A：仅从当前 HEAD 移除选中大文件并执行 git commit（不碰历史对象）
@@ -678,6 +759,7 @@ pub fn execute_head_removal(
 pub fn execute_history_rewrite<F>(
     repo_input: &str,
     target_shas: &[String],
+    auto_stash: bool,
     cancel: Arc<AtomicBool>,
     mut on_progress: F,
 ) -> Result<GitCleanResult, String>
@@ -691,14 +773,32 @@ where
     if info.is_bare {
         return Err("当前是 bare 仓库（无工作区），为保护安全暂不支持一键改写".into());
     }
-    if info.is_dirty {
-        return Err(format!(
-            "工作区有 {} 个未提交的改动。重写 Git 历史前必须保证工作区干净——请先执行 git commit 或 git stash 保存你的代码后再试（本工具绝不覆盖未提交代码）。",
-            info.dirty_count
-        ));
-    }
     if let Some(prog) = &info.in_progress {
-        return Err(format!("当前仓库正在执行 {prog}，请先在终端完成或中止该操作后再重写历史。"));
+        return Err(format!("当前仓库正在执行 {prog}，为保护您的操作安全，请先完成或中止该操作后再重写历史。"));
+    }
+
+    // 工作区未提交改动处理：开启 auto_stash 时自动暂存现场，完成后自动恢复（不丢代码）
+    let mut did_stash = false;
+    let mut stash_ref_sha = String::new();
+    if info.is_dirty {
+        if !auto_stash {
+            return Err(format!(
+                "工作区有 {} 个未提交的改动，且未开启「自动暂存保护」。请勾选「自动暂存并恢复未提交改动」后再清理，或在终端手动 commit/stash。",
+                info.dirty_count
+            ));
+        }
+        on_progress(&format!("工作区有 {} 处未提交改动，正在用 git stash 安全暂存保护现场…", info.dirty_count));
+        let st_res = run_git(&info.path, &["stash", "push", "--include-untracked", "-m", "fxClear-auto-stash"], 60);
+        if !st_res.ok() {
+            return Err(format!("自动 git stash 暂存失败（未改动任何提交历史）：{}", st_res.stderr.trim()));
+        }
+        if !st_res.stdout.contains("No local changes to save") {
+            let top_stash = run_git(&info.path, &["rev-parse", "refs/stash"], 10).stdout.trim().to_string();
+            if !top_stash.is_empty() {
+                did_stash = true;
+                stash_ref_sha = top_stash;
+            }
+        }
     }
 
     // 校验目标 SHA 合法性（全小写/大写 hex，长度 40 或 64）
@@ -711,16 +811,23 @@ where
     let target_set: HashSet<String> = target_shas.iter().map(|s| s.to_lowercase()).collect();
 
     on_progress("正在创建可回滚备份引用 (refs/fxclear-backup/…)…");
+    // 注意：备份引用不能包含 stash 引用以外的东西干扰导出；refs/stash 由 refs/ 下非 heads/tags/remotes 自然排除
     let backup = make_backup_refs(&info, "历史清除大 blob 前自动备份")?;
 
+    // 清理之前旧版本遗留的污染性 refs/tags/fxclear-backup-* 标签（已迁移保护到 refs/fxclear-backup/ 下）
+    let legacy_tags = list_backup_ref_names(&info.path);
+    let mut legacy_del = String::new();
+    for t in &legacy_tags {
+        if t.starts_with("refs/tags/fxclear-backup") {
+            legacy_del.push_str(&format!("delete {t}\n"));
+        }
+    }
+    if !legacy_del.is_empty() {
+        let _ = write_refs_transaction(&info.path, &legacy_del);
+    }
+
     // 获取要改写的正式 ref 列表（refs/heads + refs/tags，排除备份 tag）
-    let refs_out = run_git(&info.path, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags"], 15);
-    let formal_refs: Vec<String> = refs_out
-        .stdout
-        .lines()
-        .map(|s| s.trim().to_string())
-        .filter(|r| !r.is_empty() && !r.starts_with("refs/tags/fxclear-backup"))
-        .collect();
+    let formal_refs: Vec<String> = list_formal_refs(&info.path);
     if formal_refs.is_empty() {
         return Err("没有可导出的正式分支或 Tag".into());
     }
@@ -807,10 +914,32 @@ where
         let _ = write_refs_transaction(&info.path, &instr);
     };
 
+    let restore_stash_if_needed = |did_stash: bool, stash_sha: &str| -> Option<String> {
+        if !did_stash { return None; }
+        // 重新应用 stash（不直接 drop，只有 pop/apply 成功才 drop 对应 stash 条目）
+        let chk = run_git(&info.path, &["stash", "list", "--format=%H"], 10);
+        let mut idx_opt: Option<usize> = None;
+        for (i, h) in chk.stdout.lines().enumerate() {
+            if h.trim() == stash_sha { idx_opt = Some(i); break; }
+        }
+        let stash_sel = match idx_opt {
+            Some(i) => format!("stash@{{{i}}}"),
+            None => return Some("原 stash 条目已被移除，无需恢复".into()),
+        };
+        let pop = run_git(&info.path, &["stash", "pop", &stash_sel], 60);
+        if pop.ok() {
+            Some("已自动恢复您之前未提交的代码改动（git stash pop 成功）".into())
+        } else {
+            // 若 pop 冲突，工作区已应用大部分改动且 stash 被保留，提示用户手动 git checkout --theirs / 解决冲突
+            Some(format!("注意：自动恢复未提交改动时遇到少量冲突，您的改动已安全保留在 git stash（可用 git stash list 查看 {} 并手动解决），历史大文件清理本身已完成。", stash_sel))
+        }
+    };
+
     if let Err(e) = filter_res {
         rollback_refs(&backup);
         let _ = run_git(&info.path, &["reset", "--hard", "HEAD"], 60);
-        return Err(format!("历史重写中止（已自动恢复原分支引用）：{e}"));
+        let stash_msg = restore_stash_if_needed(did_stash, &stash_ref_sha);
+        return Err(format!("历史重写中止（已自动恢复原分支引用{stash_extra}）：{e}", stash_extra = if stash_msg.is_some() { "，并已恢复您的未提交改动" } else { "" }));
     }
 
     let exp_ok = export_status.map(|s| s.success()).unwrap_or(false);
@@ -818,17 +947,25 @@ where
     if !exp_ok || !imp_ok {
         rollback_refs(&backup);
         let _ = run_git(&info.path, &["reset", "--hard", "HEAD"], 60);
+        let _ = restore_stash_if_needed(did_stash, &stash_ref_sha);
         let ee = export_err_buf.lock().map(|g| g.clone()).unwrap_or_default();
         let ie = import_err_buf.lock().map(|g| g.clone()).unwrap_or_default();
-        return Err(format!("fast-export 或 fast-import 返回非零状态（已恢复原分支引用）。\nexport: {ee}\nimport: {ie}"));
+        return Err(format!("fast-export 或 fast-import 返回非零状态（已恢复原分支引用并恢复工作区改动）。\nexport: {ee}\nimport: {ie}"));
     }
 
     on_progress("正在同步当前工作区到新历史…");
-    // 工作区同步到新 HEAD（重写前已验证工作区干净，安全）
+    // 工作区同步到新 HEAD
     let reset = run_git(&info.path, &["reset", "--hard", "HEAD"], 120);
     if !reset.ok() {
         rollback_refs(&backup);
+        let _ = restore_stash_if_needed(did_stash, &stash_ref_sha);
         return Err(format!("工作区同步失败（已恢复原分支引用）：{}", reset.stderr));
+    }
+
+    // 恢复自动暂存的未提交代码
+    let mut stash_note = String::new();
+    if let Some(m) = restore_stash_if_needed(did_stash, &stash_ref_sha) {
+        stash_note = format!("\n\n代码现场保护：{m}");
     }
 
     let new_info = inspect_repo(&info.path)?;
@@ -848,7 +985,7 @@ where
             info.commit_count,
             new_info.commit_count,
             backup.id
-        ),
+        ) + &stash_note,
         backup_id: Some(backup.id.clone()),
         dot_git_bytes_before: info.dot_git_bytes,
         dot_git_bytes_after: new_info.dot_git_bytes,

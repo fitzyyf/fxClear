@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use fxcore::git_cleaner::{
     execute_head_removal, execute_history_rewrite, finalize_git_gc, inspect_repo,
-    rollback_git_backup, scan_large_blobs,
+    list_backup_ref_names, rollback_git_backup, scan_large_blobs,
 };
 
 fn run_git(repo: &Path, args: &[&str]) -> String {
@@ -93,7 +93,7 @@ fn history_rewrite_removes_blob_from_objects_and_supports_rollback_and_gc() {
 
     // 1) 验证工作区脏时安全拒绝历史改写！
     fs::write(repo.join("uncommitted.txt"), "dirty work").unwrap();
-    let dirty_err = execute_history_rewrite(&repo_str, std::slice::from_ref(&target_sha), Arc::clone(&cancel), |_| {}).unwrap_err();
+    let dirty_err = execute_history_rewrite(&repo_str, std::slice::from_ref(&target_sha), false, Arc::clone(&cancel), |_| {}).unwrap_err();
     assert!(dirty_err.contains("未提交") || dirty_err.contains("工作区"), "脏工作区必须拒绝改写: {dirty_err}");
     let _ = fs::remove_file(repo.join("uncommitted.txt"));
 
@@ -101,7 +101,7 @@ fn history_rewrite_removes_blob_from_objects_and_supports_rollback_and_gc() {
     let feat_before = run_git(&repo, &["rev-parse", "refs/heads/feature/test"]);
 
     // 2) 执行历史重写
-    let res = execute_history_rewrite(&repo_str, std::slice::from_ref(&target_sha), Arc::clone(&cancel), |_| {}).unwrap();
+    let res = execute_history_rewrite(&repo_str, std::slice::from_ref(&target_sha), false, Arc::clone(&cancel), |_| {}).unwrap();
     assert!(res.can_rollback && res.needs_manual_gc);
     assert!(res.backup_id.is_some());
 
@@ -130,7 +130,7 @@ fn history_rewrite_removes_blob_from_objects_and_supports_rollback_and_gc() {
     assert_eq!(run_git(&repo, &["rev-parse", "v1.0"]), run_git(&repo, &["rev-parse", "v1.0^{commit}"]), "tag 依然有效");
 
     // 4) 再重写一次并做最终 GC 真正物理释放空间
-    let res2 = execute_history_rewrite(&repo_str, std::slice::from_ref(&target_sha), Arc::clone(&cancel), |_| {}).unwrap();
+    let res2 = execute_history_rewrite(&repo_str, std::slice::from_ref(&target_sha), false, Arc::clone(&cancel), |_| {}).unwrap();
     let bid2 = res2.backup_id.unwrap();
     let size_before = fxcore::fsutil::total_size(&repo.join(".git").to_string_lossy(), &AtomicBool::new(false));
     let (rep_old, size_after) = finalize_git_gc(&bid2).expect("finalize gc ok");
@@ -181,4 +181,91 @@ fn head_removal_commits_only_target_paths() {
     assert!(fs::read_to_string(repo.join("README.md")).unwrap().contains("user's unstaged edit"));
 
     fs::remove_dir_all(&repo).unwrap();
+}
+
+
+#[test]
+fn backup_refs_never_resurface_in_rescan_and_gc_purges_all() {
+    let repo = make_test_repo("resurface");
+    let repo_str = repo.to_string_lossy().to_string();
+    // 造一个模拟远程跟踪分支 refs/remotes/origin/main 指向旧 commit
+    let orig_main = run_git(&repo, &["rev-parse", "HEAD"]);
+    run_git(&repo, &["update-ref", "refs/remotes/origin/main", &orig_main]);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (_, blobs) = scan_large_blobs(&repo_str, 10 * 1024 * 1024, Arc::clone(&cancel), |_| {}).unwrap();
+    assert_eq!(blobs.len(), 1, "初始应有 1 个大 blob");
+    let sha = blobs[0].sha.clone();
+
+    // 第一次重写（不传 auto_stash，干净工作区）
+    let r1 = execute_history_rewrite(&repo_str, std::slice::from_ref(&sha), true, Arc::clone(&cancel), |_| {}).unwrap();
+    assert!(r1.backup_id.is_some());
+
+    // 关键验证：不执行 GC、保留备份引用的情况下立即重扫——正式分支视图应该已经看不到该大 blob 了！
+    let (_, after1) = scan_large_blobs(&repo_str, 10 * 1024 * 1024, Arc::clone(&cancel), |_| {}).unwrap();
+    assert!(after1.iter().all(|b| b.sha != sha), "重扫时不应再从备份引用或 origin 跟踪引用里扫出刚清掉的大 blob！实际: {:?}", after1.iter().map(|b| &b.sha).collect::<Vec<_>>());
+
+    // 再提交一个新的大文件并重写一次，产生第 2 批备份引用（模拟用户多次清理）
+    fxcore::fsutil::total_size(&repo_str, &AtomicBool::new(false));
+    let mut data = vec![1u8; 12 * 1024 * 1024];
+    for (i, b) in data.iter_mut().enumerate() { *b = ((i * 31 + i / 7) % 251) as u8; }
+    // 用不可压缩数据确保 pack 后也大
+    for b in &mut data { *b = rand_byte(*b as usize); }
+    fn rand_byte(x: usize) -> u8 { ((x.wrapping_mul(2654435761) >> 13) & 0xFF) as u8 }
+    std::fs::write(repo.join("second-big.bin"), &data).unwrap();
+    run_git(&repo, &["add", "second-big.bin"]);
+    run_git(&repo, &["commit", "-qm", "add second big"]);
+    let (_, blobs2) = scan_large_blobs(&repo_str, 10 * 1024 * 1024, Arc::clone(&cancel), |_| {}).unwrap();
+    let second_sha = blobs2.iter().find(|b| b.primary_path == "second-big.bin").expect("应有第二个大文件").sha.clone();
+    execute_history_rewrite(&repo_str, std::slice::from_ref(&second_sha), true, Arc::clone(&cancel), |_| {}).unwrap();
+
+    // 仓库现在有多批 refs/fxclear-backup 引用
+    let bk_refs = list_backup_ref_names(&repo_str);
+    assert!(bk_refs.len() >= 6, "应有多个批次的备份引用，实际 {}: {:?}", bk_refs.len(), bk_refs);
+    assert!(bk_refs.iter().all(|r| !r.starts_with("refs/tags/fxclear-backup")), "新版不应再往 refs/tags/ 写备份 tag");
+
+    // 使用最新一批的 backup_id 执行最终 GC —— 必须把所有批次备份引用全清掉，让两个大 blob 都物理消失！
+    let bks = fxcore::git_cleaner::list_git_backups(Some(&repo_str));
+    let latest_bid = bks.first().expect("有备份记录").id.clone();
+    let (before_sz, after_sz) = finalize_git_gc(&latest_bid).unwrap();
+    assert!(list_backup_ref_names(&repo_str).is_empty(), "GC 后所有备份引用必须清空");
+    assert!(after_sz * 2 < before_sz, ".git 应大幅缩小: before={} after={}", before_sz, after_sz);
+    assert!(!std::process::Command::new("/usr/bin/git").arg("-C").arg(&repo).arg("cat-file").arg("-e").arg(&sha).output().unwrap().status.success());
+    assert!(!std::process::Command::new("/usr/bin/git").arg("-C").arg(&repo).arg("cat-file").arg("-e").arg(&second_sha).output().unwrap().status.success());
+    assert!(std::process::Command::new("/usr/bin/git").arg("-C").arg(&repo).arg("fsck").output().unwrap().status.success(), "git fsck 必须健康");
+
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn dirty_worktree_auto_stash_preserves_user_code() {
+    let repo = make_test_repo("autostash");
+    let repo_str = repo.to_string_lossy().to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (_, blobs) = scan_large_blobs(&repo_str, 10 * 1024 * 1024, Arc::clone(&cancel), |_| {}).unwrap();
+    let sha = blobs[0].sha.clone();
+
+    // 1) auto_stash=false 时脏工作区拒绝执行
+    std::fs::write(repo.join("README.md"), "# 用户正在修改但未提交的代码\nnew line\n").unwrap();
+    std::fs::write(repo.join("untracked-note.txt"), "临时未跟踪笔记内容").unwrap();
+    let err = execute_history_rewrite(&repo_str, std::slice::from_ref(&sha), false, Arc::clone(&cancel), |_| {}).unwrap_err();
+    assert!(err.contains("未提交"), "未开自动暂存必须拒绝: {err}");
+
+    // 2) auto_stash=true 时自动保护现场完成清理并恢复原未提交修改与未跟踪文件！
+    let res = execute_history_rewrite(&repo_str, std::slice::from_ref(&sha), true, Arc::clone(&cancel), |_| {}).expect("auto_stash 应成功");
+    assert!(res.summary_message.contains("git stash pop 成功"), "结果应说明自动恢复了代码现场: {}", res.summary_message);
+
+    let readme_after = std::fs::read_to_string(repo.join("README.md")).unwrap();
+    assert!(readme_after.contains("用户正在修改但未提交的代码"), "未提交的 README 修改必须原样恢复！");
+    assert!(std::fs::read_to_string(repo.join("untracked-note.txt")).unwrap() == "临时未跟踪笔记内容", "未跟踪新文件也必须恢复！");
+
+    // 确认 stash 已干净 pop 不残留
+    let stashes = run_git(&repo, &["stash", "list"]);
+    assert!(stashes.trim().is_empty(), "恢复后不应残留多余的 stash 条目: {stashes}");
+
+    // 大 blob 确实不在正式历史中了
+    let (_, after) = scan_large_blobs(&repo_str, 10 * 1024 * 1024, Arc::clone(&cancel), |_| {}).unwrap();
+    assert!(after.iter().all(|b| b.sha != sha));
+
+    std::fs::remove_dir_all(&repo).unwrap();
 }

@@ -34,6 +34,10 @@ fn run(args: &[String]) -> i32 {
         return 0;
     }
     match args[0].as_str() {
+        "version" | "--version" | "-V" => {
+            println!("fxclear (澄净) v{}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         "help" | "--help" | "-h" => {
             render::print_help();
             0
@@ -572,7 +576,7 @@ fn cmd_git_blobs(args: &[String]) -> i32 {
             None => blobs.iter().map(|b| b.sha.clone()).collect(),
         };
         if !confirm_or_refuse(has_flag(args, "--yes")) { return 1; }
-        match fxcore::git_cleaner::execute_history_rewrite(&info.path, &shas, cancel, |s| eprintln!("[改写] {s}")) {
+        match fxcore::git_cleaner::execute_history_rewrite(&info.path, &shas, !has_flag(args, "no-stash"), cancel, |s| eprintln!("[改写] {s}")) {
             Ok(r) => {
                 println!("\n{}", r.summary_message);
                 if let Some(bid) = r.backup_id {

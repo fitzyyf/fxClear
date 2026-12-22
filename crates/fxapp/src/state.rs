@@ -140,7 +140,6 @@ pub struct FxClearApp {
     pub port_only_listen: bool,
     pub port_listen_tab: usize,
     pub port_only_lan: bool,
-    pub confirm_port_kill: Option<(i32, bool, String)>,
     pub excavate_kw: String,
     pub excavating: bool,
     pub excavate_stage: String,
@@ -185,7 +184,6 @@ pub struct FxClearApp {
     pub git_pending_confirm_shas: HashSet<String>,
     pub theme_applied_key: String,
     pub port_map_selected: String,
-    pub port_map_hover_idx: Option<usize>,
     pub launch_items: Vec<LaunchItem>,
     pub launch_loading: bool,
     pub launch_started: bool,
@@ -231,6 +229,18 @@ pub struct FxClearApp {
     pub fda_poll_last: Option<std::time::Instant>,
     pub confirm_reset_fda: bool,
     pub confirm_clear_history: bool,
+    pub git_auto_stash: bool,
+    pub git_legacy_backup_refs: usize,
+    pub port_only_external: bool,
+    pub port_flow_only: bool,
+    pub last_port_rates: std::collections::HashMap<i32, (f64, f64)>,
+    pub update_checking: bool,
+    pub update_info: Option<fxcore::self_update::RemoteRelease>,
+    pub update_msg: String,
+    pub update_running: bool,
+    pub update_logs: Vec<String>,
+    pub update_ready_tag: String,
+    pub confirm_purge_legacy_backups: bool,
 }
 
 impl FxClearApp {
@@ -346,7 +356,6 @@ impl FxClearApp {
             port_only_listen: true,
             port_listen_tab: 1,
             port_only_lan: false,
-            confirm_port_kill: None,
             excavate_kw: String::new(),
             excavating: false,
             excavate_stage: String::new(),
@@ -390,7 +399,6 @@ impl FxClearApp {
             git_pending_confirm_shas: HashSet::new(),
             theme_applied_key: String::new(),
             port_map_selected: String::new(),
-            port_map_hover_idx: None,
             launch_items: Vec::new(),
             launch_loading: false,
             launch_started: false,
@@ -434,6 +442,18 @@ impl FxClearApp {
             fda_poll_last: None,
             confirm_reset_fda: false,
             confirm_clear_history: false,
+            git_auto_stash: true,
+            git_legacy_backup_refs: 0,
+            port_only_external: false,
+            port_flow_only: false,
+            last_port_rates: std::collections::HashMap::new(),
+            update_checking: false,
+            update_info: None,
+            update_msg: String::new(),
+            update_running: false,
+            update_logs: Vec::new(),
+            update_ready_tag: String::new(),
+            confirm_purge_legacy_backups: false,
         }
     }
 
@@ -790,11 +810,7 @@ impl FxClearApp {
                 self.procs_loading = false;
                 self.procs = list;
             }
-            WorkerMsg::PortsLoaded(list) => {
-                self.ports_loading = false;
-                self.ports = list;
-            }
-            WorkerMsg::ExcavateStage(stage) => {
+                        WorkerMsg::ExcavateStage(stage) => {
                 self.excavate_stage = stage;
             }
             WorkerMsg::ExcavateDone { keyword, items } => {
@@ -823,7 +839,9 @@ impl FxClearApp {
                         self.git_error.clear();
                         self.git_path_input = info.path.clone();
                         self.git_repo = Some(info);
-                        self.git_backups = fxcore::git_cleaner::list_git_backups(Some(&self.git_repo.as_ref().unwrap().path));
+                        let rp = self.git_repo.as_ref().unwrap().path.clone();
+                        self.git_backups = fxcore::git_cleaner::list_git_backups(Some(&rp));
+                        self.git_legacy_backup_refs = fxcore::git_cleaner::list_backup_ref_names(&rp).len();
                     }
                     Err(e) => {
                         self.git_error = e;
@@ -843,7 +861,9 @@ impl FxClearApp {
                         self.git_repo = Some(info);
                         self.git_checked = blobs.iter().map(|b| b.sha.clone()).collect();
                         self.git_blobs = blobs;
-                        self.git_backups = fxcore::git_cleaner::list_git_backups(Some(&self.git_repo.as_ref().unwrap().path));
+                        let rp = self.git_repo.as_ref().unwrap().path.clone();
+                        self.git_backups = fxcore::git_cleaner::list_git_backups(Some(&rp));
+                        self.git_legacy_backup_refs = fxcore::git_cleaner::list_backup_ref_names(&rp).len();
                     }
                     Err(e) => {
                         if !e.contains("取消") {
@@ -962,6 +982,42 @@ impl FxClearApp {
             WorkerMsg::SystemFontsLoaded(list) => {
                 self.system_fonts_loading = false;
                 self.system_fonts = list;
+            }
+            WorkerMsg::PortsLoadedWithRates(list, rates) => {
+                self.ports_loading = false;
+                self.last_port_rates = rates;
+                self.ports = list;
+            }
+            WorkerMsg::UpdateCheckResult(res) => {
+                self.update_checking = false;
+                match res {
+                    Ok(rel) => {
+                        let newer = rel.is_newer_than_current();
+                        self.update_msg = if newer {
+                            format!("发现新版本 {}（当前 v{}）", rel.tag_name, fxcore::self_update::CURRENT_VERSION)
+                        } else {
+                            format!("当前已是最新版本（v{}，远端最新 {}）", fxcore::self_update::CURRENT_VERSION, rel.tag_name)
+                        };
+                        self.update_info = Some(rel);
+                    }
+                    Err(e) => {
+                        self.update_msg = format!("检查更新失败：{e}");
+                    }
+                }
+            }
+            WorkerMsg::UpdateProgressLog(line) => {
+                self.update_logs.push(line);
+                if self.update_logs.len() > 80 { self.update_logs.remove(0); }
+            }
+            WorkerMsg::UpdateUpgradeDone { ok, message, tag } => {
+                self.update_running = false;
+                self.update_msg = message.clone();
+                if ok {
+                    self.update_ready_tag = tag;
+                    self.toasts.push(("软件升级成功，点击重启立即生效".into(), 0));
+                } else {
+                    self.toasts.push((format!("升级未完成：{}", message.chars().take(40).collect::<String>()), 2));
+                }
             }
             WorkerMsg::VaultTaskDone { label, mode, toast_msg, report } => {
                 self.vault_task_running = false;

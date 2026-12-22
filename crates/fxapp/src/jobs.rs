@@ -180,8 +180,29 @@ impl FxClearApp {
         let listen_only = self.port_only_listen;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let list = fxcore::port_mgr::list_ports(listen_only);
-            let _ = tx.send(WorkerMsg::PortsLoaded(list));
+            // 用轻量 nettop -n（无 DNS 反查）获取两次采样差分算出每个进程的实时流量速率
+            let run_once = || fxcore::fsutil::run_process("/usr/bin/nettop", &["-P", "-x", "-n", "-J", "bytes_in,bytes_out", "-l", "1"], 6);
+            let s1 = run_once();
+            let m1 = fxcore::network_flow::parse_nettop_cumulative(&s1.stdout);
+            let t1 = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            let s2 = run_once();
+            let m2 = fxcore::network_flow::parse_nettop_cumulative(&s2.stdout);
+            let dt = t1.elapsed().as_secs_f64().max(0.3);
+            let mut rates: HashMap<i32, (f64, f64)> = HashMap::new();
+            if s1.ok() || !m1.is_empty() {
+                for (pid, (in2, out2)) in &m2 {
+                    if let Some((in1, out1)) = m1.get(pid) {
+                        let rx = in2.saturating_sub(*in1) as f64 / dt;
+                        let tx_b = out2.saturating_sub(*out1) as f64 / dt;
+                        if rx > 0.0 || tx_b > 0.0 {
+                            rates.insert(*pid, (rx, tx_b));
+                        }
+                    }
+                }
+            }
+            let list = fxcore::port_mgr::list_ports_with_rates(listen_only, &rates);
+            let _ = tx.send(WorkerMsg::PortsLoadedWithRates(list, rates));
             waker.wake();
         });
     }
@@ -366,10 +387,11 @@ impl FxClearApp {
         let cancel = self.git_clean_cancel.clone();
         let tx = self.tx.clone();
 
-        let mode_idx = self.git_mode_idx;
         let del_disk = self.git_del_disk;
         let add_ig = self.git_add_ignore;
 
+        let mode_idx = self.git_mode_idx;
+        let app_auto_stash = self.git_auto_stash;
         std::thread::spawn(move || {
             let result = if mode_idx == 1 {
                 fxcore::git_cleaner::execute_head_removal(&repo.path, &chosen, del_disk, add_ig, cancel)
@@ -377,7 +399,8 @@ impl FxClearApp {
                 let shas: Vec<String> = chosen.iter().map(|b| b.sha.clone()).collect();
                 let tx_s = tx.clone();
                 let w_s = waker.clone();
-                fxcore::git_cleaner::execute_history_rewrite(&repo.path, &shas, cancel, move |stage| {
+                let auto_stash = app_auto_stash;
+                fxcore::git_cleaner::execute_history_rewrite(&repo.path, &shas, auto_stash, cancel, move |stage| {
                     let _ = tx_s.send(WorkerMsg::GitCleanStage(stage.to_string()));
                     w_s.wake();
                 })
@@ -498,6 +521,79 @@ impl FxClearApp {
         std::thread::spawn(move || {
             let r = fxcore::launch_tweaks::set_gatekeeper_allow_anywhere(allow);
             let _ = tx.send(WorkerMsg::TweakActionDone(r));
+            waker.wake();
+        });
+    }
+}
+
+
+impl FxClearApp {
+    pub fn start_purge_old_git_backups(&mut self) {
+        if self.git_action_running { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        let Some(repo) = self.git_repo.clone() else { return };
+        self.git_action_running = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            match fxcore::git_cleaner::purge_all_backups_and_gc(&repo.path) {
+                Ok((old_sz, new_sz)) => {
+                    let freed = old_sz.saturating_sub(new_sz);
+                    let msg = format!("已清理全部历史备份引用并执行 git gc。.git 从 {} 缩小到 {}（释放 {}）", fxcore::models::format_bytes(old_sz), fxcore::models::format_bytes(new_sz), fxcore::models::format_bytes(freed));
+                    let _ = tx.send(WorkerMsg::GitFinalActionDone { title: "旧备份清理完成".into(), message: msg, ok: true, dot_before: old_sz, dot_after: new_sz });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::GitFinalActionDone { title: "旧备份清理失败".into(), message: e, ok: false, dot_before: 0, dot_after: 0 });
+                }
+            }
+            waker.wake();
+        });
+    }
+}
+
+
+impl FxClearApp {
+    pub fn start_check_self_update(&mut self) {
+        if self.update_checking { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.update_checking = true;
+        self.update_msg = "正在连接 GitHub 检查最新版本…".into();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = fxcore::self_update::fetch_latest_release();
+            let _ = tx.send(WorkerMsg::UpdateCheckResult(r));
+            waker.wake();
+        });
+    }
+
+    pub fn start_do_self_upgrade(&mut self, use_git_incremental: bool) {
+        if self.update_running { return; }
+        let Some(rel) = self.update_info.clone() else { return };
+        let Some(waker) = self.waker.clone() else { return };
+        self.update_running = true;
+        self.update_logs.clear();
+        let tag = rel.tag_name.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let tx_log = tx.clone();
+            let w_log = waker.clone();
+            let log_cb = move |msg: &str| {
+                let _ = tx_log.send(WorkerMsg::UpdateProgressLog(msg.to_string()));
+                w_log.wake();
+            };
+            let cancel = AtomicBool::new(false);
+            let res = if use_git_incremental {
+                fxcore::self_update::run_git_incremental_upgrade(&rel.tag_name, &cancel, log_cb)
+            } else {
+                fxcore::self_update::run_release_package_upgrade(&rel, &cancel, log_cb)
+            };
+            match res {
+                Ok(msg) => {
+                    let _ = tx.send(WorkerMsg::UpdateUpgradeDone { ok: true, message: msg, tag });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::UpdateUpgradeDone { ok: false, message: e, tag: String::new() });
+                }
+            }
             waker.wake();
         });
     }

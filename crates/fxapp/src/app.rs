@@ -21,7 +21,7 @@ impl FxClearApp {
             });
 
 
-            ui.text("fxClear · 深度清理").text_sm().muted().mx(8).mb(6);
+            ui.text(format!("fxClear v{}", fxcore::self_update::CURRENT_VERSION)).text_sm().muted().mx(8).mb(6);
             ui.sidebar_label("清理与开发");
             ui.sidebar_item(&mut self.page, 0usize, "应用卸载").icon(IconName::Layers);
             let brew_up_n = self.updates.iter().filter(|u| u.upgradable_via_brew()).count();
@@ -69,7 +69,11 @@ impl FxClearApp {
 
             ui.sidebar_label("配置");
             ui.sidebar_item(&mut self.page, 6usize, "清理记录").icon(IconName::History);
-            ui.sidebar_item(&mut self.page, 7usize, "设置").icon(IconName::Settings);
+            if self.update_info.as_ref().map(|r| r.is_newer_than_current()).unwrap_or(false) {
+                ui.sidebar_item(&mut self.page, 7usize, "设置 · 有新版").icon(IconName::Settings);
+            } else {
+                ui.sidebar_item(&mut self.page, 7usize, "设置").icon(IconName::Settings);
+            }
         });
     }
 
@@ -225,6 +229,9 @@ impl cpui::App for FxClearApp {
         }
         if self.page == 5 && !self.orphan_started {
             self.start_orphan_scan();
+        }
+        if self.page == 7 && !self.update_checking && self.update_info.is_none() && self.update_msg.is_empty() {
+            self.start_check_self_update();
         }
         if self.page == 1 && !self.updates_loaded && !self.updates_checking {
             // 首次进入更新页自动触发一次检查

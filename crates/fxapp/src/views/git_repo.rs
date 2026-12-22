@@ -109,9 +109,42 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 if let Some(prog) = &r.in_progress {
                     ui.text(format!("注意：{prog}。历史重写已禁用，请先解决后重试。")).text_sm();
                 } else if r.is_dirty {
-                    ui.text(format!("工作区有 {} 处未提交改动：「仅当前提交」仍可用；「重写历史」会先要求工作区干净以保护你的代码。", r.dirty_count)).text_sm().muted();
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text(format!("工作区有 {} 处未提交改动：开启下方保护后清理时会自动 git stash 暂存现场，清理完自动恢复，不丢失你的代码。", r.dirty_count)).text_sm().font_medium();
+                        ui.checkbox(&mut app.git_auto_stash, "自动暂存并恢复未提交改动（推荐开启，用 git stash 保护现场）");
+                    });
                 }
             });
+        }
+
+        // 历史遗留旧备份引用提醒（用户之前清理过但残留旧备份引用导致大文件被重扫/占体积的场景）
+        if app.git_legacy_backup_refs > 0 {
+            ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.text(format!("检测到 {} 个历史回滚备份引用正在保留旧 Git 对象", app.git_legacy_backup_refs)).font_semibold().text_sm();
+                    if ui.button("清理全部旧备份并立即 GC 瘦身").small().primary().disabled(app.git_action_running || app.git_cleaning).clicked() {
+                        app.confirm_purge_legacy_backups = true;
+                    }
+                });
+                ui.text("说明：每次历史清理时工具都会自动留一份备份引用以防您想反悔。在备份引用未被清理前，旧对象一直留在 .git 里无法被 GC 回收。若您确认近期改写的代码没有问题，点上方按钮清除所有历史备份引用并执行 GC，即可立即释放空间（清理后仅保留当前最新代码历史，不可再回滚到更早的历史版本）。").text_sm().muted().w_fill();
+            });
+            if app.confirm_purge_legacy_backups && !ui.is_dialog_open("fxclear_purge_legacy_bk") {
+                ui.open_dialog("fxclear_purge_legacy_bk");
+            }
+            if app.confirm_purge_legacy_backups {
+                if ui.alert_dialog("fxclear_purge_legacy_bk", "确认清理该仓库的全部历史备份并 GC？")
+                    .description("将删除该仓库内所有 refs/fxclear-backup/ 备份引用并执行 git gc --prune=now 回收旧 pack 文件，.git 体积会立即真实缩小。当前工作区的代码文件与最新分支提交完全不变，只是无法再通过备份回滚到之前的旧历史。确认继续？")
+                    .cancel("再想想")
+                    .confirm("清理备份并释放空间")
+                    .confirmed()
+                {
+                    app.confirm_purge_legacy_backups = false;
+                    app.start_purge_old_git_backups();
+                }
+            }
+            if ui.dialog_dismissed("fxclear_purge_legacy_bk") {
+                app.confirm_purge_legacy_backups = false;
+            }
         }
 
         // 最近一次清理结果与「回滚 / GC」操作面板（核心安全闭环）
@@ -177,13 +210,15 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                             ui.text(format!("{}", p_display)).font_medium().w_fill().truncate();
                             if in_head {
                                 ui.badge("最新代码仍引用").warning();
+                            } else if b.in_remote_tracking_only {
+                                ui.badge("仅 origin 跟踪引用残留");
                             } else {
                                 ui.badge("仅历史残留").success();
                             }
                             ui.text(format_bytes(sz)).font_bold().mono().w(92).text_align(cpui::Align::End);
                         });
                         ui.row().w_fill().pl(28).children(|ui| {
-                            ui.text(format!("blob {sha_short} · 最后引用 {dt} · {extra_paths}")).text_sm().muted().mono().truncate();
+                            ui.text(format!("blob {sha_short} · 最后引用 {dt} · 历史改动约 {} 次 · {extra_paths}", b.commit_refs)).text_sm().muted().mono().truncate();
                         });
                     });
                     hairline(ui);
@@ -216,40 +251,35 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     // ===== 4. 基础地梁 =====
     foundation_beam(ui, |ui| {
         let chosen_count = app.git_blobs.iter().filter(|b| app.git_checked.contains(&b.sha)).count();
-        ui.column().w_fill().gap(4).children(|ui| {
+        ui.column().w_fill().gap(3).children(|ui| {
             ui.text(format!("已选 {} 个 blob 对象", chosen_count)).font_semibold();
-            let desc = if app.git_mode_idx == 1 {
+            let status_reason = if chosen_count == 0 {
+                "请先在上方列表勾选至少 1 个大文件（默认已全部勾选，可点「全选」）"
+            } else if app.git_scanning {
+                "正在后台扫描仓库，请稍候…"
+            } else if app.git_action_running {
+                "正在执行 Git 后台操作…"
+            } else if app.git_mode_idx == 1 {
                 "模式 A：仅当前版本 git rm + commit（不动历史 blob，.git 体积不变）"
+            } else if app.git_auto_stash {
+                "模式 B：重写历史剔除对象；若有未提交改动会自动 stash 保护并恢复"
             } else {
-                "模式 B：重写全部分支历史剔除对象 + 自动备份可回滚（确认后再 GC 释放硬盘）"
+                "模式 B：重写历史（已关闭自动暂存，要求工作区干净）"
             };
-            ui.text(desc).text_sm().muted();
+            ui.text(status_reason).text_sm().muted();
         });
 
         let mut m = app.git_mode_idx;
         ui.tabs(&mut m, &[(0usize, "重写历史清除对象"), (1, "仅当前版本提交")]);
-        if m != app.git_mode_idx {
-            app.git_mode_idx = m;
+        if m != app.git_mode_idx { app.git_mode_idx = m; }
+
+        if app.git_mode_idx == 0 {
+            ui.checkbox(&mut app.git_auto_stash, "自动保护未提交改动");
         }
 
         if ui.button("执行大文件清理…").danger().disabled(chosen_count == 0 || app.git_cleaning || app.git_scanning || app.git_action_running).clicked() {
-            // 先弹自定义确认或走确认弹窗（构造说明文本）
-            let mode_desc = if app.git_mode_idx == 1 {
-                "【模式 A】仅当前版本删除并 git commit：".to_string()
-            } else {
-                "【模式 B】重写所有分支历史清除 blob 对象（非 git rm 的简单提交，而是真正让历史不再引用这些 blob）：".to_string()
-            };
-            let warn = if app.git_mode_idx == 1 {
-                Some(format!("{mode_desc}将执行 git rm 并提交一条 commit，不改写历史，.git 体积不会变小。清理后请自行决定何时 git push（本工具绝不自动 push）。"))
-            } else {
-                Some(format!("{mode_desc}\n1. 前提：工作区必须无未提交改动、无进行中的 merge/rebase（不满足会自动安全拒绝）。\n2. 自动在 refs/fxclear-backup/ 保存所有分支与 Tag 原 SHA 备份。\n3. 用 git fast-export / fast-import 按 blob SHA 精确剔除并重写分支引用。\n4. 改完不立即 GC：先给你「一键回滚恢复原历史」和「确认无误后 GC 释放空间」两个选择！\n注意：若仓库有远程协作者，历史 SHA 会改变，推送时需要 force push（请自行评估）。"))
-            };
-            let est: u64 = app.git_blobs.iter().filter(|b| app.git_checked.contains(&b.sha)).map(|b| b.size_bytes).sum();
             app.git_pending_confirm_shas = app.git_checked.clone();
-            // 借用全局 pending_exec 的框架承载一个自定义信号？更清晰：直接打开自定义 git 确认弹窗
             app.git_show_confirm = true;
-            let _ = est;
-            let _ = warn;
         }
     });
 
@@ -299,7 +329,11 @@ fn draw_git_confirm_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     ui.text("· 历史清理原理：用 git fast-export / fast-import 按 blob SHA 精确剔除历史树中的对象并重写所有分支引用（commit SHA 会变）。").text_sm().w_fill();
                     ui.text("· 安全兜底：自动创建 refs/fxclear-backup 备份引用。改完不立即物理删除，你可以先「一键回滚」，确认没问题后再执行 GC 释放磁盘空间。").text_sm().w_fill();
                     if repo_dirty {
-                        ui.text("· 注意：当前工作区有未提交改动！为保护你的代码，执行时会被安全拦截（请先提交或 stash）。").text_sm().font_medium().w_fill();
+                        if app.git_auto_stash {
+                            ui.text("· 未提交改动保护：已开启自动 git stash，会先暂存您的未提交代码（含未跟踪新文件），清理完成后自动恢复。").text_sm().font_medium().w_fill();
+                        } else {
+                            ui.text("· 注意：当前工作区有未提交改动，且未开启自动暂存保护，执行将被拦截！请先开启底部「自动保护未提交改动」或手动 commit。").text_sm().font_medium().w_fill();
+                        }
                     } else {
                         ui.text("· 已检查工作区状态：当前干净，允许安全改写。").text_sm().muted().w_fill();
                     }

@@ -17,8 +17,8 @@ const ACCENTS: [(&str, u32); 8] = [
 pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     
 
-    top_beam(ui, "", "主题外观与字体", "", |ui| {
-        ui.text("主题与字号实时生效").text_sm().muted();
+    top_beam(ui, "", "设置", "", |ui| {
+        ui.text(format!("当前版本 v{}", fxcore::self_update::CURRENT_VERSION)).text_sm().muted().mono();
     });
 
     bay_container(ui, |ui| {
@@ -206,6 +206,68 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 ui.text("字体实时预览：Mac 深度卸载与开发清理 · 历史大文件清理 49.0 MB · 版本 v0.2.0").text_sm().w_fill();
                 ui.text("A b c X Y Z 0 1 2 3 —— 钢筋混凝土结构 · 荷载传递 · Blob 对象树").text_sm().mono().muted().w_fill();
             });
+        });
+
+        // ===== 版本与增量升级卡 =====
+        ui.column().w_fill().bordered().rounded(6).p(16).gap(10).children(|ui| {
+            ui.row().w_fill().justify_between().items_center().children(|ui| {
+                ui.text("版本与软件升级").font_bold().text_size(15);
+                ui.text(format!("当前版本：v{}", fxcore::self_update::CURRENT_VERSION)).font_semibold().text_sm().mono();
+            });
+
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if ui.button("检查新版本").small().outline().disabled(app.update_checking || app.update_running).clicked() {
+                    app.start_check_self_update();
+                }
+                if app.update_checking {
+                    ui.spinner();
+                }
+                ui.text(&app.update_msg).text_sm().muted().w_fill();
+            });
+
+            if let Some(rel) = app.update_info.clone() {
+                if rel.is_newer_than_current() {
+                    ui.column().w_fill().bg_muted().rounded(6).p(10).gap(6).children(|ui| {
+                        ui.text(format!("新版本 {} 可用 · 发布于 {}", rel.tag_name, rel.published_at.chars().take(10).collect::<String>())).font_semibold().text_sm();
+                        let notes: String = rel.body.chars().take(360).collect();
+                        if !notes.trim().is_empty() {
+                            ui.text(notes).text_sm().muted().line_clamp(5).w_fill();
+                        }
+                        ui.text("两种升级方式：").text_sm().font_medium();
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            if ui.button("方式一：Git 增量升级（推荐本机）").small().primary().disabled(app.update_running).tooltip("只 git fetch 拉取代码差异（几十~几百 KB），本地增量编译替换二进制。需要本机装有 Rust（您已安装）").clicked() {
+                                app.start_do_self_upgrade(true);
+                            }
+                            if ui.button("方式二：下载 Release 安装包升级").small().outline().disabled(app.update_running).tooltip("直接从 GitHub Release 下载最新打包好的 .app 压缩包并替换（约 12MB，无需 Rust 编译环境）").clicked() {
+                                app.start_do_self_upgrade(false);
+                            }
+                        });
+                        ui.text("增量升级在独立的缓存目录编译，不会改动你的 fxClear 开发目录；升级前自动备份旧二进制（fxClear.prev）。").text_sm().muted().w_fill();
+                    });
+                }
+            }
+
+            if app.update_running || !app.update_logs.is_empty() {
+                ui.column().w_fill().bg_muted().rounded(6).p(8).gap(4).children(|ui| {
+                    if app.update_running {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.spinner();
+                            ui.text("正在执行升级，请稍候（请勿关闭窗口）…").text_sm().font_medium();
+                        });
+                    }
+                    ui.scroll().w_fill().h(140).children(|ui| {
+                        for line in app.update_logs.iter().rev().take(25).rev() {
+                            ui.text(line).text_sm().mono().muted().w_fill();
+                        }
+                    });
+                });
+            }
+
+            if !app.update_ready_tag.is_empty() {
+                if ui.button(format!("重启为 {} 新版本（保留当前界面状态）", app.update_ready_tag)).small().primary().clicked() {
+                    app.hot_reload_interface_with_fonts();
+                }
+            }
         });
 
         // ===== 默认清理模式与其他配置 =====

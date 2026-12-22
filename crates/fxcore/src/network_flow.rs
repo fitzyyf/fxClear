@@ -143,3 +143,103 @@ en0 1500 fe80::1 fe80::1 1000 - 1000000 900 - 500000 -\n";
         assert!(format_throughput(5.5 * 1024.0 * 1024.0).contains("MB/s"));
     }
 }
+
+/// 解析一行 nettop -J bytes_in,bytes_out 输出（例如 "03:02:11.56 launchd.1   913604   5700" 或名称含空格 "Google Chrome H.1709  2231006  1166340"）
+pub fn parse_nettop_row(line: &str) -> Option<(i32, u64, u64)> {
+    let l = line.trim_end();
+    if l.is_empty() || l.trim_start().starts_with("time") {
+        return None;
+    }
+    // 从右边提取最后两个整数（bytes_in, bytes_out）
+    let rev_tokens: Vec<&str> = l.split_whitespace().rev().collect();
+    if rev_tokens.len() < 3 {
+        return None;
+    }
+    let out_s = rev_tokens[0];
+    let in_s = rev_tokens[1];
+    if !in_s.chars().all(|c| c.is_ascii_digit()) || !out_s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let bytes_out: u64 = out_s.parse().ok()?;
+    let bytes_in: u64 = in_s.parse().ok()?;
+
+    // 定位 bytes_in 在行中的起始字节位置（从右向左找）
+    let mut end_pos = l.len();
+    // 去掉末尾空白
+    while end_pos > 0 && l.as_bytes()[end_pos - 1].is_ascii_whitespace() { end_pos -= 1; }
+    // 跳过 bytes_out
+    while end_pos > 0 && !l.as_bytes()[end_pos - 1].is_ascii_whitespace() { end_pos -= 1; }
+    // 跳过中间空白
+    while end_pos > 0 && l.as_bytes()[end_pos - 1].is_ascii_whitespace() { end_pos -= 1; }
+    // 跳过 bytes_in 字段本身
+    while end_pos > 0 && !l.as_bytes()[end_pos - 1].is_ascii_whitespace() { end_pos -= 1; }
+    // 去掉 bytes_in 前面的空白，此时 end_pos 前恰好是 name.pid
+    let rest = l[..end_pos].trim_end();
+    let dot = rest.rfind('.')?;
+    let pid_str = &rest[dot + 1..];
+    if pid_str.is_empty() || !pid_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let pid: i32 = pid_str.parse().ok()?;
+    Some((pid, bytes_in, bytes_out))
+}
+
+/// 解析一次完整 nettop 输出为 pid -> (累计 bytes_in, 累计 bytes_out)
+pub fn parse_nettop_cumulative(text: &str) -> std::collections::HashMap<i32, (u64, u64)> {
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines() {
+        if let Some((pid, b_in, b_out)) = parse_nettop_row(line) {
+            out.entry(pid).and_modify(|e: &mut (u64, u64)| { e.0 = e.0.max(b_in); e.1 = e.1.max(b_out); }).or_insert((b_in, b_out));
+        }
+    }
+    out
+}
+
+/// 进程级流量差分采样器：每调用一次运行一次轻量 nettop -n（加 -n 关闭 DNS 反查，约 1 秒返回），计算相邻采样差值得出每秒实时速率
+pub struct ProcessRateSampler {
+    prev: Option<(std::collections::HashMap<i32, (u64, u64)>, std::time::Instant)>,
+}
+
+impl ProcessRateSampler {
+    pub fn new() -> Self {
+        Self { prev: None }
+    }
+
+    pub fn sample_rates(&mut self) -> std::collections::HashMap<i32, (f64, f64)> {
+        let res = crate::fsutil::run_process("/usr/bin/nettop", &["-P", "-x", "-n", "-J", "bytes_in,bytes_out", "-l", "1"], 8);
+        if !res.ok() && res.stdout.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        let cur = parse_nettop_cumulative(&res.stdout);
+        let now = std::time::Instant::now();
+        let mut rates = std::collections::HashMap::new();
+        if let Some((prev_map, prev_t)) = &self.prev {
+            let dt = now.duration_since(*prev_t).as_secs_f64().max(0.2);
+            for (pid, (cur_in, cur_out)) in &cur {
+                if let Some((old_in, old_out)) = prev_map.get(pid) {
+                    let rx = cur_in.saturating_sub(*old_in) as f64 / dt;
+                    let tx = cur_out.saturating_sub(*old_out) as f64 / dt;
+                    if rx > 0.0 || tx > 0.0 {
+                        rates.insert(*pid, (rx, tx));
+                    }
+                }
+            }
+        }
+        self.prev = Some((cur, now));
+        rates
+    }
+}
+
+#[cfg(test)]
+mod nettop_tests {
+    use super::*;
+
+    #[test]
+    fn nettop_row_parser_handles_spaces_and_dots_in_names() {
+        assert_eq!(parse_nettop_row("03:02:11.560092 launchd.1                                                                                                       913604            5700"), Some((1, 913604, 5700)));
+        assert_eq!(parse_nettop_row("03:02:11.560106 Google Chrome H.1709                                                                                           2231006         1166340"), Some((1709, 2231006, 1166340)));
+        assert_eq!(parse_nettop_row("03:02:11.560104 OrbStack Helper.1095                                                                                                      0               0"), Some((1095, 0, 0)));
+        assert_eq!(parse_nettop_row("time                                                                                                                          bytes_in       bytes_out"), None);
+        assert_eq!(parse_nettop_row(""), None);
+    }
+}

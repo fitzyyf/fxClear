@@ -7,7 +7,6 @@ use fxcore::tcc_cleaner::{NotificationOrphan, TccOrphanRow};
 use fxcore::git_cleaner::{GitCleanResult, GitLargeBlob, GitRepoInfo};
 use std::collections::HashMap;
 use fxcore::models::AgentCacheItem;
-use fxcore::port_mgr::PortBinding;
 use fxcore::process_mgr::ProcessInfo;
 use fxcore::updater::UpdateCandidate;
 
@@ -43,7 +42,6 @@ pub enum WorkerMsg {
     UpgradeAllDone { ok: usize, fail: usize },
     DockerLoaded { status: DockerStatus, images: Vec<DockerImage> },
     ProcsLoaded(Vec<ProcessInfo>),
-    PortsLoaded(Vec<PortBinding>),
     ExcavateStage(String),
     ExcavateDone { keyword: String, items: Vec<OrphanItem> },
     VaultTaskDone { label: String, mode: RemovalMode, toast_msg: String, report: RemovalReport },
@@ -66,6 +64,10 @@ pub enum WorkerMsg {
     TogglesLoaded { list: Vec<SimpleToggle>, gk: bool, dark: bool, accent: i32, csr: String },
     TweakActionDone(std::result::Result<String, String>),
     SystemFontsLoaded(Vec<String>),
+    PortsLoadedWithRates(Vec<fxcore::port_mgr::PortBinding>, HashMap<i32, (f64, f64)>),
+    UpdateCheckResult(std::result::Result<fxcore::self_update::RemoteRelease, String>),
+    UpdateProgressLog(String),
+    UpdateUpgradeDone { ok: bool, message: String, tag: String },
 }
 
 
