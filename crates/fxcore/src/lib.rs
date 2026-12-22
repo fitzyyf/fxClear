@@ -2,6 +2,7 @@ pub mod agent_cleaner;
 pub mod app_inventory;
 pub mod config;
 pub mod dev_cleaner;
+pub mod fda;
 pub mod docker_mgr;
 pub mod font_enum;
 pub mod fsutil;

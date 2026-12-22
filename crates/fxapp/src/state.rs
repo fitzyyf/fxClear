@@ -227,6 +227,10 @@ pub struct FxClearApp {
     pub flow_spawn_rx_accum: f32,
     pub flow_spawn_tx_accum: f32,
     pub flow_last_elapsed: f32,
+    pub fda_effective: bool,
+    pub fda_poll_last: Option<std::time::Instant>,
+    pub confirm_reset_fda: bool,
+    pub confirm_clear_history: bool,
 }
 
 impl FxClearApp {
@@ -426,6 +430,10 @@ impl FxClearApp {
             flow_spawn_rx_accum: 0.0,
             flow_spawn_tx_accum: 0.0,
             flow_last_elapsed: 0.0,
+            fda_effective: fxcore::fda::check_fda_effective() == fxcore::fda::FdaState::Effective,
+            fda_poll_last: None,
+            confirm_reset_fda: false,
+            confirm_clear_history: false,
         }
     }
 

@@ -323,14 +323,40 @@ where
         }
     }
 
+    // 单次遍历全部历史变更记录，内存建索引（避免对每个大文件各跑一次 git log 遍历全历史导致几十秒卡顿！）
+    on_progress("正在一次性索引全部提交历史路径时间信息…");
+    let log_res = run_git(&info.path, &["log", "--all", "--date=short", "--format=%x01%ad", "--raw", "--no-abbrev"], 45);
+    // map: path -> (最新日期, 路径变更提交次数)
+    let mut path_stats: HashMap<String, (String, u32)> = HashMap::new();
+    if log_res.ok() {
+        let mut cur_date = String::new();
+        let mut counted_this_commit: HashSet<String> = HashSet::new();
+        for line in log_res.stdout.lines() {
+            if line.is_empty() { continue; }
+            if let Some(d) = line.strip_prefix('\u{1}') {
+                cur_date = d.trim().to_string();
+                counted_this_commit.clear();
+                continue;
+            }
+            // --raw 格式：":100644 100644 oldsha newsha M\tpath" 或重命名多一段路径
+            if line.starts_with(':') {
+                if let Some(tab) = line.find('\t') {
+                    let p = line[tab + 1..].to_string();
+                    if !counted_this_commit.contains(&p) {
+                        counted_this_commit.insert(p.clone());
+                        let entry = path_stats.entry(p).or_insert_with(|| (cur_date.clone(), 0));
+                        if entry.0.is_empty() { entry.0 = cur_date.clone(); }
+                        entry.1 += 1;
+                    }
+                }
+            }
+        }
+    }
+
     let mut out: Vec<GitLargeBlob> = Vec::new();
-    let big_total = big_map.len();
-    for (i, (sha, (size, mut paths))) in big_map.into_iter().enumerate() {
+    for (sha, (size, mut paths)) in big_map.into_iter() {
         if cancel.load(Ordering::Relaxed) {
             break;
-        }
-        if i % 5 == 0 {
-            on_progress(&format!("正在分析大文件历史信息 ({}/{})", i + 1, big_total));
         }
         paths.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
         let primary = paths.first().cloned().unwrap_or_default();
@@ -338,21 +364,15 @@ where
         let in_head = in_head_info.is_some();
         let head_path = in_head_info.cloned().unwrap_or_default();
 
-        // 查找最近一次引用该 blob 的提交时间（限 15 秒，找不到留空）
-        let date_str = if !primary.is_empty() {
-            let d = run_git(&info.path, &["log", "-1", "--all", "--format=%ad", "--date=short", "--", &primary], 15).stdout.trim().to_string();
-            d
-        } else {
-            String::new()
-        };
-
-        // 涉及提交数：用 rev-list --all --count -- <path> 做近似规模指标（限制单条超时 8 秒）
-        let commit_refs = if !primary.is_empty() && paths.len() <= 3 {
-            let c = run_git(&info.path, &["rev-list", "--all", "--count", "--", &primary], 8).stdout.trim().parse::<u32>().unwrap_or(0);
-            c.max(1)
-        } else {
-            1
-        };
+        // 从内存索引查找（同一 blob 若被多个路径引用，取各路径最新日期里的最大值与提交次数最大值）
+        let mut last_touch = String::new();
+        let mut max_refs = 0u32;
+        for p in &paths {
+            if let Some((d, cnt)) = path_stats.get(p) {
+                if d > &last_touch { last_touch = d.clone(); }
+                if *cnt > max_refs { max_refs = *cnt; }
+            }
+        }
 
         out.push(GitLargeBlob {
             sha: sha.clone(),
@@ -361,8 +381,8 @@ where
             paths,
             in_head,
             head_path,
-            last_touch_date: date_str,
-            commit_refs,
+            last_touch_date: last_touch,
+            commit_refs: max_refs.max(1),
         });
     }
 

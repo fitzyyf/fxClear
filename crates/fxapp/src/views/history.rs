@@ -11,6 +11,9 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 ui.text("「保险箱暂存」的项目随时在这里一键精确放回原位置；放入废纸篓的请在系统废纸篓恢复").text_sm().muted();
             });
             ui.row().gap(8).children(|ui| {
+                if ui.button("清空历史日志").small().outline().disabled(app.history.is_empty()).clicked() {
+                    app.confirm_clear_history = true;
+                }
                 if ui.button("刷新").icon(IconName::Refresh).small().outline().clicked() {
                     app.history = fxcore::history::load_history();
                     app.refresh_vault_batches();
@@ -98,7 +101,7 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
             // ===== 历史记录列表 =====
             ui.text("历史操作日志").font_semibold().text_size(15).mt(6);
-            ui.alert("「保险箱暂存」用原子移动记账原路径，不受苹果废纸篓保护限制；「移到废纸篓」请在 macOS 废纸篓右键「放回原处」。").primary();
+            ui.text("移除记录只会删除这条日志，不会删除已清理的文件。保险箱内的物品请在上方还原或彻底清空。").text_sm().muted();
 
             if app.history.is_empty() {
                 ui.empty("暂无清理记录").icon(IconName::History).description("完成一次卸载或清理后会自动记录在这里");
@@ -106,12 +109,16 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
 
             let records = app.history.clone();
+            let mut remove_record_id: Option<String> = None;
             for r in &records {
                 let mut open = app.history_open.contains(&r.id);
                 ui.card().w_fill().p(12).gap(6).children(|ui| {
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.text(&r.title).font_semibold().w_fill().truncate();
                         ui.text(&r.date_text).text_sm().muted();
+                        if ui.button("移除").small().ghost().tooltip("仅移除这条日志记录，不影响已清理的文件").clicked() {
+                            remove_record_id = Some(r.id.clone());
+                        }
                     });
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.badge(&r.mode).primary();
@@ -142,6 +149,36 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     }
                 });
                 if open { app.history_open.insert(r.id.clone()); } else { app.history_open.remove(&r.id); }
+            }
+
+            if let Some(rid) = remove_record_id {
+                app.history.retain(|r| r.id != rid);
+                match fxcore::history::delete_history_record(&rid) {
+                    Ok(_) => app.toasts.push(("已移除这条清理记录（未改动任何文件）".into(), 0)),
+                    Err(e) => app.toasts.push((format!("移除记录失败: {e}"), 2)),
+                }
+            }
+
+            // 清空历史日志确认弹窗
+            if app.confirm_clear_history && !ui.is_dialog_open("fxclear_clear_history") {
+                ui.open_dialog("fxclear_clear_history");
+            }
+            if app.confirm_clear_history {
+                if ui.alert_dialog("fxclear_clear_history", "清空全部历史操作日志？")
+                    .description("仅清空列表中的历史日志文字记录，不会删除任何文件，也不会清空保险箱里暂存的物品。")
+                    .cancel("取消")
+                    .confirm("清空日志")
+                    .danger()
+                    .confirmed()
+                {
+                    let _ = fxcore::history::clear_history();
+                    app.history.clear();
+                    app.confirm_clear_history = false;
+                    app.toasts.push(("历史日志已清空".into(), 0));
+                }
+            }
+            if ui.dialog_dismissed("fxclear_clear_history") {
+                app.confirm_clear_history = false;
             }
         });
     });

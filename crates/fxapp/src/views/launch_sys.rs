@@ -190,6 +190,8 @@ pub fn render_privacy_tweaks_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
         });
 
+        draw_fda_card(app, ui);
+
         ui.tabs(&mut app.priv_tab, &[(0usize, "过期权限与通知残留"), (1, "隐藏系统开关")]);
 
         if app.priv_tab == 0 {
@@ -277,10 +279,7 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         if c { app.tcc_checked.insert(k_clone); } else { app.tcc_checked.remove(&k_clone); }
                     }
                 } else {
-                    ui.text("隐私权限库受苹果 TCC 保护，开启「完全磁盘访问」后即可一键自动扫描上面所有列表里的残留授权。").text_sm().muted().w_fill();
-                    if ui.button("去开启完全磁盘访问（开启后重启本工具）").small().outline().clicked() {
-                        fxcore::macos::open_full_disk_access_settings();
-                    }
+                    ui.text("未获得完全磁盘访问权限——请按上方「完全磁盘访问权限」卡片中的步骤开启后点击「授权后立即生效」，这里会自动列出残留授权。").text_sm().muted().w_fill();
                 }
 
                 hairline(ui);
@@ -467,5 +466,98 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             let _ = fxcore::launch_tweaks::apply_simple_toggle(&id, on);
         }
         app.toasts.push(("开关设置已应用".into(), 0));
+    }
+}
+
+/// 完全磁盘访问权限专属处理卡：实时自动检测权限是否真生效，提供授权引导、假授权清理与一键热生效
+fn draw_fda_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
+    // 每 2 秒自动探测一次当前进程是否真正具备完全磁盘访问能力（本地 open 测试，微秒级完成）
+    let need_poll = app.fda_poll_last.map(|t| t.elapsed().as_secs_f32() >= 2.0).unwrap_or(true);
+    if need_poll {
+        app.fda_poll_last = Some(std::time::Instant::now());
+        let now_eff = fxcore::fda::check_fda_effective() == fxcore::fda::FdaState::Effective;
+        if now_eff && !app.fda_effective {
+            // 刚检测到权限生效！自动更新状态并触发一次隐私残留扫描
+            app.toasts.push(("✓ 已检测到完全磁盘访问权限生效，正在自动扫描残留授权…".into(), 0));
+            app.start_privacy_scan_all();
+        }
+        app.fda_effective = now_eff;
+        if app.fda_effective {
+            app.priv_fda_ok = true;
+        }
+    }
+    // 权限页可见期间若有变化请求持续刷新以驱动轮询
+    ui.request_repaint_after(std::time::Duration::from_millis(800));
+
+    let eff = app.fda_effective;
+    ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+        ui.row().w_fill().justify_between().items_center().children(|ui| {
+            ui.row().gap(8).items_center().children(|ui| {
+                ui.text("完全磁盘访问权限（Full Disk Access）").font_bold().text_size(15);
+                if eff {
+                    ui.badge("✓ 已授权生效").success();
+                } else {
+                    ui.badge("未开启或未生效").warning();
+                }
+            });
+            ui.text("自动检测中").text_sm().muted();
+        });
+
+        ui.text("开启后可深度扫描：系统隐私权限数据库残留授权（TCC）、受保护的隐藏沙盒容器与深层 Library 目录，清理更彻底、更少权限跳过。").text_sm().muted().w_fill();
+
+        if eff {
+            ui.row().w_fill().justify_between().items_center().children(|ui| {
+                ui.text(format!("当前可直接读取隐私授权库，已检出 {} 条 TCC 残留授权记录。", app.tcc_rows.len())).text_sm().muted();
+                if ui.button("重新扫描隐私权限残留").small().outline().clicked() {
+                    app.start_privacy_scan_all();
+                }
+            });
+        } else {
+            // 四步按钮组
+            ui.row().w_fill().gap(8).children(|ui| {
+                if ui.button("① 打开系统权限面板").small().primary().clicked() {
+                    fxcore::fda::open_fda_settings();
+                }
+                if ui.button("② Finder 定位澄净（拖入列表）").small().outline().clicked() {
+                    fxcore::fda::reveal_app_in_finder_for_fda();
+                }
+                if ui.button("③ 已勾选？点此立即生效").small().primary().tooltip("系统自动保存当前界面状态并原地刷新进程，无需手动重开").clicked() {
+                    app.hot_reload_interface_with_fonts();
+                }
+                if ui.button("修复假授权/旧项").small().danger().outline().tooltip("显示已勾选但实际未生效时使用：清除旧签名残留授权后重新添加").clicked() {
+                    app.confirm_reset_fda = true;
+                }
+            });
+
+            ui.text("操作说明：点①打开列表 → 点②把 Finder 中选中的「澄净.app」拖进列表（或点列表左下「+」找到它）并确保开关已勾选 → 回到这里点③立即生效。若已在列表勾选但卡片仍显示未生效，点「修复假授权/旧项」清理旧签名残留后重加一次。").text_sm().muted().w_fill();
+        }
+    });
+
+    if app.confirm_reset_fda && !ui.is_dialog_open("fxclear_reset_fda") {
+        ui.open_dialog("fxclear_reset_fda");
+    }
+    if app.confirm_reset_fda {
+        if ui.alert_dialog("fxclear_reset_fda", "清理本工具旧授权记录并重新授权？")
+            .description("适用于：重新打包或更新后，系统设置列表里显示「澄净」已勾选，但实际无权限的假授权情况。\n\n执行后会把「完全磁盘访问」列表中所有旧的「澄净 / fxClear」条目移除（不会影响其他任何软件），并自动帮你打开权限面板。随后请点「+」重新添加一次「澄净.app」并点击③生效。")
+            .cancel("取消")
+            .confirm("清除旧授权并打开面板")
+            .danger()
+            .confirmed()
+        {
+            app.confirm_reset_fda = false;
+            match fxcore::fda::reset_own_fda_records() {
+                Ok(msg) => {
+                    app.toasts.push((msg, 0));
+                    fxcore::fda::open_fda_settings();
+                }
+                Err(msg) => {
+                    app.toasts.push((msg, 2));
+                    fxcore::fda::open_fda_settings();
+                }
+            }
+        }
+    }
+    if ui.dialog_dismissed("fxclear_reset_fda") {
+        app.confirm_reset_fda = false;
     }
 }

@@ -31,15 +31,24 @@ fn filtered_apps(app: &FxClearApp) -> Vec<AppTarget> {
 }
 
 pub fn render_apps_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
-    ui.row().w_fill().fill().gap(0).children(|ui| {
-        draw_list_col(app, ui);
-        ui.vertical_separator();
-        draw_detail_col(app, ui);
-    });
+    let mut list_w = app.config.apps_list_width.clamp(240, 560) as f32;
+    ui.resizable(&mut list_w)
+        .min(240)
+        .max(560)
+        .first(|ui| {
+            draw_list_col(app, ui);
+        })
+        .second(|ui| {
+            draw_detail_col(app, ui);
+        });
+    if (list_w.round() as u32) != app.config.apps_list_width {
+        app.config.apps_list_width = list_w.round() as u32;
+        app.save_cfg();
+    }
 }
 
 fn draw_list_col(app: &mut FxClearApp, ui: &mut Ui<'_>) {
-    ui.column().w(316).h_fill().px(10).py(10).gap(8).children(|ui| {
+    ui.column().w_fill().h_fill().px(10).py(10).gap(8).children(|ui| {
         ui.text_input(&mut app.app_search).placeholder("搜索名称 / Bundle ID…").icon(IconName::Search).w_fill();
         ui.tabs(&mut app.app_filter, &[(0usize, "全部"), (1, "普通应用"), (2, "Brew"), (3, "运行中")]);
 

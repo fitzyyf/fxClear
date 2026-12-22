@@ -50,3 +50,119 @@ pub fn make_record(title: &str, mode: RemovalMode, report: &RemovalReport) -> Hi
         failures: report.failures.clone(),
     }
 }
+
+/// 删除指定 ID 的单条清理记录（只移除日志记录，不影响已删除/已入保险箱的文件）
+pub fn delete_history_record(record_id: &str) -> std::io::Result<()> {
+    // load_history 返回的是倒序（最新在前），写回文件时需恢复正序（旧在前新在后追加）
+    let items = filter_records_remove(load_history(), record_id);
+    write_all_history(&items)
+}
+
+/// 清空全部历史操作日志（不影响保险箱中暂存的文件）
+pub fn clear_history() -> std::io::Result<()> {
+    let path = history_file();
+    if path.exists() {
+        fs::write(path, "")?;
+    }
+    Ok(())
+}
+
+fn write_all_history(items: &[HistoryRecord]) -> std::io::Result<()> {
+    write_all_history_to(&history_file(), items)
+}
+
+fn write_all_history_to(path: &std::path::Path, items: &[HistoryRecord]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut buf = String::new();
+    for it in items {
+        if let Ok(line) = serde_json::to_string(it) {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+    }
+    // 先写临时文件再原子 rename，防止写入中途崩溃损坏日志
+    let tmp = path.with_extension("jsonl.tmp");
+    fs::write(&tmp, buf)?;
+    fs::rename(&tmp, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn history_record_fields_support_unique_id() {
+        // 验证历史记录结构具备唯一 id 可用于精确删除
+        let r = super::make_record("test", crate::models::RemovalMode::Vault, &crate::models::RemovalReport::default());
+        assert!(!r.id.is_empty());
+        assert_eq!(r.title, "test");
+    }
+}
+
+/// 纯函数：从当前倒序展示列表中移除指定 id，返回磁盘存储顺序（旧->新）的列表
+pub fn filter_records_remove(current_newest_first: Vec<HistoryRecord>, record_id: &str) -> Vec<HistoryRecord> {
+    let mut items: Vec<HistoryRecord> = current_newest_first.into_iter().filter(|r| r.id != record_id).collect();
+    items.reverse();
+    items
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    #[test]
+    fn filter_records_removes_only_target_id_and_keeps_others() {
+        let mk = |id: &str, title: &str| HistoryRecord {
+            id: id.into(), timestamp: 1, date_text: "2026".into(), title: title.into(),
+            mode: "保险箱暂存".into(), requested_count: 1, trashed_count: 0, deleted_count: 1,
+            failed_count: 0, freed_bytes: 10, trashed_bytes: 0, failures: vec![],
+        };
+        // 磁盘顺序: r1(最早), r2, r3(最新)；展示顺序是 r3, r2, r1
+        let newest_first = vec![mk("r3", "最新"), mk("r2", "中间"), mk("r1", "最早")];
+        let after_remove_r2 = filter_records_remove(newest_first, "r2");
+        assert_eq!(after_remove_r2.len(), 2);
+        assert_eq!(after_remove_r2[0].id, "r1");
+        assert_eq!(after_remove_r2[1].id, "r3");
+        assert_eq!(after_remove_r2[0].title, "最早");
+    }
+}
+
+#[cfg(test)]
+mod file_io_tests {
+    use super::*;
+
+    #[test]
+    fn write_and_filter_history_on_real_temp_file() {
+        let dir = std::env::temp_dir().join(format!("fxc-hist-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let fpath = dir.join("history.jsonl");
+
+        let mk = |id: &str, title: &str| HistoryRecord {
+            id: id.into(), timestamp: 1, date_text: "2026-12-22".into(), title: title.into(),
+            mode: "保险箱暂存".into(), requested_count: 1, trashed_count: 0, deleted_count: 1,
+            failed_count: 0, freed_bytes: 100, trashed_bytes: 0, failures: vec![],
+        };
+        let initial = vec![mk("A", "甲记录"), mk("B", "乙记录"), mk("C", "丙记录")];
+        write_all_history_to(&fpath, &initial).unwrap();
+
+        // 读回磁盘文本检查 3 条都在
+        let text = fs::read_to_string(&fpath).unwrap();
+        assert_eq!(text.lines().count(), 3);
+
+        // 模拟删除 B：从展示顺序（倒序 C,B,A）移除 B 后写回 A,C 的正序
+        let shown_newest_first = vec![initial[2].clone(), initial[1].clone(), initial[0].clone()];
+        let filtered = filter_records_remove(shown_newest_first, "B");
+        write_all_history_to(&fpath, &filtered).unwrap();
+
+        let after = fs::read_to_string(&fpath).unwrap();
+        assert_eq!(after.lines().count(), 2, "落盘文件应只剩 2 行");
+        assert!(after.contains("甲记录") && after.contains("丙记录"));
+        assert!(!after.contains("乙记录"), "已移除的乙记录不应还在文件中");
+
+        // 模拟清空：文件清空为空字符串
+        fs::write(&fpath, "").unwrap();
+        assert_eq!(fs::read_to_string(&fpath).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -13,6 +13,8 @@ fn d_theme_preset() -> String { "tundra".to_string() }
 fn d_font_preset() -> String { "source_han".to_string() }
 fn d_font_scale() -> u32 { 100 }
 fn d_font_base_size() -> u32 { 13 }
+fn d_sidebar_width() -> u32 { 208 }
+fn d_apps_list_width() -> u32 { 316 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -42,13 +44,17 @@ pub struct AppConfig {
     pub font_scale: u32,
     #[serde(default = "d_font_base_size")]
     pub font_base_size: u32,
+    #[serde(default = "d_sidebar_width")]
+    pub sidebar_width: u32,
+    #[serde(default = "d_apps_list_width")]
+    pub apps_list_width: u32,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme_mode: 0,
-            accent_hex: 0x0d9488,
+            theme_mode: 2,
+            accent_hex: 0xA5B4FC,
             default_permanent: false,
             default_mode: 0,
             scan_use_spotlight: true,
@@ -60,6 +66,8 @@ impl Default for AppConfig {
             custom_font_name: String::new(),
             font_scale: d_font_scale(),
             font_base_size: d_font_base_size(),
+            sidebar_width: d_sidebar_width(),
+            apps_list_width: d_apps_list_width(),
         }
     }
 }

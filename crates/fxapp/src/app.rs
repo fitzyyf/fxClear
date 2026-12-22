@@ -8,7 +8,7 @@ use crate::theme;
 impl FxClearApp {
     fn draw_sidebar(&mut self, ui: &mut Ui<'_>) {
         // Alma Tundra 柱网：侧栏与主区共享背景色，仅靠右侧 1px 结构缝分柱，无花哨色块卡片
-        ui.column().w(208).h_fill().px(12).py(16).gap(4).children(|ui| {
+        ui.column().w_fill().h_fill().px(12).py(16).gap(4).children(|ui| {
             ui.row().w_fill().gap(8).items_center().px(8).children(|ui| {
                 ui.canvas(26, 26).paint(|p| {
                     let bg = p.theme().accent;
@@ -288,10 +288,15 @@ impl cpui::App for FxClearApp {
             };
         }
 
-        ui.row().fill().gap(0).children(|ui| {
-            self.draw_sidebar(ui);
-            ui.vertical_separator();
-            ui.column().w_fill().fill().gap(0).children(|ui| {
+        let mut side_w = self.config.sidebar_width.clamp(176, 300) as f32;
+        ui.resizable(&mut side_w)
+            .min(176)
+            .max(300)
+            .first(|ui| {
+                self.draw_sidebar(ui);
+            })
+            .second(|ui| {
+                ui.column().w_fill().h_fill().gap(0).children(|ui| {
                 self.draw_top_banners(ui);
                 match self.page {
                     9 => git_repo::render_git_repo_page(self, ui),
@@ -308,8 +313,12 @@ impl cpui::App for FxClearApp {
                     6 => history::render_history_page(self, ui),
                     _ => settings::render_settings_page(self, ui),
                 }
+                });
             });
-        });
+        if (side_w.round() as u32) != self.config.sidebar_width {
+            self.config.sidebar_width = side_w.round() as u32;
+            self.save_cfg();
+        }
 
         self.draw_confirm_dialog(ui);
     }
