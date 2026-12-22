@@ -1,0 +1,476 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::fsutil;
+use crate::safety::{home_dir, lexical_standardize, shell_quote};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchScope {
+    UserAgent,
+    GlobalAgent,
+    SystemDaemon,
+}
+
+impl LaunchScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UserAgent => "当前用户",
+            Self::GlobalAgent => "所有用户后台",
+            Self::SystemDaemon => "系统守护",
+        }
+    }
+    pub fn domain_label(self) -> &'static str {
+        match self {
+            Self::UserAgent => "gui",
+            Self::GlobalAgent => "gui",
+            Self::SystemDaemon => "system",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchItem {
+    pub label: String,
+    pub plist_path: String,     // 当前所在路径（禁用时是保险箱中的路径）
+    pub original_path: String,  // 启用时应在的路径
+    pub program: String,
+    pub scope: LaunchScope,
+    pub is_enabled: bool,       // plist 位于 LaunchAgents/Daemons 目录即为启用状态
+    pub is_loaded: bool,        // 当前 launchd 域是否已加载
+    pub pid: Option<i32>,       // 正在运行的进程 PID
+    pub run_at_load: bool,
+    pub keep_alive: bool,
+    pub needs_admin: bool,
+    pub display_name: String,
+}
+
+fn disabled_root() -> PathBuf {
+    home_dir().join("Library/Application Support/fxClear/DisabledLaunchItems")
+}
+
+pub fn list_launch_items(show_apple: bool) -> Vec<LaunchItem> {
+    let h = home_dir();
+    let uid = unsafe { libc::getuid() };
+
+    // 一次性拿当前用户域已加载服务 PID 表（1 次子进程调用，毫秒级）
+    let mut loaded_user: HashMap<String, Option<i32>> = HashMap::new();
+    let ls_res = fsutil::run_process("/bin/launchctl", &["list"], 8);
+    for line in ls_res.stdout.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 {
+            let pid = cols[0].parse::<i32>().ok();
+            loaded_user.insert(cols[2].to_string(), pid);
+        }
+    }
+
+    let dirs = [
+        (h.join("Library/LaunchAgents").to_string_lossy().into_owned(), LaunchScope::UserAgent, true),
+        ("/Library/LaunchAgents".to_string(), LaunchScope::GlobalAgent, false),
+        ("/Library/LaunchDaemons".to_string(), LaunchScope::SystemDaemon, false),
+    ];
+
+    let mut out: Vec<LaunchItem> = Vec::new();
+    for (dir, scope, _user_owned) in dirs {
+        for f in fsutil::list_dir(&dir) {
+            let ps = f.to_string_lossy().into_owned();
+            if !ps.ends_with(".plist") {
+                continue;
+            }
+            parse_launch_plist_item(&ps, scope, true, &loaded_user, uid, show_apple, &mut out);
+        }
+    }
+
+    // 已禁用存放区的项目（可以一键恢复启用）
+    let dis_root = disabled_root();
+    if dis_root.is_dir() {
+        for f in fsutil::list_dir(&dis_root.to_string_lossy()) {
+            let name = f.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if !name.ends_with(".plist") {
+                continue;
+            }
+            // 文件名编码规则：{scope_code}__{label}.plist ；原始路径由 label 与 scope 推导
+            let parts: Vec<&str> = name.splitn(2, "__").collect();
+            if parts.len() != 2 {
+                continue;
+            }
+            let (scope_code, fname) = (parts[0], parts[1]);
+            let (scope, orig_path) = match scope_code {
+                "u" => (LaunchScope::UserAgent, h.join(format!("Library/LaunchAgents/{fname}")).to_string_lossy().into_owned()),
+                "g" => (LaunchScope::GlobalAgent, format!("/Library/LaunchAgents/{fname}")),
+                "s" => (LaunchScope::SystemDaemon, format!("/Library/LaunchDaemons/{fname}")),
+                _ => continue,
+            };
+            let pstr = f.to_string_lossy().into_owned();
+            if let Some(mut it) = build_item_from_plist(&pstr, &orig_path, &fname, scope, false, &loaded_user, uid) {
+                it.needs_admin = true; // 恢复启用涉及跨用户/系统目录权限，统一走管理员（用户级直接恢复免密）
+                if scope == LaunchScope::UserAgent {
+                    it.needs_admin = false;
+                }
+                if !show_apple && (it.label.starts_with("com.apple") || it.label.starts_with("apple.")) {
+                    continue;
+                }
+                out.push(it);
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.scope.label().cmp(b.scope.label()).then(a.label.to_lowercase().cmp(&b.label.to_lowercase())));
+    out
+}
+
+fn parse_launch_plist_item(
+    plist_path: &str,
+    scope: LaunchScope,
+    is_enabled: bool,
+    loaded_user: &HashMap<String, Option<i32>>,
+    uid: u32,
+    show_apple: bool,
+    out: &mut Vec<LaunchItem>,
+) {
+    let fname = Path::new(plist_path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(item) = build_item_from_plist(plist_path, plist_path, &fname, scope, is_enabled, loaded_user, uid) {
+        if !show_apple && (item.label.starts_with("com.apple") || item.label.starts_with("apple.")) {
+            return;
+        }
+        out.push(item);
+    }
+}
+
+fn build_item_from_plist(
+    plist_path: &str,
+    orig_path: &str,
+    fname: &str,
+    scope: LaunchScope,
+    is_enabled: bool,
+    loaded_user: &HashMap<String, Option<i32>>,
+    _uid: u32,
+) -> Option<LaunchItem> {
+    let dict = fsutil::read_plist_dict(plist_path);
+    let label = dict.as_ref()
+        .and_then(|d| d.get("Label"))
+        .and_then(|v| v.as_string())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| fname.trim_end_matches(".plist").to_string());
+    if !SafetyGuardLite::is_safe_label(&label) {
+        return None;
+    }
+
+    let mut program = String::new();
+    if let Some(d) = &dict {
+        if let Some(p) = d.get("Program").and_then(|v| v.as_string()) {
+            program = p.to_string();
+        } else if let Some(arr) = d.get("ProgramArguments").and_then(|v| v.as_array()) {
+            program = arr.iter().filter_map(|x| x.as_string()).take(2).collect::<Vec<_>>().join(" ");
+        }
+    }
+
+    let run_at_load = dict.as_ref().and_then(|d| d.get("RunAtLoad")).and_then(|v| v.as_boolean()).unwrap_or(false);
+    let keep_alive = dict.as_ref().and_then(|d| d.get("KeepAlive")).and_then(|v| v.as_boolean()).unwrap_or(false);
+
+    let mut is_loaded = false;
+    let mut pid = None;
+    if scope == LaunchScope::UserAgent {
+        if let Some(p) = loaded_user.get(&label) {
+            is_loaded = true;
+            pid = *p;
+        }
+    } else if is_enabled {
+        let target = format!("{}/{}", scope.domain_label(), label);
+        let r = fsutil::run_process("/bin/launchctl", &["print", &target], 2);
+        is_loaded = r.ok();
+    }
+
+    let display_name = humanize_label(&label);
+    Some(LaunchItem {
+        label,
+        plist_path: plist_path.to_string(),
+        original_path: orig_path.to_string(),
+        program,
+        scope,
+        is_enabled,
+        is_loaded,
+        pid,
+        run_at_load,
+        keep_alive,
+        needs_admin: scope != LaunchScope::UserAgent,
+        display_name,
+    })
+}
+
+struct SafetyGuardLite;
+impl SafetyGuardLite {
+    fn is_safe_label(s: &str) -> bool {
+        !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    }
+}
+
+fn humanize_label(label: &str) -> String {
+    let parts: Vec<&str> = label.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        parts[1..].join(".")
+    } else {
+        label.to_string()
+    }
+}
+
+fn scope_code(s: LaunchScope) -> &'static str {
+    match s {
+        LaunchScope::UserAgent => "u",
+        LaunchScope::GlobalAgent => "g",
+        LaunchScope::SystemDaemon => "s",
+    }
+}
+
+fn run_admin_shell_batch(script_lines: &[String]) -> Result<(), String> {
+    if script_lines.is_empty() {
+        return Ok(());
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let script_path = format!("/tmp/fxc-sys-{}-{}.sh", std::process::id(), nanos);
+    let script = format!("#!/bin/sh\nset -e\n{}\n", script_lines.join("\n"));
+    fs::write(&script_path, script).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
+    let osa = format!("do shell script \"/bin/sh {}\" with administrator privileges", shell_quote(&script_path));
+    let res = fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 240);
+    let _ = fs::remove_file(&script_path);
+    if res.ok() {
+        Ok(())
+    } else {
+        let err = format!("{} {}", res.stderr, res.stdout);
+        if err.contains("-128") || err.to_lowercase().contains("canceled") {
+            Err("管理员密码输入已取消，未修改任何系统项目".into())
+        } else {
+            Err(format!("系统命令执行失败：{}", err.trim().chars().take(220).collect::<String>()))
+        }
+    }
+}
+
+pub fn set_launch_enabled(item: &LaunchItem, enable: bool) -> Result<String, String> {
+    let dis_dir = disabled_root();
+    fs::create_dir_all(&dis_dir).map_err(|e| e.to_string())?;
+    let uid = unsafe { libc::getuid() };
+
+    if enable {
+        if item.is_enabled {
+            return Ok(format!("{} 已经是启用状态", item.label));
+        }
+        let target_plist = lexical_standardize(&item.original_path);
+        let orig_parent = target_plist.parent().unwrap_or(Path::new("/"));
+        if !orig_parent.is_dir() {
+            fs::create_dir_all(orig_parent).map_err(|e| format!("创建启动目录失败: {e}"))?;
+        }
+
+        if item.needs_admin {
+            let mut lines = vec![
+                format!("/bin/mv {} {}", shell_quote(&item.plist_path), shell_quote(&target_plist.to_string_lossy())),
+                format!("/usr/sbin/chown root:wheel {}", shell_quote(&target_plist.to_string_lossy())),
+                format!("/bin/chmod 644 {}", shell_quote(&target_plist.to_string_lossy())),
+                format!("/bin/launchctl bootstrap {}/ {} >/dev/null 2>&1 || /bin/launchctl bootstrap {}/ {} >/dev/null 2>&1 || true",
+                    item.scope.domain_label(), shell_quote(&target_plist.to_string_lossy()), item.scope.domain_label(), shell_quote(&target_plist.to_string_lossy()))
+                    .replace("bootstrap system/ ", "bootstrap system ")
+                    .replace("bootstrap gui/ ", &format!("bootstrap gui/{}/ ", "")).trim().to_string(),
+            ];
+            // 修正 bootstrap target（去掉多余的 /）
+            lines.truncate(3);
+            let domain_target = if item.scope == LaunchScope::SystemDaemon { "system".to_string() } else { format!("gui/{uid}") };
+            lines.push(format!("/bin/launchctl bootstrap {} {} >/dev/null 2>&1 || true", domain_target, shell_quote(&target_plist.to_string_lossy())));
+            run_admin_shell_batch(&lines)?;
+        } else {
+            fs::rename(&item.plist_path, &target_plist).map_err(|e| format!("移动 plist 恢复原目录失败: {e}"))?;
+            let _ = run_domain_cmd(&["enable", &format!("gui/{uid}/{}", item.label)]);
+            let _ = run_domain_cmd(&["bootstrap", &format!("gui/{uid}"), &target_plist.to_string_lossy()]);
+        }
+        return Ok(format!("已恢复启用 {}（已加载到后台服务）", item.label));
+    } else {
+        // 禁用：先 bootout 卸载正在运行的服务，再把 plist 移到保险库存放目录（保留原位置可恢复）
+        let mut lines = Vec::new();
+        let domain = if item.scope == LaunchScope::SystemDaemon { "system".to_string() } else { format!("gui/{uid}") };
+        let bootout = format!("/bin/launchctl bootout {}/{} >/dev/null 2>&1 || true", domain, shell_quote(&item.label));
+
+        let fname = Path::new(&item.original_path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{}.plist", item.label));
+        let dest = dis_dir.join(format!("{}__{}", scope_code(item.scope), fname));
+        let dest_s = dest.to_string_lossy().into_owned();
+
+        if item.needs_admin {
+            lines.push(bootout);
+            lines.push(format!("/bin/mv {} {}", shell_quote(&item.plist_path), shell_quote(&dest_s)));
+            lines.push(format!("/usr/sbin/chown {}:staff {}", shell_quote(&uid.to_string()), shell_quote(&dest_s)));
+            run_admin_shell_batch(&lines)?;
+        } else {
+            let _ = fsutil::run_process("/bin/launchctl", &["bootout", &format!("gui/{uid}/{}", item.label)], 8);
+            fs::rename(&item.plist_path, &dest).map_err(|e| format!("移入禁用目录失败: {e}"))?;
+        }
+        return Ok(format!("已禁用 {}（已停止运行并移出启动目录，随时可恢复）", item.label));
+    }
+}
+
+fn run_domain_cmd(args: &[&str]) -> fsutil::ProcessResult {
+    fsutil::run_process("/bin/launchctl", args, 8)
+}
+
+pub fn restart_launch_now(item: &LaunchItem) -> Result<String, String> {
+    let uid = unsafe { libc::getuid() };
+    let domain = if item.scope == LaunchScope::SystemDaemon { "system".to_string() } else { format!("gui/{uid}") };
+    let bootout = format!("/bin/launchctl bootout {}/{} >/dev/null 2>&1 || true", domain, shell_quote(&item.label));
+    let bootstrap = format!("/bin/launchctl bootstrap {} {} >/dev/null 2>&1 || true", domain, shell_quote(&item.original_path));
+    if item.needs_admin {
+        run_admin_shell_batch(&[bootout, bootstrap])?;
+        Ok(format!("已重启后台服务 {}", item.label))
+    } else {
+        run_domain_cmd(&["kickstart", "-k", &format!("gui/{uid}/{}", item.label)]);
+        if !item.is_loaded {
+            let _ = fsutil::run_process("/bin/launchctl", &["bootstrap", &format!("gui/{uid}"), &item.original_path], 8);
+        }
+        Ok(format!("已重启用户后台任务 {}", item.label))
+    }
+}
+
+// ==================== 隐藏系统开关 ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleDomain {
+    BoolKey { domain: &'static str, key: &'static str, restart_target: Option<&'static str>, default_true: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct SimpleToggle {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub is_on: bool,
+    pub category: &'static str,
+}
+
+fn read_defaults_bool(domain: &str, key: &str, default_when_missing: bool) -> bool {
+    let res = fsutil::run_process("/usr/bin/defaults", &["read", domain, key], 5);
+    if !res.ok() {
+        return default_when_missing;
+    }
+    matches!(res.stdout.trim(), "1" | "true" | "TRUE" | "yes" | "YES")
+}
+
+pub fn list_simple_toggles() -> Vec<SimpleToggle> {
+    let specs: &[(&str, &str, &str, &str, &str, bool, Option<&str>, &str)] = &[
+        ("finder-hidden", "Finder 显示隐藏文件", "显示以 . 开头的隐藏文件/文件夹（再按 Command+Shift+. 也可临时切换）", "com.apple.finder", "AppleShowAllFiles", false, Some("Finder"), "Finder 与桌面"),
+        ("finder-ext", "Finder 显示文件扩展名", "始终显示 .txt .app .png 等扩展名后缀", "com.apple.finder", "AppleShowAllExtensions", false, Some("Finder"), "Finder 与桌面"),
+        ("finder-hdd", "桌面显示内置硬盘图标", "在桌面直接显示 Macintosh HD 内置磁盘图标", "com.apple.finder", "ShowHardDrivesOnDesktop", false, Some("Finder"), "Finder 与桌面"),
+        ("finder-ext-disk", "桌面显示外接磁盘与 U 盘", "接入 U 盘/移动硬盘时直接在桌面出现图标", "com.apple.finder", "ShowExternalHardDrivesOnDesktop", true, Some("Finder"), "Finder 与桌面"),
+        ("dock-autohide", "Dock 栏自动隐藏", "鼠标移开时自动收起底部 Dock，扩大可用屏幕空间", "com.apple.dock", "autohide", false, Some("Dock"), "Dock 栏"),
+        ("dock-recents", "Dock 显示最近使用的应用", "默认开启；关闭后 Dock 右侧不再自动冒出最近打开的软件", "com.apple.dock", "show-recents", true, Some("Dock"), "Dock 栏"),
+        ("safari-dev", "Safari 开发菜单", "开启后 Safari 菜单栏出现「开发」菜单，可查看网页源码/调试", "com.apple.Safari", "IncludeDevelopMenu", false, None, "其他应用"),
+        ("screenshot-shadow", "截图不带窗口阴影", "开启后 Cmd+Shift+4 窗口截图周围不再带一圈灰色阴影边框", "com.apple.screencapture", "disable-shadow", false, Some("SystemUIServer"), "其他应用"),
+        ("ns-recent-docs", "菜单「最近使用的项目」清空", "隐藏系统「  → 最近使用的项目 」列表里的历史文件（关=0）", "NSGlobalDomain", "NSRecentDocumentsLimit", true, None, "其他应用"),
+    ];
+    specs.iter().map(|(id, title, detail, dom, key, def_true, _restart, cat)| {
+        let mut is_on = read_defaults_bool(dom, key, *def_true);
+        if *id == "ns-recent-docs" {
+            // 特殊：NSRecentDocumentsLimit 非 0 表示显示最近项目
+            is_on = fsutil::run_process("/usr/bin/defaults", &["read", dom, key], 5).stdout.trim().parse::<i32>().unwrap_or(10) != 0;
+        }
+        SimpleToggle {
+            id: id.to_string(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            is_on,
+            category: cat,
+        }
+    }).collect()
+}
+
+pub fn apply_simple_toggle(id: &str, on: bool) -> Result<String, String> {
+    let specs: &[(&str, &str, &str, bool, Option<&str>)] = &[
+        ("finder-hidden", "com.apple.finder", "AppleShowAllFiles", false, Some("Finder")),
+        ("finder-ext", "com.apple.finder", "AppleShowAllExtensions", false, Some("Finder")),
+        ("finder-hdd", "com.apple.finder", "ShowHardDrivesOnDesktop", false, Some("Finder")),
+        ("finder-ext-disk", "com.apple.finder", "ShowExternalHardDrivesOnDesktop", false, Some("Finder")),
+        ("dock-autohide", "com.apple.dock", "autohide", false, Some("Dock")),
+        ("dock-recents", "com.apple.dock", "show-recents", false, Some("Dock")),
+        ("safari-dev", "com.apple.Safari", "IncludeDevelopMenu", false, None),
+        ("screenshot-shadow", "com.apple.screencapture", "disable-shadow", false, Some("SystemUIServer")),
+    ];
+    for (sid, dom, key, _d, restart) in specs {
+        if *sid == id {
+            let v = if on { "true" } else { "false" };
+            let r = fsutil::run_process("/usr/bin/defaults", &["write", dom, key, "-bool", v], 8);
+            if !r.ok() {
+                return Err(format!("defaults write 失败: {}", r.stderr.trim()));
+            }
+            if let Some(t) = restart {
+                let _ = fsutil::run_process("/usr/bin/killall", &[t], 5);
+            }
+            let extra = if *restart == None { "（重新打开对应 App 后生效）" } else { "" };
+            return Ok(format!("已{}「{}」{}", if on { "开启" } else { "关闭" }, id, extra));
+        }
+    }
+    if id == "ns-recent-docs" {
+        let v = if on { "10" } else { "0" };
+        let r = fsutil::run_process("/usr/bin/defaults", &["write", "NSGlobalDomain", "NSRecentDocumentsLimit", "-int", v], 8);
+        if r.ok() {
+            return Ok("已更新「最近使用的项目」设置（重新打开菜单或注销后生效）".into());
+        }
+        return Err(r.stderr);
+    }
+    if id == "tap-to-click" {
+        let v = if on { "1" } else { "0" };
+        let r = fsutil::run_process("/usr/bin/defaults", &["write", "NSGlobalDomain", "com.apple.mouse.tapBehavior", "-int", v], 8);
+        if r.ok() {
+            return Ok("触控板轻点点击偏好已写入（注销并重新登录后全局完全生效）".into());
+        }
+        return Err(r.stderr);
+    }
+    Err(format!("未知开关: {id}"))
+}
+
+pub fn gatekeeper_allow_anywhere() -> bool {
+    let r = fsutil::run_process("/usr/sbin/spctl", &["--master-status"], 5);
+    r.stdout.to_lowercase().contains("disabled")
+}
+
+pub fn set_gatekeeper_allow_anywhere(allow: bool) -> Result<String, String> {
+    let flag = if allow { "--master-disable" } else { "--master-enable" };
+    run_admin_shell_batch(&[format!("/usr/sbin/spctl {} && /usr/sbin/spctl --status", flag)])?;
+    Ok(if allow {
+        "已开启「任何来源」App 允许安装（Gatekeeper 已放宽，请仅安装可信来源软件）".into()
+    } else {
+        "已恢复 Gatekeeper 默认保护（仅允许 App Store 与已认证开发者）".into()
+    })
+}
+
+pub fn is_dark_mode() -> bool {
+    fsutil::run_process("/usr/bin/defaults", &["read", "NSGlobalDomain", "AppleInterfaceStyle"], 5).stdout.trim() == "Dark"
+}
+
+pub fn set_dark_mode(dark: bool) -> Result<(), String> {
+    let on_off = if dark { "true" } else { "false" };
+    let script = format!("tell application \"System Events\" to tell appearance preferences to set dark mode to {}", on_off);
+    let r = fsutil::run_process("/usr/bin/osascript", &["-e", &script], 10);
+    if r.ok() { Ok(()) } else { Err(r.stderr.trim().to_string()) }
+}
+
+/// 系统强调色 AppleAccentColor 数值映射
+pub fn accent_color_index() -> i32 {
+    fsutil::run_process("/usr/bin/defaults", &["read", "NSGlobalDomain", "AppleAccentColor"], 5).stdout.trim().parse::<i32>().unwrap_or(0)
+}
+
+pub fn set_accent_color_index(idx: i32) -> Result<(), String> {
+    if !(-3..=6).contains(&idx) { return Err("无效的强调色编号".into()); }
+    let v = idx.to_string();
+    let r = fsutil::run_process("/usr/bin/defaults", &["write", "NSGlobalDomain", "AppleAccentColor", "-int", &v], 8);
+    if r.ok() {
+        // 通知偏好变更让系统刷新（未完全生效的窗口重开应用即可）
+        let _ = fsutil::run_process("/usr/bin/killall", &["cfprefsd"], 5);
+        Ok(())
+    } else {
+        Err(r.stderr)
+    }
+}
+
+pub fn system_overview() -> (String, String) {
+    let csr = fsutil::run_process("/usr/bin/csrutil", &["status"], 5).stdout.trim().to_string();
+    let gk = fsutil::run_process("/usr/sbin/spctl", &["--status"], 5).stdout.trim().to_string();
+    (csr, gk)
+}

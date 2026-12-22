@@ -1,0 +1,11 @@
+/target/
+/build/
+/dist/
+/release/
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Alma 本地工作快照（不公开）
+.alma-snapshots/

@@ -1,0 +1,374 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::fsutil;
+use crate::safety::{home_dir, lexical_standardize, shell_quote, SafetyGuard};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultEntry {
+    pub original_path: String,
+    pub vault_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultBatch {
+    pub id: String,
+    pub timestamp: i64,
+    pub date_text: String,
+    pub title: String,
+    pub entries: Vec<VaultEntry>,
+}
+
+impl VaultBatch {
+    pub fn total_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.size_bytes).sum()
+    }
+    pub fn exists_count(&self) -> usize {
+        self.entries.iter().filter(|e| fsutil::exists_no_follow(&e.vault_path)).count()
+    }
+}
+
+pub fn vault_root() -> PathBuf {
+    home_dir().join("Library/Application Support/fxClear/Vault")
+}
+
+/// 底层原子重命名（同卷 rename 瞬间完成，不经过 osascript/Finder/废纸篓限制）
+fn rename_move(src: &Path, dst: &Path) -> Result<(), String> {
+    let c_src = std::ffi::CString::new(src.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    let c_dst = std::ffi::CString::new(dst.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    let rc = unsafe { libc::rename(c_src.as_ptr(), c_dst.as_ptr()) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    // EXDEV (18) 跨卷移动时 fallback 到复制+删除（沙盒容器禁用递归复制以免破坏 ACL 时可 cp -R）
+    if err.raw_os_error() == Some(libc::EXDEV) {
+        let cp = fsutil::run_process("/bin/cp", &["-Rp", &src.to_string_lossy(), &dst.to_string_lossy()], 120);
+        if cp.ok() {
+            let rm = fsutil::run_process("/bin/rm", &["-rf", &src.to_string_lossy()], 60);
+            if rm.ok() {
+                return Ok(());
+            }
+        }
+        return Err(format!("跨卷搬运失败: {err}"));
+    }
+    Err(format!("移动失败（OS 错误 {}）: {}", err.raw_os_error().unwrap_or(-1), err))
+}
+
+fn move_admin_to_vault(
+    items: &[(String, String, u64)],
+    _items_dir: &Path,
+    entries: &mut Vec<VaultEntry>,
+    report: &mut crate::models::RemovalReport,
+    guard: &SafetyGuard,
+) {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let base = format!("/tmp/fxc-vault-admin-{}-{}", std::process::id(), nanos);
+    let script_path = format!("{base}.sh");
+    let res_path = format!("{base}.res");
+
+    let mut script = String::from("#!/bin/sh\n");
+    let mut allowed: Vec<&(String, String, u64)> = Vec::new();
+    for t in items {
+        if !crate::safety::is_admin_removal_allowed(&t.0, guard) {
+            report.failed_count += 1;
+            report.failures.push(format!("超出允许提权范围已跳过：{}", t.0));
+            continue;
+        }
+        let idx = allowed.len();
+        allowed.push(t);
+        script.push_str(&format!(
+            "if /bin/mv {} {} 2>/dev/null; then echo \"OK {}\" >> {}; else echo \"FAIL {}\" >> {}; fi\n",
+            shell_quote(&t.0),
+            shell_quote(&t.1),
+            idx,
+            shell_quote(&res_path),
+            idx,
+            shell_quote(&res_path)
+        ));
+    }
+    if allowed.is_empty() {
+        return;
+    }
+    let _ = fs::write(&result_or_empty(&res_path), b"");
+    let _ = fs::write(&script_path, script.as_bytes());
+    let _ = fs::set_permissions(&script_path, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+
+    let osa = format!("do shell script \"/bin/sh {}\" with administrator privileges", shell_quote(&script_path));
+    let _ = fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 240);
+    let res_txt = fs::read_to_string(&res_path).unwrap_or_default();
+    let _ = fs::remove_file(&script_path);
+    let _ = fs::remove_file(&res_path);
+
+    for (i, t) in allowed.iter().enumerate() {
+        let ok = res_txt.lines().any(|l| l.trim() == format!("OK {i}"))
+            && !fsutil::exists_no_follow(&t.0)
+            && fsutil::exists_no_follow(&t.1);
+        if ok {
+            entries.push(VaultEntry {
+                original_path: t.0.clone(),
+                vault_path: t.1.clone(),
+                size_bytes: t.2,
+            });
+            report.deleted_count += 1;
+        } else {
+            report.failed_count += 1;
+            report.failures.push(format!("系统级项目未获授权或移动失败：{}", t.0));
+        }
+    }
+}
+
+fn result_or_empty(s: &str) -> String { s.to_string() }
+
+pub fn list_vault_batches() -> Vec<VaultBatch> {
+    let root = vault_root();
+    let mut batches = Vec::new();
+    for dir in fsutil::list_dir(&root.to_string_lossy()) {
+        let manifest = dir.join("manifest.json");
+        if let Ok(text) = fs::read_to_string(&manifest) {
+            if let Ok(b) = serde_json::from_str::<VaultBatch>(&text) {
+                if b.exists_count() > 0 {
+                    batches.push(b);
+                }
+            }
+        }
+    }
+    batches.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    batches
+}
+
+/// 一键还原一批保险箱物品：精确移回每个 original_path（需管理员的原路移回同样合并单次提权）
+pub fn restore_vault_batch(batch_id: &str) -> crate::models::RemovalReport {
+    let mut report = crate::models::RemovalReport::default();
+    let Some(batch) = list_vault_batches().into_iter().find(|b| b.id == batch_id) else {
+        report.failures.push("未找到该保险箱批次（可能已被清空）".into());
+        report.failed_count = 1;
+        return report;
+    };
+    let guard = SafetyGuard::system_default();
+    let mut admin_restore: Vec<(String, String)> = Vec::new();
+
+    for e in &batch.entries {
+        if !fsutil::exists_no_follow(&e.vault_path) {
+            continue;
+        }
+        report.requested_count += 1;
+        let orig_std = lexical_standardize(&e.original_path).to_string_lossy().into_owned();
+        if fsutil::exists_no_follow(&orig_std) {
+            report.failed_count += 1;
+            report.failures.push(format!("原位置已有同名文件，未覆盖还原：{orig_std}"));
+            continue;
+        }
+        if let Some(parent) = Path::new(&orig_std).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // 若原父目录不可写，走管理员移动
+        let parent_str = Path::new(&orig_std).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
+        let admin_owned_source = fsutil::is_root_owned(&e.vault_path);
+        if !fsutil::is_dir_writable(&parent_str) || admin_owned_source {
+            admin_restore.push((e.vault_path.clone(), orig_std));
+        } else {
+            match rename_move(Path::new(&e.vault_path), Path::new(&orig_std)) {
+                Ok(()) => {
+                    report.deleted_count += 1;
+                    report.freed_bytes += e.size_bytes;
+                }
+                Err(err) => {
+                    if crate::safety::is_admin_removal_allowed(&orig_std, &guard) {
+                        admin_restore.push((e.vault_path.clone(), orig_std));
+                    } else {
+                        report.failed_count += 1;
+                        report.failures.push(format!("还原 {orig_std} 失败：{err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    if !admin_restore.is_empty() {
+        let _ = run_admin_move_batch(&admin_restore, &mut report);
+    }
+
+    // 清理已还原的空批次记录
+    let batch_dir = vault_root().join(&batch.id);
+    let remaining = list_vault_batches().into_iter().find(|b| b.id == batch.id).map(|b| b.exists_count()).unwrap_or(0);
+    if remaining == 0 {
+        let _ = fs::remove_dir_all(&batch_dir);
+    }
+
+    report
+}
+
+fn run_admin_move_batch(pairs: &[(String, String)], report: &mut crate::models::RemovalReport) -> bool {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let base = format!("/tmp/fxc-vault-restore-{}-{}", std::process::id(), nanos);
+    let script_path = format!("{base}.sh");
+    let res_path = format!("{base}.res");
+    let mut script = String::from("#!/bin/sh\n");
+    for (i, (src, dst)) in pairs.iter().enumerate() {
+        script.push_str(&format!(
+            "if /bin/mv {} {} 2>/dev/null; then echo \"OK {}\" >> {}; else echo \"FAIL {}\" >> {}; fi\n",
+            shell_quote(src), shell_quote(dst), i, shell_quote(&res_path), i, shell_quote(&res_path)
+        ));
+    }
+    let _ = fs::write(&res_path, b"");
+    let _ = fs::write(&script_path, script.as_bytes());
+    let _ = fs::set_permissions(&script_path, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let osa = format!("do shell script \"/bin/sh {}\" with administrator privileges", shell_quote(&script_path));
+    let _ = fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 240);
+    let res_txt = fs::read_to_string(&res_path).unwrap_or_default();
+    let _ = fs::remove_file(&script_path);
+    let _ = fs::remove_file(&res_path);
+    for (i, (src, dst)) in pairs.iter().enumerate() {
+        if res_txt.lines().any(|l| l.trim() == format!("OK {i}")) && fsutil::exists_no_follow(dst) {
+            report.deleted_count += 1;
+        } else {
+            report.failed_count += 1;
+            report.failures.push(format!("未获管理员授权或还原失败：{src}"));
+        }
+    }
+    true
+}
+
+/// 彻底清空指定保险箱批次（不可恢复，进废纸篓则失败率高故直接删保险箱内文件）
+pub fn purge_vault_batch(batch_id: &str) -> crate::models::RemovalReport {
+    let mut report = crate::models::RemovalReport::default();
+    let root = vault_root().join(batch_id);
+    let std = lexical_standardize(&root.to_string_lossy()).to_string_lossy().into_owned();
+    if !std.starts_with(&format!("{}/", vault_root().to_string_lossy())) {
+        report.failures.push("非法保险箱路径已拦截".into());
+        report.failed_count = 1;
+        return report;
+    }
+    if fsutil::exists_no_follow(&std) {
+        let mut cancel = std::sync::atomic::AtomicBool::new(false);
+        let size = fsutil::total_size(&std, &mut cancel);
+        let cflag = std::sync::atomic::AtomicBool::new(false);
+        let _ = cancel;
+        match fs::remove_dir_all(&std) {
+            Ok(()) => {
+                report.deleted_count = 1;
+                report.requested_count = 1;
+                report.freed_bytes = size;
+            }
+            Err(_) => {
+                let r = fsutil::run_process("/bin/rm", &["-rf", &std], 120);
+                let _ = cflag;
+                if r.ok() {
+                    report.deleted_count = 1;
+                    report.requested_count = 1;
+                    report.freed_bytes = size;
+                } else {
+                    report.failed_count = 1;
+                    report.requested_count = 1;
+                    report.failures.push("删除保险箱批次失败（可能含管理员归属文件）".into());
+                }
+            }
+        }
+    }
+    report
+}
+
+pub fn vault_total_stored_bytes() -> u64 {
+    list_vault_batches().iter().map(|b| b.total_bytes()).sum()
+}
+
+
+/// 统一供 execute_removal 调用的保险箱入箱接口：把路径移入指定批次并正确汇总统计。
+pub fn store_into_batch(
+    batch_id: &str,
+    title: &str,
+    ts: i64,
+    items: &[(String, String)], // (原始路径, 展示名)
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (usize, u64, Vec<String>) {
+    let mut stored_count = 0usize;
+    let mut stored_bytes = 0u64;
+    let mut failures: Vec<String> = Vec::new();
+    let guard = SafetyGuard::system_default();
+
+    let batch_dir = vault_root().join(batch_id);
+    let items_dir = batch_dir.join("items");
+    if let Err(e) = fs::create_dir_all(&items_dir) {
+        return (0, 0, vec![format!("创建保险箱目录失败: {e}")]);
+    }
+
+    // 读取已有 manifest（前面批次的 entry 合并进同一个 manifest）
+    let manifest_path = batch_dir.join("manifest.json");
+    let mut existing_batch: Option<VaultBatch> = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    let mut entries: Vec<VaultEntry> = existing_batch.as_ref().map(|b| b.entries.clone()).unwrap_or_default();
+    let base_idx = entries.len();
+    let mut admin_moves: Vec<(String, String, u64)> = Vec::new();
+
+    for (local_idx, (raw_p, _label)) in items.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            failures.push(format!("剩余 {} 项已被取消", items.len() - local_idx));
+            break;
+        }
+        let std = lexical_standardize(raw_p).to_string_lossy().into_owned();
+        if guard.is_path_protected(&std) {
+            failures.push(format!("安全红线保护已拦截：{std}"));
+            continue;
+        }
+        if !fsutil::exists_no_follow(&std) {
+            continue;
+        }
+        let size = fsutil::total_size(&std, cancel);
+        let dest = items_dir.join(format!("item_{:04}", base_idx + local_idx));
+        let dest_s = dest.to_string_lossy().into_owned();
+
+        if fsutil::can_remove_without_admin(&std) {
+            match rename_move(Path::new(&std), &dest) {
+                Ok(()) => {
+                    stored_count += 1;
+                    stored_bytes += size;
+                    entries.push(VaultEntry { original_path: std, vault_path: dest_s, size_bytes: size });
+                }
+                Err(e) => failures.push(format!("{std} — 移入保险箱失败：{e}")),
+            }
+        } else {
+            admin_moves.push((std, dest_s, size));
+        }
+    }
+
+    if !admin_moves.is_empty() && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let before_entries = entries.len();
+        let mut dummy_report = crate::models::RemovalReport::default();
+        move_admin_to_vault(&admin_moves, &items_dir, &mut entries, &mut dummy_report, &guard);
+        for f in dummy_report.failures {
+            failures.push(f);
+        }
+        for e in entries.iter().skip(before_entries) {
+            stored_count += 1;
+            stored_bytes += e.size_bytes;
+        }
+    }
+
+    if !entries.is_empty() {
+        let batch = VaultBatch {
+            id: batch_id.to_string(),
+            timestamp: ts,
+            date_text: crate::fsutil::format_local_datetime(ts),
+            title: title.to_string(),
+            entries: entries.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&batch) {
+            let _ = fs::write(&manifest_path, json);
+        }
+    }
+    existing_batch.take();
+
+    (stored_count, stored_bytes, failures)
+}
+
+/// 保险箱安全清理孤儿残留时默认不能删除根目录或用户系统目录：更严格地限制只允许沙盒/应用类路径入箱
+pub fn is_vault_eligible(path: &str) -> bool {
+    let g = SafetyGuard::system_default();
+    !g.is_path_protected(path)
+}

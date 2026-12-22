@@ -1,0 +1,250 @@
+use cpui::{Color, Sizing, Ui};
+
+use crate::state::FxClearApp;
+use crate::views::shell::{bay_container, top_beam};
+
+const ACCENTS: [(&str, u32); 8] = [
+    ("冰蓝紫", 0xA5B4FC),
+    ("靛蓝 Indigo", 0x6366F1),
+    ("青瓷绿", 0x0D9488),
+    ("薄荷浅绿", 0xB5E8B0),
+    ("琥珀暖黄", 0xE8D4B0),
+    ("珊瑚红", 0xFCA5A5),
+    ("石墨中性灰", 0x525252),
+    ("樱花粉", 0xF9A8D4),
+];
+
+pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
+    
+
+    top_beam(ui, "", "主题外观与字体", "", |ui| {
+        ui.text("主题与字号实时生效").text_sm().muted();
+    });
+
+    bay_container(ui, |ui| {
+        // ===== 主题结构梁 =====
+        ui.column().w_fill().bordered().rounded(6).p(16).gap(12).children(|ui| {
+            ui.text("主题配色").font_bold().text_size(15);
+
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text("基础主题预设").text_sm().muted().w(150);
+                let mut t_idx = match app.config.theme_preset.as_str() {
+                    "tundra_light" => 1usize,
+                    "concrete" => 2,
+                    _ => 0,
+                };
+                ui.tabs(&mut t_idx, &[(0usize, "深岩蓝灰"), (1, "浅岩灰"), (2, "石墨黑")]);
+                let new_p = ["tundra", "tundra_light", "concrete"][t_idx];
+                if new_p != app.config.theme_preset {
+                    app.config.theme_preset = new_p.to_string();
+                    app.config.appearance_sync();
+                    app.save_cfg();
+                    app.theme_applied_key.clear();
+                }
+            });
+
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text("深浅外观模式").text_sm().muted().w(150);
+                let mut m = app.config.theme_mode as usize;
+                ui.tabs(&mut m, &[(0usize, "跟随系统"), (1, "浅色"), (2, "深色")]);
+                if m as u8 != app.config.theme_mode {
+                    app.config.theme_mode = m as u8;
+                    app.save_cfg();
+                    app.theme_applied_key.clear();
+                }
+            });
+
+            ui.text("强调色（用于主按钮、选中焦点等关键节点，克制定量使用）").text_sm().muted();
+            let mut use_custom = app.config.use_custom_accent;
+            ui.checkbox(&mut use_custom, "自定义强调色（覆盖预设默认色）");
+            if use_custom != app.config.use_custom_accent {
+                app.config.use_custom_accent = use_custom;
+                if use_custom && app.config.accent_hex == 0 {
+                    app.config.accent_hex = 0xA5B4FC;
+                }
+                app.save_cfg();
+                app.theme_applied_key.clear();
+            }
+
+            if app.config.use_custom_accent {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    for (name, hex) in ACCENTS {
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            let active = app.config.accent_hex == hex;
+                            let c = Color::hex(hex);
+                            ui.canvas(Sizing::FILL, 28).paint(move |p| {
+                                let (w, h) = p.size();
+                                p.rounded(cpui::Rect::new(0.0, 0.0, w, h), 4.0, c);
+                            });
+                            if active {
+                                ui.text("● 使用中").text_sm().font_semibold();
+                            } else if ui.button(name).small().ghost().clicked() {
+                                app.config.accent_hex = hex;
+                                app.save_cfg();
+                                app.theme_applied_key.clear();
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        // ===== 字体排版梁 =====
+        ui.column().w_fill().bordered().rounded(6).p(16).gap(12).children(|ui| {
+            ui.text("字体排版").font_bold().text_size(15);
+
+            // 延迟加载系统字体列表（仅在进入字体设置时后台扫描一次）
+            if app.system_fonts.is_empty() && !app.system_fonts_loading {
+                app.system_fonts_loading = true;
+                let tx = app.tx.clone();
+                if let Some(w) = app.waker.clone() {
+                    std::thread::spawn(move || {
+                        let fonts = fxcore::font_enum::list_system_font_families();
+                        let _ = tx.send(crate::worker::WorkerMsg::SystemFontsLoaded(fonts));
+                        w.wake();
+                    });
+                }
+            }
+
+            ui.row().w_fill().gap(12).items_center().children(|ui| {
+                ui.text("界面字体").text_sm().muted().w(150);
+                if ui.button(if app.font_preset_is_builtin() { "内置黑体（默认）" } else { "当前使用系统字体" }).small().outline().clicked() {
+                    app.config.font_preset = "source_han".to_string();
+                    app.save_cfg();
+                    app.hot_reload_interface_with_fonts();
+                }
+            });
+
+            ui.column().w_fill().pl(162).gap(6).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text_input(&mut app.font_search_filter).placeholder("搜索系统字体名（如 PingFang、Heiti、Songti、Menlo）…").icon(cpui::IconName::Search).w_fill();
+                    let mut apply_clicked = false;
+                    let cur_display = if app.config.font_preset == "system" {
+                        app.config.custom_font_name.clone()
+                    } else {
+                        "内置思源黑体（已打包）".to_string()
+                    };
+
+                    // 构建下拉候选：value 直接用系统字体数组下标（过滤不影响映射回原索引）
+                    let q = app.font_search_filter.trim().to_lowercase();
+                    let mut opts: Vec<(usize, String)> = Vec::new();
+                    // 常用精选置顶（仅在搜索匹配或未搜索时展示）
+                    let favorites = ["PingFang SC", "Hiragino Sans GB", "STHeiti", "Songti SC", "Kaiti SC", "LXGW WenKai", "Helvetica Neue", "Menlo", "Monaco", "JetBrains Mono"];
+                    let mut cur_sel_idx = None;
+                    for f in favorites {
+                        if (q.is_empty() || f.to_lowercase().contains(&q)) && app.system_fonts.iter().any(|sf| sf == f) {
+                            let pos = app.system_fonts.iter().position(|sf| sf == f).unwrap();
+                            opts.push((pos, format!("★ {}", f)));
+                            if cur_display == f { cur_sel_idx = Some(pos); }
+                        }
+                    }
+                    for (i, f) in app.system_fonts.iter().enumerate() {
+                        if opts.len() > 120 { break; }
+                        if !q.is_empty() && !f.to_lowercase().contains(&q) { continue; }
+                        if !opts.iter().any(|(idx, _)| *idx == i) {
+                            opts.push((i, f.clone()));
+                            if cur_display == *f { cur_sel_idx = Some(i); }
+                        }
+                    }
+                    if opts.is_empty() {
+                        opts.push((usize::MAX, "（无匹配字体，请调整搜索词）".to_string()));
+                    }
+
+                    let mut val = cur_sel_idx.or_else(|| if app.config.font_preset == "system" { None } else { app.system_fonts.iter().position(|f| f == "PingFang SC") }).or_else(|| if app.font_select_value < app.system_fonts.len() { Some(app.font_select_value) } else { None }).unwrap_or(0);
+                    if !opts.iter().any(|(k, _)| *k == val) {
+                        val = opts[0].0;
+                    }
+                    ui.select(&mut val, &opts).w(340);
+                    if val != usize::MAX && opts.iter().any(|(k, _)| *k == val) {
+                        app.font_select_value = val;
+                    }
+
+                    if ui.button("应用字体").small().primary().disabled(app.font_select_value >= app.system_fonts.len()).clicked() {
+                        apply_clicked = true;
+                    }
+                    if apply_clicked {
+                        let chosen = app.system_fonts[app.font_select_value].clone();
+                        app.config.font_preset = "system".to_string();
+                        app.config.custom_font_name = chosen;
+                        app.save_cfg();
+                        app.hot_reload_interface_with_fonts();
+                    }
+                });
+                let loading_txt = if app.system_fonts_loading && app.system_fonts.is_empty() { "正在加载系统字体目录…" } else { "选择后点「应用字体」立即切换，当前页面与扫描结果自动保留，无需手动重启" };
+                ui.text(loading_txt).text_sm().muted();
+            });
+
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text("字体大小缩放").text_sm().muted().w(150);
+                let mut s_idx = match app.config.font_scale {
+                    85 => 0usize, 90 => 1, 110 => 3, 120 => 4, _ => 2,
+                };
+                ui.tabs(&mut s_idx, &[(0usize, "85%"), (1, "90%"), (2, "100%"), (3, "110%"), (4, "120%")]);
+                let new_s = [85u32, 90, 100, 110, 120][s_idx];
+                if new_s != app.config.font_scale {
+                    app.config.font_scale = new_s;
+                    app.save_cfg();
+                    app.theme_applied_key.clear();
+                }
+            });
+
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text("基准字号").text_sm().muted().w(150);
+                let mut b_idx = match app.config.font_base_size {
+                    12 => 0usize, 14 => 2, 15 => 3, _ => 1,
+                };
+                ui.tabs(&mut b_idx, &[(0usize, "12px"), (1, "13px"), (2, "14px"), (3, "15px")]);
+                let new_b = [12u32, 13, 14, 15][b_idx];
+                if new_b != app.config.font_base_size {
+                    app.config.font_base_size = new_b;
+                    app.save_cfg();
+                    app.theme_applied_key.clear();
+                }
+            });
+
+            ui.column().w_fill().bg_muted().rounded(6).p(12).gap(4).children(|ui| {
+                ui.text("字体实时预览：Mac 深度卸载与开发清理 · 历史大文件清理 49.0 MB · 版本 v0.2.0").text_sm().w_fill();
+                ui.text("A b c X Y Z 0 1 2 3 —— 钢筋混凝土结构 · 荷载传递 · Blob 对象树").text_sm().mono().muted().w_fill();
+            });
+        });
+
+        // ===== 默认清理模式与其他配置 =====
+        ui.column().w_fill().bordered().rounded(6).p(16).gap(12).children(|ui| {
+            ui.text("默认行为与权限").font_bold().text_size(15);
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text("默认处理模式").text_sm().muted().w(150);
+                let mut mi = (app.config.default_mode).min(2) as usize;
+                ui.tabs(&mut mi, &[(0usize, "保险箱暂存（推荐）"), (1, "移到废纸篓"), (2, "直接彻底删除")]);
+                if mi as u8 != app.config.default_mode {
+                    app.config.default_mode = mi as u8;
+                    app.app_mode_idx = mi;
+                    app.dev_mode_idx = mi;
+                    app.orphan_mode_idx = mi;
+                    app.agent_mode_idx = mi;
+                    app.save_cfg();
+                }
+            });
+            let mut spot = app.config.scan_use_spotlight;
+            ui.checkbox(&mut spot, "深度卸载扫描时使用 Spotlight 元数据补充定位");
+            if spot != app.config.scan_use_spotlight {
+                app.config.scan_use_spotlight = spot;
+                app.save_cfg();
+            }
+
+            ui.row().w_fill().gap(8).pt(4).children(|ui| {
+                if ui.button("完全磁盘访问设置").small().outline().clicked() {
+                    fxcore::macos::open_full_disk_access_settings();
+                }
+                if ui.button("App 管理权限设置").small().outline().clicked() {
+                    fxcore::macos::open_app_management_settings();
+                }
+                if ui.button("打开配置与数据目录").small().ghost().clicked() {
+                    if let Some(h) = std::env::home_dir() {
+                        fxcore::macos::open_in_finder(&h.join("Library/Application Support/fxClear").to_string_lossy());
+                    }
+                }
+            });
+        });
+    });
+
+}

@@ -1,0 +1,191 @@
+# 澄净 fxClear
+
+> **澄净**（英文名 **fxClear**）—— 一款基于 **Rust + CPUI** 打造的 macOS 原生深度卸载与系统清理工具。
+> 极速启动、低内存占用、深度挖掘隐藏残留，集开发环境缓存、AI Coding Agent 缓存、Docker 空间、Git 历史大对象瘦身、端口网络拓扑监控、启动项与隐私权限治理于一体。
+
+[![Language](https://img.shields.io/badge/language-Rust%202024-orange.svg)](https://www.rust-lang.org/)
+[![UI Framework](https://img.shields.io/badge/UI-CPUI%200.4-blueviolet)](https://github.com/DEEIX-AI/cpui)
+[![Platform](https://img.shields.io/badge/platform-macOS%2013%2B-black.svg)](https://www.apple.com/macos/)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+## 功能亮点
+
+### 1. 深度应用卸载与「保险箱暂存」回滚
+- 自动识别 `/Applications`、`~/Applications`、Homebrew Cask / Formula，支持**直接把任意 `.app` 拖进窗口**分析。
+- **多路深度残留挖掘**：覆盖 70+ 标准与隐藏目录（`Library` 支持、偏好、缓存、HTTPStorages、WebKit、LaunchAgents/Daemons、PrivilegedHelperTools、软链接溯源、Spotlight 元数据、pkg 安装回执等）。
+- **藏得深的也能挖出来**：
+  - 读取沙盒容器 `.com.apple.containermanagerd.metadata.plist` 中的 `MCMMetadataIdentifier` 反查 **UUID 命名的隐藏容器**；
+  - 解析 `codesign` 提取 `TeamIdentifier` 与 `com.apple.security.application-groups` 定位 App Group 共享容器；
+  - 读取 `LaunchAgents` / `LaunchDaemons` 二进制 plist 内部 `Program` / `ProgramArguments` 找出引用应用内部程序的后台守护；
+  - 扫描 `/usr/local/bin` 等目录中**指向 `.app` 包内部的命令行符号链接**；
+  - 对 `pkgutil` 安装回执走官方 `pkgutil --forget` 注销，不粗暴删账本。
+- **保险箱暂存模式（默认推荐）**：用底层原子 `rename()` 把待删文件搬进 fxClear 保险箱并记录原路径，不经过 Finder、不卡死，也不触发 macOS 对沙盒容器的废纸篓 513 拦截。在「清理记录 → 时光机保险箱」可**一键精确放回原处**。
+
+### 2. AI Coding Agent 缓存清理
+支持 **Claude Code（CLI + 桌面版）、Codex、OpenCode、Gemini CLI、Cursor、Trae、Qoder、Pi、OMP** 共 9 类 AI 编程生态。
+- 纯缓存、运行日志、临时快照默认勾选；**会话历史与文件编辑快照默认不勾选**。
+- 会话历史支持按「保留 7 / 14 / 30 / 90 天」筛选，只清理超过天数未修改的 `.jsonl` 会话文件，最近对话仍能正常 `--resume`。
+- **硬编码安全红线**：`auth.json`、`.credentials.json`、`config.toml`、`CLAUDE.md`、`AGENTS.md`、`settings.json`、插件目录、用户自定义规则与 Hooks 永不列出。
+
+### 3. Git 历史大文件（blob 对象）清理
+支持**直接拖入任意 Git 仓库目录**。
+- **真正的 git object 分析**：基于 `git rev-list` + `git cat-file --batch-check` 扫描所有分支与 Tag 可达的 `blob` 对象，按 SHA 去重找出超过阈值（1/5/10/50 MB）的大对象，区分「最新代码仍引用」与「仅历史残留」。
+- **双模式清理**：
+  - 当前版本提交：执行定向 `git rm`（或 `--cached` 保留磁盘文件并写入 `.gitignore`）+ 独立 `git commit`（绝不把其他未暂存修改带进提交）；
+  - 重写历史移除 git 对象：通过字节级流式解析 `git fast-export --show-original-ids` → 按精确 `original-oid` 剔除目标 blob → `git fast-import` 重写所有分支引用。
+- **安全可逆闭环**：
+  - 改写前严格检查工作区干净、无进行中的 merge/rebase（不满足安全拒绝）；
+  - 自动创建 `refs/fxclear-backup/` 备份引用保护原始对象；
+  - 改写后默认不立即物理删除，提供**「一键回滚恢复原历史」**与**「确认无误后执行 GC 真正释放磁盘空间」**两个选择，绝不自动执行 `git push`。
+
+### 4. 应用更新（Homebrew）
+通过 `brew outdated` 检测可升级包，一键调用官方 `brew upgrade --cask` / `brew upgrade` 串行升级，内置实时命令输出控制台；自动区分 App Store 与自更新应用并引导对应渠道。
+
+### 5. Docker 清理
+先校验本机 `unix://` context 与引擎状态（远程 context 保护不碰、引擎未运行不自动启动），展示 `docker system df`；支持官方 `builder prune` / `image prune` / `container prune` / `volume prune`（危险项默认不勾选并醒目标红）与逐个镜像查看（在用的禁止勾选，`docker rmi` 不加 `-f`）。
+
+### 6. 孤儿残留与考古挖掘
+- **铁证判定**：启动项指向的业务二进制是否还存在于磁盘、空白 plist 空壳检测、同厂商存活保护。
+- **时间画像与活跃保护**：自动计算最后写入时间，45 天内仍有写入的非铁证目录自动降级为「不建议动」并默认隐藏，防止误伤非标准位置仍在运行的软件。
+- **按软件家族聚合卡片** + **考古点名挖掘**（输入记得卸载过的软件名跨 Library 深挖）。
+
+### 7. 端口网络流量星图与图形化进程监控
+- **动态流量画布**：30fps 平滑渲染粒子流光效果——绿色粒子流代表数据流入（下行），蓝紫色粒子流代表数据发出（上行），粒子速度与密度随实时网卡吞吐量动态变化；节点呼吸波纹光圈、中心 Mac 旋转能量环；右侧同步绘制最近 60 秒实时吞吐面积波形图。
+- **一键排查占用**：点击星图任意节点直接查看占用程序完整启动命令、PID、用户与绑定地址，识别对局域网开放端口（`0.0.0.0`），支持优雅退出、强杀（二次确认）或跳转卸载对应软件。
+- **进程可视化**：CPU / 内存 Top 8 横向条形图 + 列表内嵌占用迷你进度条，系统关键进程加锁保护。
+
+### 8. 启动项、隐私权限残留与隐藏系统开关
+- **启动项管理**：查看并禁用/恢复用户与系统级 `LaunchAgents` / `LaunchDaemons`，禁用后 plist 备份保存可随时还原。
+- **过期权限残留清理**：
+  - 自动扫描「系统设置 → 通知」里已卸载软件残留的通知条目，备份后无损清除；
+  - 隐私权限授权库（TCC）残留记录扫描与精确清理（开启「完全磁盘访问」后自动读取比对），或使用苹果官方 `tccutil` 按 Bundle ID 手动点名重置权限记录，无需特殊权限。
+- **隐藏系统开关**：Gatekeeper「允许任何来源」（含风险确认与单次提权）、系统强调色切换、深浅色模式、Finder 隐藏文件/扩展名/磁盘图标、Dock 自动隐藏与最近应用、Safari 开发菜单、截图去阴影等。
+
+### 9. 外观与字体自由配置
+- 主题预设（深岩蓝灰 / 浅岩灰 / 石墨黑）、自定义强调色、浅色/深色/跟随系统实时生效。
+- **系统字体下拉选择（按需延迟加载系统字体目录）**：支持搜索过滤系统已安装字体族，点「应用字体」后**自动保存并原地恢复当前页面与扫描结果完成字体切换**，无需用户手动重启或重新扫描；支持字号缩放（85%~120%）与基准字号实时调节。
+
+## 界面预览
+
+| 深度应用卸载 | 端口网络流量星图 |
+| --- | --- |
+| ![深度卸载](docs/screenshots/uninstall.png) | ![端口流量星图](docs/screenshots/ports-flow.png) |
+| **Coding Agent 缓存** | **Git 历史大文件清理** |
+| ![Agent 缓存](docs/screenshots/agents.png) | ![Git 清理](docs/screenshots/git-cleaner.png) |
+
+## 安装
+
+### 方式一：下载 Release 安装包（推荐）
+前往 [Releases](https://github.com/fitzyyf/fxClear/releases) 下载最新版本的 `chengjing-macos-arm64.zip`（Apple Silicon），解压后把 **澄净.app** 拖入 `/Applications` 即可。
+
+> 由于未使用付费 Apple Developer 证书签名（采用本地 ad-hoc 签名），首次打开如果提示「无法验证开发者」，请右键点击 App 图标选择「打开」，或到「系统设置 → 隐私与安全性」中点击「仍要打开」。
+
+### 方式二：命令行与源码编译
+需要 macOS 13+、Rust 1.89+（edition 2024）、Python 3（仅打包图标时使用，只用标准库）。
+
+```bash
+git clone https://github.com/fitzyyf/fxClear.git
+cd fxClear
+
+# 一键编译 release、生成 AppIcon.icns、打包本地签名并安装「澄净.app」与 CLI fxclear
+./Scripts/build-app.sh --install
+```
+
+安装产物：
+- 图形界面：`/Applications/澄净.app`（可在启动台或 Spotlight 搜「澄净」打开）
+- 命令行：`~/.local/bin/fxclear`（或 `/usr/local/bin/fxclear`，`dist/fxclear` 下也有独立副本）
+
+开发调试模式：
+```bash
+cargo run -p fxapp          # 启动 CPUI 桌面界面
+cargo test -p fxcore        # 运行全部核心单元测试与集成测试（含 Git 对象真实仓库往返测试）
+```
+
+## 命令行工具（`fxclear`）
+
+所有删除类命令**默认只读预览（dry-run）**，加 `--apply` 才会真正执行；非交互管道环境必须显式指定 `--yes`，防止把 EOF 误当确认。
+
+```bash
+fxclear list [--sizes] [--json]          # 列出已安装应用
+fxclear scan Shottr                      # 只读深度残留扫描预览
+fxclear uninstall "Shottr"               # 预览卸载计划（不删除）
+fxclear uninstall "Shottr" --apply --yes # 确认执行卸载（默认进保险箱可还原）
+
+fxclear dev                              # 开发包缓存与运行时预览
+fxclear agent-cache                      # AI Coding Agent 缓存预览
+fxclear agent-cache --apply --yes        # 执行默认勾选的纯缓存/日志清理
+
+fxclear git-blobs <仓库目录> --min-mb 10  # 扫描 Git 历史中 >=10MB 的 blob 对象
+fxclear outdated                         # brew outdated 检查可升级包
+fxclear docker                           # Docker 引擎状态与镜像列表
+fxclear port [端口号]                     # 查看端口占用（如 fxclear port 8080）
+fxclear orphans                          # 无主残留只读扫描
+fxclear vault                            # 查看保险箱暂存批次与还原
+fxclear history                          # 查看历史清理记录
+```
+
+## 架构设计
+
+采用 Cargo Workspace 三 crate 分层，核心引擎与 UI 完全解耦：
+
+```mermaid
+flowchart LR
+    subgraph Apps["应用层"]
+        UI["crates/fxapp<br/>CPUI immediate-mode 桌面界面"]
+        CLI["crates/fxcli<br/>fxclear 命令行"]
+    end
+
+    subgraph Core["crates/fxcore 纯 Rust 核心引擎"]
+        INV["AppInventory / LeftoverScanner"]
+        DEV["DevCleaner / AgentCleaner"]
+        GIT["GitCleaner (blob 流式重写)"]
+        NET["PortMgr / NetworkFlow / ProcessMgr"]
+        SYS["LaunchTweaks / TccCleaner"]
+        SAFE["SafetyGuard / RemovalEngine / Vault"]
+    end
+
+    UI <-->|"crossbeam-channel 消息流<br/>+ CPUI Waker 异步唤醒"| Core
+    CLI --> Core
+    Core --> MacOS["macOS 原生接口<br/>AppKit / CoreText / NSFileManager<br/>launchctl / tccutil / spctl / pkgutil<br/>Homebrew / Docker CLI"]
+```
+
+### 为什么历史清理能安全反悔
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Scanning: 拖入/选择 Git 目录
+    Scanning --> Ready: 返回大 blob 列表
+    Ready --> Precheck: 用户确认「重写历史」
+    Precheck --> Idle: 工作区脏 / merge 中（拒绝执行）
+    Precheck --> BackupRefs: 检查通过，事务创建备份引用
+    BackupRefs --> FastImport: fast-export 流过滤目标 blob
+    FastImport --> Rollback: 导入异常或取消 → 自动恢复原 refs
+    FastImport --> VerifiedPending: 导入成功并同步工作区（暂不 GC）
+    VerifiedPending --> Idle: 用户点「回滚」恢复全部原分支 SHA
+    VerifiedPending --> GCPrune: 用户确认无误 → 删除备份引用并 git gc
+    GCPrune --> [*]: .git 物理空间释放完成
+```
+
+## 参考项目与鸣谢
+
+「澄净」的代码由 Rust 独立编写，在实现过程中参考了以下优秀开源项目的设计思想、架构理念与安全契约，在此特别感谢：
+
+1. **[Winc](https://github.com/DEEIX-AI/winc)**（DEEIX-AI）—— 桌面代码编辑器。
+   - 参考内容：技术栈选型（**Rust + CPUI**）、Cargo 多 crate 分层架构（核心库 / 桌面端 / CLI 分离）、启动速度与界面响应理念。
+2. **[CPUI](https://github.com/DEEIX-AI/cpui)**（DEEIX-AI）—— 用 Rust 编写的 immediate-mode CPU 渲染原生 UI 框架（Apache-2.0）。
+   - 使用方式：本项目的全部桌面界面直接基于 `cpui 0.4` 构建。
+3. **[Pearcleaner](https://github.com/alienator88/Pearcleaner)**（alienator88）—— macOS 开源卸载清理工具。
+   - 参考内容：macOS Library 各残留子目录位置清单、二层厂商子目录搜索策略、UUID 容器 `MCMMetadataIdentifier` 元数据反查思路、`codesign` 提取 TeamID/App Groups、名称边界匹配与系统排除规则思路。**未复制其 Swift 源码**。
+4. **[Mole](https://github.com/tw93/mole)**（tw93）—— 命令行系统清理工具。
+   - 参考内容：开发缓存分级保护策略、密钥与凭证保护边界（如 `~/.npmrc`、gradle 签名配置等）、非交互终端 TTY 确认安全门、Docker 仅操作本机 Unix Socket 引擎且不直接删虚拟磁盘的安全契约、owner 命令清理原则。**未复制其 Shell 源码**。
+5. **字体与许可**：
+   - 内嵌子集字体：**思源黑体 Source Han Sans SC**（Adobe 与 Google 开源，遵循 [SIL Open Font License 1.1](crates/fxapp/assets/fonts/OFL.txt)）。
+
+## 开源协议
+
+本项目代码基于 [MIT License](LICENSE) 开源。内嵌思源黑体字体文件遵循 SIL OFL 1.1 许可，界面框架 CPUI 遵循 Apache-2.0 许可。
+
+---
+
+⚠️ **使用提示**：删除操作不可逆（除非使用默认的「保险箱暂存」模式）。清理个人数据、Git 重写历史或修改系统开关前，请仔细核对勾选项与提示说明。

@@ -1,0 +1,84 @@
+use fxcore::docker_mgr::{DockerImage, DockerStatus};
+use fxcore::models::{
+    AppTarget, DevCleanItem, LeftoverItem, OrphanItem, PlannedItem, RemovalMode, RemovalReport,
+};
+use fxcore::launch_tweaks::{LaunchItem, SimpleToggle};
+use fxcore::tcc_cleaner::{NotificationOrphan, TccOrphanRow};
+use fxcore::git_cleaner::{GitCleanResult, GitLargeBlob, GitRepoInfo};
+use std::collections::HashMap;
+use fxcore::models::AgentCacheItem;
+use fxcore::port_mgr::PortBinding;
+use fxcore::process_mgr::ProcessInfo;
+use fxcore::updater::UpdateCandidate;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecKind {
+    UninstallApp,
+    CleanDev,
+    CleanOrphans,
+    CleanDocker,
+    CleanAgents,
+}
+
+pub enum WorkerMsg {
+    AppsLoaded { job_gen: u64, apps: Vec<AppTarget> },
+    AppSize { job_gen: u64, id: String, size: u64 },
+    LeftoverUpdate { job_gen: u64, stage: String, items: Vec<LeftoverItem>, done: bool },
+    DevLoaded { job_gen: u64, items: Vec<DevCleanItem> },
+    DevItemSize { job_gen: u64, id: String, size: u64 },
+    OrphanProgress { job_gen: u64, stage: String, count: usize },
+    OrphansLoaded { job_gen: u64, items: Vec<OrphanItem> },
+    OrphanItemSize { job_gen: u64, id: String, size: u64 },
+    ExecProgress { job_gen: u64, stage: String, done: usize, total: usize },
+    ExecDone {
+        job_gen: u64,
+        kind: ExecKind,
+        report: RemovalReport,
+        target: Option<AppTarget>,
+    },
+    UpdateCheckStage(String),
+    UpdatesLoaded(Vec<UpdateCandidate>),
+    UpgradeLog(String),
+    UpgradeOneDone { name: String, ok: bool },
+    UpgradeAllDone { ok: usize, fail: usize },
+    DockerLoaded { status: DockerStatus, images: Vec<DockerImage> },
+    ProcsLoaded(Vec<ProcessInfo>),
+    PortsLoaded(Vec<PortBinding>),
+    ExcavateStage(String),
+    ExcavateDone { keyword: String, items: Vec<OrphanItem> },
+    VaultTaskDone { label: String, mode: RemovalMode, toast_msg: String, report: RemovalReport },
+    AgentItemsLoaded(Vec<AgentCacheItem>),
+    AgentItemSizes(HashMap<String, u64>),
+    GitInspectResult { result: std::result::Result<GitRepoInfo, String> },
+    GitScanStage(String),
+    GitScanDone { result: std::result::Result<(GitRepoInfo, Vec<GitLargeBlob>), String> },
+    GitCleanStage(String),
+    GitCleanDone { result: std::result::Result<GitCleanResult, String>, summary_text: String },
+    GitFinalActionDone { title: String, message: String, ok: bool, dot_before: u64, dot_after: u64 },
+    LaunchItemsLoaded(Vec<LaunchItem>),
+    LaunchActionDone(std::result::Result<String, String>),
+    PrivacyScanDone {
+        notifs: Vec<NotificationOrphan>,
+        tcc_rows: std::result::Result<Vec<TccOrphanRow>, String>,
+        fda_ok: bool,
+    },
+    PrivacyCleanDone(std::result::Result<String, String>),
+    TogglesLoaded { list: Vec<SimpleToggle>, gk: bool, dark: bool, accent: i32, csr: String },
+    TweakActionDone(std::result::Result<String, String>),
+    SystemFontsLoaded(Vec<String>),
+}
+
+
+pub struct PendingExec {
+    pub kind: ExecKind,
+    pub history_title: String,
+    pub dialog_title: String,
+    pub mode: RemovalMode,
+    pub items: Vec<PlannedItem>,
+    pub terminate_app: Option<(String, String)>,
+    pub target: Option<AppTarget>,
+    pub admin_count: usize,
+    pub has_command: bool,
+    pub est_bytes: u64,
+    pub extra_warning: Option<String>,
+}

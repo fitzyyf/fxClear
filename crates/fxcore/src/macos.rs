@@ -1,0 +1,195 @@
+#![allow(non_snake_case)]
+
+use std::collections::HashSet;
+use std::process::Command;
+use std::time::Duration;
+
+use objc2::rc::Retained;
+use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSRunningApplication, NSWorkspace};
+use objc2::runtime::AnyObject;
+use objc2_foundation::{NSDictionary, NSString};
+
+use crate::fsutil;
+
+pub fn is_bundle_installed(bundle_id: &str) -> bool {
+    if bundle_id.trim().is_empty() {
+        return false;
+    }
+    let ws = NSWorkspace::sharedWorkspace();
+    let s = NSString::from_str(bundle_id);
+    ws.URLForApplicationWithBundleIdentifier(&s).is_some()
+}
+
+pub fn installed_bundle_ids_map(bundle_ids: &[String]) -> HashSet<String> {
+    let ws = NSWorkspace::sharedWorkspace();
+    let mut out = HashSet::new();
+    for b in bundle_ids {
+        let s = NSString::from_str(b);
+        if ws.URLForApplicationWithBundleIdentifier(&s).is_some() {
+            out.insert(b.clone());
+        }
+    }
+    out
+}
+
+pub fn running_bundle_ids() -> HashSet<String> {
+    let ws = NSWorkspace::sharedWorkspace();
+    let apps = ws.runningApplications();
+    let mut out = HashSet::new();
+    for app in apps.iter() {
+        if let Some(bid) = app.bundleIdentifier() {
+            out.insert(bid.to_string());
+        }
+    }
+    out
+}
+
+pub fn terminate_running_app(bundle_id: &str, app_path: &str) {
+    let mut pids = HashSet::new();
+    if !bundle_id.is_empty() {
+        let apps: Retained<objc2_foundation::NSArray<NSRunningApplication>> =
+            NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id));
+        for app in apps.iter() {
+            let pid = app.processIdentifier();
+            if pid > 0 && pid != std::process::id() as i32 {
+                app.terminate();
+                pids.insert(pid);
+            }
+        }
+    }
+
+    // 对命令行中包含该 .app 内部路径的 Helper 进程也发 SIGTERM
+    if app_path.ends_with(".app") {
+        let pattern = format!("{}/", app_path);
+        let res = fsutil::run_process("/usr/bin/pgrep", &["-f", &pattern], 5);
+        if res.ok() {
+            for line in res.stdout.lines() {
+                if let Ok(pid) = line.trim().parse::<i32>() {
+                    if pid > 0 && pid != std::process::id() as i32 {
+                        unsafe { libc::kill(pid, libc::SIGTERM) };
+                        pids.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    if pids.is_empty() {
+        return;
+    }
+
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(2500) {
+        let alive = pids.iter().any(|&pid| unsafe { libc::kill(pid, 0) } == 0);
+        if !alive {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    for &pid in &pids {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    std::thread::sleep(Duration::from_millis(150));
+}
+
+pub fn app_icon_png(path: &str) -> Option<Vec<u8>> {
+    let ws = NSWorkspace::sharedWorkspace();
+    let icon: Retained<NSImage> = ws.iconForFile(&NSString::from_str(path));
+    let tiff = icon.TIFFRepresentation()?;
+    let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+    let png = unsafe {
+        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::<_, AnyObject>::new())
+    }?;
+    Some(png.to_vec())
+}
+
+/// 直接离屏绘制为 64×64 RGBA 字节（供 CPUI Bitmap::from_rgba 使用，不依赖 PNG 编解码）
+pub fn app_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    use objc2::{class, msg_send};
+    use objc2_app_kit::{NSCalibratedRGBColorSpace, NSWorkspace};
+
+    const S: isize = 64;
+    let ws = NSWorkspace::sharedWorkspace();
+    let icon = ws.iconForFile(&NSString::from_str(path));
+    unsafe {
+        let rep: objc2::rc::Retained<AnyObject> = msg_send![
+            msg_send![class!(NSBitmapImageRep), alloc],
+            initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>(),
+            pixelsWide: S,
+            pixelsHigh: S,
+            bitsPerSample: 8isize,
+            samplesPerPixel: 4isize,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: NSCalibratedRGBColorSpace,
+            bytesPerRow: 0isize,
+            bitsPerPixel: 0isize
+        ];
+        let ctx: *mut AnyObject = msg_send![class!(NSGraphicsContext), graphicsContextWithBitmapImageRep: &*rep];
+        if ctx.is_null() {
+            return None;
+        }
+        let prev: *mut AnyObject = msg_send![class!(NSGraphicsContext), currentContext];
+        let _: () = msg_send![class!(NSGraphicsContext), setCurrentContext: ctx];
+        let rect = objc2_foundation::NSRect {
+            origin: objc2_foundation::NSPoint { x: 0.0, y: 0.0 },
+            size: objc2_foundation::NSSize { width: S as f64, height: S as f64 },
+        };
+        let _: () = msg_send![&*icon, drawInRect: rect];
+        let _: () = msg_send![class!(NSGraphicsContext), setCurrentContext: prev];
+
+        let data: *mut u8 = msg_send![&*rep, bitmapData];
+        if data.is_null() {
+            return None;
+        }
+        let bpr: isize = msg_send![&*rep, bytesPerRow];
+        let mut out = vec![0u8; (S * S * 4) as usize];
+        for y in 0..S {
+            let src_row = data.offset(y * bpr);
+            for x in 0..S {
+                let px = src_row.offset(x * 4);
+                let r = *px;
+                let g = *px.add(1);
+                let b = *px.add(2);
+                let a = *px.add(3);
+                let (or, og, ob) = if a > 0 && a < 255 {
+                    let af = a as u32;
+                    (
+                        ((r as u32 * 255 + af / 2) / af).min(255) as u8,
+                        ((g as u32 * 255 + af / 2) / af).min(255) as u8,
+                        ((b as u32 * 255 + af / 2) / af).min(255) as u8,
+                    )
+                } else {
+                    (r, g, b)
+                };
+                let dst = (y * S * 4 + x * 4) as usize;
+                out[dst] = or;
+                out[dst + 1] = og;
+                out[dst + 2] = ob;
+                out[dst + 3] = a;
+            }
+        }
+        Some((64, 64, out))
+    }
+}
+
+pub fn reveal_in_finder(path: &str) {
+    let _ = Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
+}
+
+pub fn open_in_finder(path: &str) {
+    let _ = Command::new("/usr/bin/open").arg(path).spawn();
+}
+
+pub fn open_app_management_settings() {
+    let _ = Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")
+        .spawn();
+}
+
+pub fn open_full_disk_access_settings() {
+    let _ = Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        .spawn();
+}
