@@ -64,6 +64,15 @@ pub fn print_help() {
   fxclear ps [--cpu]
       查看占用最高的进程（默认按内存，--cpu 按 CPU）
 
+  fxclear agent-cache [--days 30] [--apply --yes]
+      AI Coding Agent 缓存清理预览与执行（默认清理纯缓存/日志，会话历史按天数筛选）
+
+  fxclear git-blobs <目录> [--min-mb 10] [--rewrite --yes] [--rollback ID --yes] [--gc ID --yes]
+      Git 历史大文件（blob 对象）扫描、历史重写、一键回滚与 GC 释放空间
+
+  fxclear vault [restore <批次ID> [--yes]]
+      查看保险箱暂存批次或将指定批次精确还原到原位置
+
   fxclear history [--json]
       查看历史清理记录
 
