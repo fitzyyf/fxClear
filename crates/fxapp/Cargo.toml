@@ -10,6 +10,7 @@ name = "fxapp"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 fxcore = { path = "../fxcore" }
 cpui = { version = "0.4.3", features = ["png"] }
 crossbeam-channel = "0.5"
@@ -20,3 +21,4 @@ serde_json = "1"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = { version = "0.3", features = ["NSGraphics"] }
+

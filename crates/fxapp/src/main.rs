@@ -6,6 +6,8 @@ mod state;
 mod theme;
 mod views;
 mod worker;
+#[cfg(test)]
+mod ui_smoke_tests;
 
 use cpui::{Options};
 

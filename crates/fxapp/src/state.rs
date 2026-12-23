@@ -260,6 +260,9 @@ pub struct FxClearApp {
     pub social_reset_confirm_text: String,
     pub social_status_msg: String,
     pub social_cancel: Arc<AtomicBool>,
+    pub port_pending_kill: Option<(i32, u16)>,
+    pub social_running_cache: std::collections::HashMap<String, bool>,
+    pub social_running_last_poll: Option<std::time::Instant>,
 }
 
 impl FxClearApp {
@@ -492,6 +495,9 @@ impl FxClearApp {
             social_reset_confirm_text: String::new(),
             social_status_msg: String::new(),
             social_cancel: Arc::new(AtomicBool::new(false)),
+            port_pending_kill: None,
+            social_running_cache: std::collections::HashMap::new(),
+            social_running_last_poll: None,
         }
     }
 
@@ -899,7 +905,25 @@ impl FxClearApp {
             }
             WorkerMsg::AgentItemsLoaded(list) => {
                 self.agent_loading = false;
-                self.agent_checked = list.iter().filter(|i| i.default_selected).map(|i| i.id.clone()).collect();
+                // 若当前已有列表（即用户正在查看/操作勾选时触发的重扫），保留用户已有勾选状态，不用默认值覆盖用户操作；
+                // 仅对本次新出现的条目按 default_selected 默认处理，已消失的条目从勾选集合中移除。
+                if self.agent_items.is_empty() {
+                    self.agent_checked = list.iter().filter(|i| i.default_selected).map(|i| i.id.clone()).collect();
+                } else {
+                    let old_checked = self.agent_checked.clone();
+                    let old_known: std::collections::HashSet<&str> = self.agent_items.iter().map(|i| i.id.as_str()).collect();
+                    let new_ids: std::collections::HashSet<&str> = list.iter().map(|i| i.id.as_str()).collect();
+                    let mut next = std::collections::HashSet::new();
+                    for item in &list {
+                        if old_checked.contains(&item.id) {
+                            next.insert(item.id.clone());
+                        } else if !old_known.contains(item.id.as_str()) && item.default_selected {
+                            next.insert(item.id.clone());
+                        }
+                    }
+                    let _ = new_ids;
+                    self.agent_checked = next;
+                }
                 self.agent_items = list;
             }
             WorkerMsg::AgentItemSizes(map) => {
@@ -1124,9 +1148,26 @@ impl FxClearApp {
                     self.toasts.push((format!("升级未完成：{}", message.chars().take(40).collect::<String>()), 2));
                 }
             }
+            WorkerMsg::SocialRunningMap(m) => {
+                self.social_running_cache = m;
+            }
             WorkerMsg::SocialItemsLoaded(list) => {
                 self.social_loading = false;
-                self.social_checked = list.iter().filter(|i| i.default_selected).map(|i| i.id.clone()).collect();
+                if self.social_items.is_empty() {
+                    self.social_checked = list.iter().filter(|i| i.default_selected).map(|i| i.id.clone()).collect();
+                } else {
+                    let old_checked = self.social_checked.clone();
+                    let old_known: std::collections::HashSet<&str> = self.social_items.iter().map(|i| i.id.as_str()).collect();
+                    let mut next = std::collections::HashSet::new();
+                    for item in &list {
+                        if old_checked.contains(&item.id) {
+                            next.insert(item.id.clone());
+                        } else if !old_known.contains(item.id.as_str()) && item.default_selected {
+                            next.insert(item.id.clone());
+                        }
+                    }
+                    self.social_checked = next;
+                }
                 self.social_items = list;
             }
             WorkerMsg::SocialItemSize { id, size } => {

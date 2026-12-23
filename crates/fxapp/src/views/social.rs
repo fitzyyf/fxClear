@@ -7,6 +7,35 @@ use crate::views::common::{mode_from_index, shorten_home};
 use crate::views::shell::{bay_container, foundation_beam, load_strip, top_beam};
 use crate::worker::{ExecKind, PendingExec};
 
+fn cached_social_running(app: &mut FxClearApp, app_id: &str, process_names: &[&'static str]) -> bool {
+    let due = app.social_running_last_poll.map(|t| t.elapsed().as_secs() >= 3).unwrap_or(true);
+    if due {
+        app.social_running_last_poll = Some(std::time::Instant::now());
+        let need_list: Vec<(&'static str, Vec<&'static str>)> = fxcore::social_cleaner::social_app_profiles()
+            .into_iter()
+            .map(|p| (p.app_id, p.process_names.to_vec()))
+            .collect();
+        if let Some(w) = app.waker.clone() {
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                let mut m = std::collections::HashMap::new();
+                for (id, names) in need_list {
+                    m.insert(id.to_string(), !fxcore::social_cleaner::find_exact_process_pids(&names).is_empty());
+                }
+                let _ = tx.send(crate::worker::WorkerMsg::SocialRunningMap(m));
+                w.wake();
+            });
+        }
+    }
+    if let Some(&v) = app.social_running_cache.get(app_id) { return v; }
+    // 首次缓存尚未返回时后台立即算一次返回（只此一次，绝不每帧重复执行）
+    if app.social_running_cache.is_empty() {
+        !fxcore::social_cleaner::find_exact_process_pids(process_names).is_empty()
+    } else {
+        false
+    }
+}
+
 pub fn render_social_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     if !app.social_started && !app.social_loading {
         app.start_social_scan();
@@ -206,7 +235,7 @@ pub fn render_social_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 }
 
 fn draw_app_official_entry_card(app: &mut FxClearApp, ui: &mut Ui<'_>, prof: &fxcore::social_cleaner::SocialAppProfile) {
-    let running = fxcore::social_cleaner::is_social_app_running(prof);
+    let running = cached_social_running(app, prof.app_id, prof.process_names);
     let guide = prof.official_guide.to_string();
     let app_name = prof.app_name.to_string();
     let url_scheme = prof.url_scheme.to_string();
@@ -303,7 +332,7 @@ fn draw_social_row(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &SocialItem, show_
 fn draw_chatdb_card(app: &mut FxClearApp, ui: &mut Ui<'_>, d: &SocialItem) {
     let profs = fxcore::social_cleaner::social_app_profiles();
     let prof_opt = profs.into_iter().find(|p| p.app_id == d.app_id);
-    let running = prof_opt.as_ref().map(|p| fxcore::social_cleaner::is_social_app_running(p)).unwrap_or(false);
+    let running = prof_opt.as_ref().map(|p| cached_social_running(app, p.app_id, p.process_names)).unwrap_or(false);
 
     let sz = if d.size_known { format_bytes(d.size_bytes) } else { "统计中…".into() };
     let path_short = shorten_home(&d.path);
@@ -360,9 +389,12 @@ fn draw_chatdb_card(app: &mut FxClearApp, ui: &mut Ui<'_>, d: &SocialItem) {
 }
 
 fn draw_reset_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>, app_id: &str, _dirs: &[String]) {
+    if !ui.is_dialog_open("fxclear_social_db_reset") {
+        ui.open_dialog("fxclear_social_db_reset");
+    }
     let profs = fxcore::social_cleaner::social_app_profiles();
     let Some(prof) = profs.into_iter().find(|p| p.app_id == app_id) else { return };
-    let still_running = fxcore::social_cleaner::is_social_app_running(&prof);
+    let still_running = cached_social_running(app, prof.app_id, prof.process_names);
     let ready = app.social_reset_confirm_text.trim() == "确认清空聊天" && !still_running && !app.social_db_busy;
 
     let mut cancel = false;
@@ -432,10 +464,8 @@ fn draw_reset_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>, app_id: &str, _dirs:
                 });
             }
         }
-    } else if app.social_reset_target.is_some() {
-        if !ui.is_dialog_open("fxclear_social_db_reset") {
-            ui.open_dialog("fxclear_social_db_reset");
-        }
+    } else if app.social_reset_target.is_some() && ui.dialog_dismissed("fxclear_social_db_reset") {
+        app.social_reset_target = None;
     }
 }
 

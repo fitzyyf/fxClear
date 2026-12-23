@@ -72,6 +72,7 @@ pub enum WorkerMsg {
     SocialItemSize { id: String, size: u64 },
     SocialQuitDone(std::result::Result<String, String>),
     SocialChatDbResetDone(std::result::Result<String, String>),
+    SocialRunningMap(std::collections::HashMap<String, bool>),
     PortsLoadedWithRates(Vec<fxcore::port_mgr::PortBinding>, HashMap<i32, (f64, f64)>),
     UpdateCheckResult(std::result::Result<fxcore::self_update::RemoteRelease, String>),
     UpdateProgressLog(String),

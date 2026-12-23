@@ -949,11 +949,12 @@ dependencies = [
 
 [[package]]
 name = "fxapp"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "cpui",
  "crossbeam-channel",
  "fxcore",
+ "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -963,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "fxcli"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "fxcore",
  "serde_json",
@@ -971,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "fxcore"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "crossbeam-channel",
  "libc",

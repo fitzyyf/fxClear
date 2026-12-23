@@ -454,7 +454,8 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
                         ui.text("（无法读取：进程已退出或受系统权限保护）").text_sm().muted().w_fill();
                     } else {
                         let short = shorten_path(&p.cwd);
-                        ui.text(&short).text_sm().mono().w_fill().selectable().tooltip(&p.cwd);
+                        ui.text(&short).text_sm().mono().truncate().tooltip(&p.cwd);
+                        ui.spacer();
                         let cp = p.cwd.clone();
                         if ui.button("复制目录").small().ghost().clicked() {
                             ui.copy_text(&cp);
@@ -471,7 +472,8 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
                 if !p.exe_path.is_empty() {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text("程序路径").text_sm().font_medium().w(62);
-                        ui.text(&p.exe_path).text_sm().mono().muted().w_fill().selectable().truncate().tooltip(&p.exe_path);
+                        ui.text(&p.exe_path).text_sm().mono().muted().truncate().tooltip(&p.exe_path);
+                        ui.spacer();
                     });
                 }
 
@@ -529,9 +531,27 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
     }
     if let Some(pid) = term_pid { app.exec_signal_process(pid, false); app.start_port_refresh(true); }
     if let Some(pid) = kill_pid {
-        app.exec_signal_process(pid, true);
-        app.toasts.push((format!("已向 PID {} 发送强制结束信号", pid), 1));
-        app.start_port_refresh(true);
+        app.port_pending_kill = Some((pid, b.port));
+    }
+    if let Some((pid, port_no)) = app.port_pending_kill {
+        if !ui.is_dialog_open("fxclear_port_kill_confirm") {
+            ui.open_dialog("fxclear_port_kill_confirm");
+        }
+        if ui.alert_dialog("fxclear_port_kill_confirm", format!("强制结束占用 :{} 的进程（PID {}）？", port_no, pid))
+            .description("将向该进程发送 SIGKILL 立即终止，进程内尚未保存的数据可能丢失。建议优先点击「优雅退出」让程序自己保存并关闭。确认强制结束？")
+            .cancel("取消")
+            .confirm("确认强制结束")
+            .danger()
+            .confirmed()
+        {
+            app.exec_signal_process(pid, true);
+            app.port_pending_kill = None;
+            app.toasts.push((format!("已向 PID {} 发送强制结束信号", pid), 1));
+            app.start_port_refresh(true);
+        }
+        if ui.dialog_dismissed("fxclear_port_kill_confirm") {
+            app.port_pending_kill = None;
+        }
     }
     if let Some(a) = jump_app { app.open_app_uninstall_by_path(&a); }
 }

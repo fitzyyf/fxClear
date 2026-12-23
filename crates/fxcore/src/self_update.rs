@@ -148,11 +148,72 @@ fn updater_target_dir() -> PathBuf {
     home_dir().join("Library/Caches/fxClear/TargetCache")
 }
 
+/// 在指定的专用升级缓存目录准备指定 tag 的代码（与生产升级路径完全同一套实现，便于在本地临时 Git 仓库上做真实测试）
+pub fn prepare_upgrade_repo(
+    repo_url: &str,
+    udir: &Path,
+    target_tag: &str,
+    proxy: Option<&str>,
+    on_log: &impl Fn(&str),
+) -> Result<(), String> {
+    if !target_tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') || target_tag.starts_with('-') {
+        return Err(format!("非法的版本标签格式，已拦截：{target_tag}"));
+    }
+    if let Some(parent) = udir.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    if !udir.join(".git").is_dir() {
+        let _ = fs::remove_dir_all(udir);
+        on_log("首次建立增量升级缓存（浅克隆指定版本标签，只拉取该版本代码）…");
+        // 关键修复：直接 --branch <tag> --depth=50 克隆指定 Tag！避免裸 clone 只拉 main HEAD 拉不到旧 tag 的问题
+        let r = run_git_update_args(
+            None,
+            &["clone".into(), "--branch".into(), target_tag.into(), "--depth".into(), "50".into(), "--single-branch".into(), repo_url.into(), udir.to_string_lossy().into_owned()],
+            proxy,
+            150,
+        );
+        if !r.ok() {
+            let _ = fs::remove_dir_all(udir);
+            return Err(format!("首次拉取版本 {} 失败：{}（已自动清理半成品缓存，下次重试会重新拉取）", target_tag, r.stderr.trim().chars().take(200).collect::<String>()));
+        }
+    } else {
+        on_log(&format!("正在增量拉取版本 {} 的代码差异（仅传输变更部分）…", target_tag));
+        // 使用 git fetch origin tag <tag>（拉 tag 的原生专用语法，自动解析 tag 名到 refs/tags/，不会像 refspec 那样因已存在而拒绝更新）
+        let mut args = vec!["fetch".to_string(), "--depth".into(), "50".into(), "--force".into(), "origin".into(), "tag".into(), target_tag.into()];
+        let r = run_git_update_args(Some(udir), &args, proxy, 120);
+        if !r.ok() {
+            // 兜底：不带 --depth 直接 fetch tag 完整提交链
+            on_log("浅增量拉取未成功（可能跨版本历史较远），切换为直接拉取目标版本提交…");
+            args = vec!["fetch".to_string(), "--force".into(), "origin".into(), "tag".into(), target_tag.into()];
+            let r2 = run_git_update_args(Some(udir), &args, proxy, 180);
+            if !r2.ok() {
+                return Err(format!("从远端获取版本 {} 失败：{}", target_tag, r2.stderr.trim().chars().take(200).collect::<String>()));
+            }
+        }
+        on_log("代码差异增量拉取完成");
+    }
+
+    // 校验 tag 确实存在对应 commit（并剥离 annotated tag 指针取 commit）
+    let verify = run_git_update_args(Some(udir), &["rev-parse".into(), "--verify".into(), format!("refs/tags/{}^{{commit}}", target_tag)], None, 15);
+    if !verify.ok() || verify.stdout.trim().is_empty() {
+        return Err(format!("版本标签 {} 拉取后未在缓存仓库中找到对应的提交（git rev-parse 失败）", target_tag));
+    }
+
+    // 使用校验后的完整 commit SHA 切换（--detach <full-sha> 绝对无歧义，支持 annotated tag）
+    let commit_sha = verify.stdout.trim().to_string();
+    let co = run_git_update_args(Some(udir), &["checkout".into(), "--force".into(), "--detach".into(), commit_sha.clone()], None, 30);
+    if !co.ok() {
+        return Err(format!("切换到版本 {} 失败：{}", target_tag, co.stderr.chars().take(200).collect::<String>()));
+    }
+    Ok(())
+}
+
 /// 模式一：Git 源码增量拉取 + Cargo 增量编译升级（仅下载 commit 差异，几十~几百 KB）
 pub fn run_git_incremental_upgrade(
     target_tag: &str,
     cancel: &std::sync::atomic::AtomicBool,
-    on_log: impl Fn(&str),
+    on_log: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<String, String> {
     if !target_tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
         return Err("版本标签包含非法字符，已拦截".into());
@@ -166,34 +227,8 @@ pub fn run_git_incremental_upgrade(
     let url = format!("https://github.com/{GITHUB_OWNER_REPO}.git");
 
     on_log(&format!("开始增量拉取版本 {} 的代码差异（使用独立升级缓存目录，不影响你的开发目录）…", target_tag));
-    if !udir.join(".git").exists() {
-        let _ = fs::remove_dir_all(&udir);
-        on_log("首次初始化升级缓存仓库（浅克隆 --depth=50）…");
-        let mut args = vec!["clone".to_string(), "--depth".into(), "50".into(), url.clone(), udir.to_string_lossy().into_owned()];
-        let r = run_git_update_args(None, &args, proxy_s, 120);
-        if !r.ok() {
-            return Err(format!("git clone 失败：{}", r.stderr.chars().take(220).collect::<String>()));
-        }
-        args.clear();
-    } else {
-        let fetch = run_git_update_args(Some(&udir), &["fetch".into(), "--depth".into(), "50".into(), "origin".into(), format!("refs/tags/{target_tag}:refs/tags/{target_tag}")], proxy_s, 90);
-        if !fetch.ok() {
-            // 若 tag 已存在导致冲突，先更新远端分支再 checkout tag
-            let _ = run_git_update_args(Some(&udir), &["fetch".into(), "--depth".into(), "50".into(), "origin".into()], proxy_s, 90);
-        } else {
-            on_log("增量 fetch 完成（只下载了新增的代码差异）");
-        }
-    }
+    prepare_upgrade_repo(&url, &udir, target_tag, proxy_s, &on_log)?;
 
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err("用户取消了升级".into());
-    }
-
-    // 强制对齐到目标 tag（仅操作专用 UpdaterRepo 目录）
-    let co = run_git_update_args(Some(&udir), &["checkout".into(), "--force".into(), "--detach".into(), target_tag.into()], proxy_s, 30);
-    if !co.ok() {
-        return Err(format!("切换到版本 {} 失败：{}", target_tag, co.stderr.chars().take(200).collect::<String>()));
-    }
     let head_short = run_git_update_args(Some(&udir), &["rev-parse".into(), "--short".into(), "HEAD".into()], None, 10).stdout.trim().to_string();
     on_log(&format!("代码已对齐到 {}（commit {}），开始增量编译（复用编译缓存，只编译改动的部分）…", target_tag, head_short));
 
@@ -210,31 +245,76 @@ pub fn run_git_incremental_upgrade(
         .arg("--release")
         .arg("-p").arg("fxapp")
         .arg("-p").arg("fxcli")
+        // 关键修复：stdout 与 stderr 都必须被消费！设置 piped 却不读取会在管道满 64KB 后让子进程永久死锁！
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("无法启动 cargo 编译：{e}（请确认已安装 Rust 工具链）"))?;
 
-    // 读取 stderr 尾部用于展示/报错
+    let mut child_stdout = child.stdout.take();
     let mut child_stderr = child.stderr.take();
-    let stderr_log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let sl_clone = stderr_log.clone();
-    let t = std::thread::spawn(move || {
-        if let Some(mut s) = child_stderr.take() {
+    let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(Vec::<String>::new())));
+    let tail_c = stderr_tail.clone();
+
+    // stdout 消费线程：读取并丢弃（防管道阻塞死锁）
+    let t_out = std::thread::spawn(move || {
+        if let Some(s) = child_stdout.take() {
             use std::io::Read;
-            let mut text = String::new();
-            let _ = s.read_to_string(&mut text);
-            if let Ok(mut g) = sl_clone.lock() {
-                *g = text.chars().take(8000).collect();
+            let mut buf = [0u8; 4096];
+            let mut s = s;
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 { break; }
+            }
+        }
+    });
+
+    let on_log = std::sync::Arc::new(on_log);
+    let on_log_t = on_log.clone();
+    // stderr 实时消费线程：逐行实时回调给界面显示，同时保留末尾 20 行供报错使用
+    let t_err = std::thread::spawn(move || {
+        if let Some(s) = child_stderr.take() {
+            use std::io::BufRead;
+            let reader = std::io::BufReader::new(s);
+            for line in reader.lines() {
+                let Ok(l) = line else { break };
+                let trimmed = l.trim();
+                if !trimmed.is_empty() && (trimmed.starts_with("Compiling") || trimmed.starts_with("Finished") || trimmed.starts_with("error") || trimmed.starts_with("warning: `")) {
+                    on_log_t(&format!("  {}", trimmed.chars().take(140).collect::<String>()));
+                }
+                if let Ok(mut q) = tail_c.lock() {
+                    q.push_back(l);
+                    if q.len() > 20 { q.pop_front(); }
+                }
             }
         }
     });
 
     on_log("cargo 增量编译进行中（首次建缓存约 1~3 分钟，后续升级通常只需 30~60 秒）…");
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let _ = t.join();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = t_out.join();
+                    let _ = t_err.join();
+                    return Err("用户取消了升级编译".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("等待编译进程状态出错：{e}"));
+            }
+        }
+    };
+    let _ = t_out.join();
+    let _ = t_err.join();
+    let tail_text = stderr_tail.lock().map(|q| q.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    let stderr_log_msg = tail_text;
     if !status.success() {
-        let msg = stderr_log.lock().map(|g| g.chars().take(500).collect::<String>()).unwrap_or_default();
+        let msg = stderr_log_msg.chars().take(600).collect::<String>();
         return Err(format!("源码编译失败：\n{msg}"));
     }
 
@@ -254,7 +334,7 @@ pub fn run_git_incremental_upgrade(
 pub fn run_release_package_upgrade(
     release: &RemoteRelease,
     cancel: &std::sync::atomic::AtomicBool,
-    on_log: impl Fn(&str),
+    on_log: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<String, String> {
     // 找 App 安装包 asset（排除 cli）
     let asset = release.assets.iter().find(|a| a.name.ends_with(".zip") && !a.name.to_lowercase().contains("cli"));

@@ -264,25 +264,32 @@ pub fn set_launch_enabled(item: &LaunchItem, enable: bool) -> Result<String, Str
             fs::create_dir_all(orig_parent).map_err(|e| format!("创建启动目录失败: {e}"))?;
         }
 
+        let domain_target = if item.scope == LaunchScope::SystemDaemon { "system".to_string() } else { format!("gui/{uid}") };
         if item.needs_admin {
             let mut lines = vec![
                 format!("/bin/mv {} {}", shell_quote(&item.plist_path), shell_quote(&target_plist.to_string_lossy())),
                 format!("/usr/sbin/chown root:wheel {}", shell_quote(&target_plist.to_string_lossy())),
                 format!("/bin/chmod 644 {}", shell_quote(&target_plist.to_string_lossy())),
-                format!("/bin/launchctl bootstrap {}/ {} >/dev/null 2>&1 || /bin/launchctl bootstrap {}/ {} >/dev/null 2>&1 || true",
-                    item.scope.domain_label(), shell_quote(&target_plist.to_string_lossy()), item.scope.domain_label(), shell_quote(&target_plist.to_string_lossy()))
-                    .replace("bootstrap system/ ", "bootstrap system ")
-                    .replace("bootstrap gui/ ", &format!("bootstrap gui/{}/ ", "")).trim().to_string(),
             ];
-            // 修正 bootstrap target（去掉多余的 /）
-            lines.truncate(3);
-            let domain_target = if item.scope == LaunchScope::SystemDaemon { "system".to_string() } else { format!("gui/{uid}") };
-            lines.push(format!("/bin/launchctl bootstrap {} {} >/dev/null 2>&1 || true", domain_target, shell_quote(&target_plist.to_string_lossy())));
+            lines.push(format!("/bin/launchctl enable {}/{} >/dev/null 2>&1 || true", domain_target, item.label));
+            // 启动加载（若已加载则改用 kickstart 重启，返回非零时不吞错掩盖在 bootout 后重试）
+            lines.push(format!("/bin/launchctl bootstrap {} {} >/dev/null 2>&1 || ( /bin/launchctl bootout {}/{} >/dev/null 2>&1 ; /bin/launchctl bootstrap {} {} )",
+                domain_target, shell_quote(&target_plist.to_string_lossy()), domain_target, item.label, domain_target, shell_quote(&target_plist.to_string_lossy())));
             run_admin_shell_batch(&lines)?;
         } else {
             fs::rename(&item.plist_path, &target_plist).map_err(|e| format!("移动 plist 恢复原目录失败: {e}"))?;
-            let _ = run_domain_cmd(&["enable", &format!("gui/{uid}/{}", item.label)]);
-            let _ = run_domain_cmd(&["bootstrap", &format!("gui/{uid}"), &target_plist.to_string_lossy()]);
+            run_domain_cmd(&["enable", &format!("gui/{}/{}", uid, item.label)]);
+            let bs = run_domain_cmd(&["bootstrap", &format!("gui/{uid}"), &target_plist.to_string_lossy()]);
+            if !bs.ok() {
+                // 若因为已存在同名 service（比如 system 残留）导致 bootstrap 报 5，先 bootout 再 bootstrap 一次；若仍失败，搬回原备份位置不弄丢文件
+                let _ = run_domain_cmd(&["bootout", &format!("gui/{}/{}", uid, item.label)]);
+                let bs2 = run_domain_cmd(&["bootstrap", &format!("gui/{uid}"), &target_plist.to_string_lossy()]);
+                if !bs2.ok() {
+                    // 回滚搬移，避免 plist 移走了但加载失败让用户找不到
+                    let _ = fs::rename(&target_plist, &item.plist_path);
+                    return Err(format!("加载服务 {} 失败（已自动恢复原禁用位置，未丢失配置）：{}", item.label, bs2.stderr.trim().chars().take(160).collect::<String>()));
+                }
+            }
         }
         return Ok(format!("已恢复启用 {}（已加载到后台服务）", item.label));
     } else {
