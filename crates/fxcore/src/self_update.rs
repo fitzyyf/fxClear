@@ -101,9 +101,11 @@ pub fn detect_system_proxy() -> Option<String> {
 }
 
 fn curl_to_file(url: &str, out_path: &Path, proxy: Option<&str>, timeout: u64) -> Result<(), String> {
+    let t_str = timeout.to_string();
+    // --speed-limit 32768 --speed-time 12：若连续 12 秒平均下载速度低于 32KB/s（直连 GitHub 慢拉），立即中止直连走系统代理重试
     let base = [
-        "-sSL", "--fail", "--retry", "2", "--connect-timeout", "10", "-m",
-        &timeout.to_string(), "-A", "ChengJing-Delta-Updater",
+        "-sSL", "--fail", "--connect-timeout", "8", "--speed-limit", "32768", "--speed-time", "12", "-m",
+        t_str.as_str(), "-A", "ChengJing-Delta-Updater",
         "-o", &out_path.to_string_lossy(),
     ];
     let refs_base: Vec<&str> = base.iter().map(|s| s.as_ref()).collect();
@@ -170,14 +172,16 @@ pub fn run_delta_patch_upgrade(
         )
     })?;
 
-    let cur_ver = CURRENT_VERSION;
+    // 读取磁盘上目标 App 的 Info.plist 版本号（而非当前进程编译时常量，保证磁盘真实版本判断准确）
+    let gui_target = locate_current_gui_binary();
     let target_ver = release.version_number();
+    let disk_ver = read_disk_app_version(&gui_target).unwrap_or_else(|| CURRENT_VERSION.to_string());
 
-    // 版本保护：同版本或低版本不执行升级
-    if !is_newer_version(&release.version_number(), cur_ver) {
-        return Err(format!("当前已是 v{}，无需升级（目标版本为 {}）", cur_ver, release.version_number()));
+    if !is_newer_version(&target_ver, &disk_ver) {
+        return Err(format!("目标应用已是 v{}，无需升级（远端目标版本为 {}）", disk_ver, target_ver));
     }
 
+    let cur_ver = disk_ver;
     on_log(&format!("准备从 v{} 升级到 {}（唯一渠道：增量补丁包）", cur_ver, release.tag_name));
     on_log(&format!("增量包文件：{}（下载大小约 {:.1} KB）", asset.name, asset.size as f64 / 1024.0));
     on_log("特点：只下载新旧二进制间的差异字节，无需 Cargo 编译、无需下载完整安装包。");
@@ -227,7 +231,6 @@ pub fn run_delta_patch_upgrade(
         return Err(format!("增量包目标版本（{}）与所选 Release 版本（{}）不一致，已中止", header.to_version, target_ver));
     }
 
-    let gui_target = locate_current_gui_binary();
     let cli_target = home_dir().join(".local/bin/fxclear");
     let cli_arg = if cli_target.exists() { Some(cli_target.as_path()) } else { None };
 
@@ -269,4 +272,18 @@ mod tests {
         };
         assert_eq!(rel.find_delta_asset_for().unwrap().browser_download_url, "u2");
     }
+}
+
+fn read_disk_app_version(gui_bin: &Path) -> Option<String> {
+    if let Some(app_root) = gui_bin.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        let plist = app_root.join("Contents/Info.plist");
+        if plist.is_file() {
+            let r = fsutil::run_process("/usr/bin/plutil", &["-extract", "CFBundleShortVersionString", "raw", &plist.to_string_lossy()], 5);
+            if r.ok() {
+                let v = r.stdout.trim().to_string();
+                if !v.is_empty() { return Some(v); }
+            }
+        }
+    }
+    None
 }

@@ -33,6 +33,31 @@ fn write_random_blob(path: &Path, size: usize) {
     write_random_blob_seed(path, size, 0x9E3779B97F4A7C15);
 }
 
+
+use std::sync::{Mutex, OnceLock};
+static GIT_TEST_HOME_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+struct TestHomeGuard {
+    orig: String,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+impl TestHomeGuard {
+    fn enter() -> Self {
+        let lock = GIT_TEST_HOME_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let orig = std::env::var("HOME").unwrap_or_else(|_| "/Users".into());
+        // 不与跨进程锁文件重叠冲突：在本测试进程内串行，并用独立子目录存 GitBackups
+        let tmp = std::env::temp_dir().join(format!("fxc-git-tests-home-{}", std::process::id()));
+        fs::create_dir_all(&tmp).ok();
+        unsafe { std::env::set_var("HOME", &tmp) };
+        Self { orig, _lock: lock }
+    }
+}
+impl Drop for TestHomeGuard {
+    fn drop(&mut self) {
+        unsafe { std::env::set_var("HOME", &self.orig) };
+    }
+}
+
 fn make_test_repo(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let base = std::env::temp_dir().join(format!("fx-git-test-{tag}-{}-{nanos}", std::process::id()));
@@ -65,6 +90,7 @@ fn make_test_repo(tag: &str) -> PathBuf {
 
 #[test]
 fn scan_finds_historical_blob_even_after_worktree_rm() {
+    let _hg = TestHomeGuard::enter();
     let repo = make_test_repo("scan");
     let info = inspect_repo(&repo.to_string_lossy()).expect("inspect ok");
     assert_eq!(info.branch, "main");
@@ -84,6 +110,7 @@ fn scan_finds_historical_blob_even_after_worktree_rm() {
 
 #[test]
 fn history_rewrite_removes_blob_from_objects_and_supports_rollback_and_gc() {
+    let _hg = TestHomeGuard::enter();
     let repo = make_test_repo("rewrite");
     let repo_str = repo.to_string_lossy().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -155,6 +182,7 @@ fn history_rewrite_removes_blob_from_objects_and_supports_rollback_and_gc() {
 
 #[test]
 fn head_removal_commits_only_target_paths() {
+    let _hg = TestHomeGuard::enter();
     let repo = make_test_repo("head");
     let repo_str = repo.to_string_lossy().to_string();
     // 再造一个大文件放在 HEAD 中
@@ -186,6 +214,7 @@ fn head_removal_commits_only_target_paths() {
 
 #[test]
 fn backup_refs_never_resurface_in_rescan_and_gc_purges_all() {
+    let _hg = TestHomeGuard::enter();
     let repo = make_test_repo("resurface");
     let repo_str = repo.to_string_lossy().to_string();
     // 造一个模拟远程跟踪分支 refs/remotes/origin/main 指向旧 commit
@@ -239,6 +268,7 @@ fn backup_refs_never_resurface_in_rescan_and_gc_purges_all() {
 
 #[test]
 fn dirty_worktree_auto_stash_preserves_user_code() {
+    let _hg = TestHomeGuard::enter();
     let repo = make_test_repo("autostash");
     let repo_str = repo.to_string_lossy().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
