@@ -695,3 +695,47 @@ fn export_more_pages_for_visual_check() {
         save_ppm("/tmp/tweaks-preview.ppm", &h.target.snapshot());
     });
 }
+
+#[test]
+fn export_delta_upgrade_card_preview() {
+    if std::env::var("FXC_EXPORT_UI_PREVIEW").ok().as_deref() != Some("1") {
+        return;
+    }
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(7, None);
+        app.update_checking = false;
+        app.update_info = Some(fxcore::self_update::RemoteRelease {
+            tag_name: "v0.99.0-test".into(), name: "澄净新版本".into(),
+            body: "统一为唯一「下载增量包」升级渠道。".into(), published_at: "2026-12-23T05:28:00Z".into(),
+            html_url: "https://github.com/fitzyyf/fxClear/releases/tag/v0.4.4".into(),
+            assets: vec![fxcore::self_update::RemoteAsset {
+                name: format!("chengjing-{}-to-0.99.0-test.cxdelta", fxcore::self_update::CURRENT_VERSION),
+                browser_download_url: "https://example.com/a.cxdelta".into(), size: 2_396_000,
+                digest: String::new(),
+            }],
+        });
+        app.update_msg = "发现新版本 v0.99.0-test".into();
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 5);
+        // 滚动设置页到底部附近看版本卡片：直接模拟滚轮向下
+        let tree = h.ctx.accessibility();
+        for (_id, n) in &tree.nodes {
+            if let Some(lbl) = n.label() {
+                if lbl.contains("下载增量包并升级") || lbl.contains("方式一") || lbl.contains("方式二") {
+                    println!("FOUND BTN: {:?}", lbl);
+                }
+            }
+        }
+        // 直接验证「方式一」「方式二」按钮在整页（即使未滚到视图内也算未挂载）已彻底不存在
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label().map(|l| l.contains("方式一") || l.contains("方式二") || l.contains("安装包升级")).unwrap_or(false)), "界面不应再出现方式一/方式二按钮");
+        // 滚动到「版本与增量升级」区域截图
+        h.ctx.input.pointer = Some((600.0, 500.0));
+        for _ in 0..25 {
+            h.ctx.input.scroll = -40.0;
+            h.step(&mut app, 1);
+            h.ctx.input.scroll = 0.0;
+        }
+        h.step(&mut app, 4);
+        save_ppm("/tmp/update-card-preview.ppm", &h.target.snapshot());
+    });
+}
