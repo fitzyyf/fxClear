@@ -670,3 +670,30 @@ impl FxClearApp {
         });
     }
 }
+
+
+impl FxClearApp {
+    pub fn start_social_scan(&mut self) {
+        let Some(waker) = self.waker.clone() else { return };
+        self.social_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.social_cancel = Arc::clone(&cancel);
+        self.social_loading = true;
+        self.social_started = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let items = fxcore::social_cleaner::scan_social_items();
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return; }
+            let _ = tx.send(WorkerMsg::SocialItemsLoaded(items.clone()));
+            waker.wake();
+
+            let tx_s = tx.clone();
+            let w_s = waker.clone();
+            fxcore::social_cleaner::compute_social_sizes(&items, cancel, move |id, size| {
+                let _ = tx_s.send(WorkerMsg::SocialItemSize { id: id.to_string(), size });
+                w_s.wake();
+            });
+            waker.wake();
+        });
+    }
+}

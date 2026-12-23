@@ -64,6 +64,9 @@ pub fn print_help() {
   fxclear ps [--cpu]
       查看占用最高的进程（默认按内存，--cpu 按 CPU）
 
+  fxclear social-cache [--apply --yes]
+      社交软件缓存分级预览（默认只执行纯缓存清理，聊天文字库受保护绝不动）
+
   fxclear agent-cache [--days 30] [--apply --yes]
       AI Coding Agent 缓存清理预览与执行（默认清理纯缓存/日志，会话历史按天数筛选）
 

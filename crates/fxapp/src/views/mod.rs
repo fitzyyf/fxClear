@@ -10,5 +10,6 @@ pub mod orphans;
 pub mod ports;
 pub mod processes;
 pub mod settings;
+pub mod social;
 pub mod shell;
 pub mod updates;

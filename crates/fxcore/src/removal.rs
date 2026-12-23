@@ -122,6 +122,13 @@ where
                     continue;
                 }
 
+                // 数据库原子性硬红线：单个 .db/.sqlite 及其 -wal/-shm 日志文件绝不作为独立项处理（必须与父目录整组一起搬）
+                if crate::social_cleaner::is_sqlite_db_file_name(&p) && !std_path.is_dir() {
+                    report.failed_count += 1;
+                    report.failures.push(format!("数据库安全保护：拒绝单独拆删数据库/日志文件「{}」。如需清理聊天记录，请使用整目录保险箱或软件官方清理入口。", std_path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()));
+                    continue;
+                }
+
                 if matches!(mode, RemovalMode::Vault) {
                     vault_queue.push((p.clone(), item.label.clone()));
                     continue;

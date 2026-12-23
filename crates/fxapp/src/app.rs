@@ -2,7 +2,7 @@ use cpui::{IconName, Ui};
 use fxcore::models::{format_bytes, RemovalMode};
 
 use crate::state::FxClearApp;
-use crate::views::{agents, apps, dev, docker, git_repo, history, launch_sys, orphans, ports, processes, settings, updates};
+use crate::views::{agents, apps, dev, docker, git_repo, history, launch_sys, orphans, ports, processes, settings, social, updates};
 use crate::theme;
 
 impl FxClearApp {
@@ -32,6 +32,7 @@ impl FxClearApp {
             }
             ui.sidebar_item(&mut self.page, 2usize, "开发包清理").icon(IconName::Hammer);
             ui.sidebar_item(&mut self.page, 10usize, "Agent 缓存").icon(IconName::Terminal);
+            ui.sidebar_item(&mut self.page, 13usize, "社交聊天缓存").icon(IconName::MessageSquare);
 
             ui.sidebar_label("专项分析");
             ui.sidebar_item(&mut self.page, 9usize, "Git 大文件").icon(IconName::GitBranch);
@@ -310,6 +311,7 @@ impl cpui::App for FxClearApp {
                     10 => agents::render_agents_page(self, ui),
                     11 => launch_sys::render_launch_items_page(self, ui),
                     12 => launch_sys::render_privacy_tweaks_page(self, ui),
+                    13 => social::render_social_page(self, ui),
                     0 => apps::render_apps_page(self, ui),
                     1 => updates::render_updates_page(self, ui),
                     2 => dev::render_dev_page(self, ui),

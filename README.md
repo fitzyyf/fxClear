@@ -125,7 +125,9 @@ fxclear uninstall "Shottr"               # 预览卸载计划（不删除）
 fxclear uninstall "Shottr" --apply --yes # 确认执行卸载（默认进保险箱可还原）
 
 fxclear dev                              # 开发包缓存与运行时预览
+fxclear social-cache                    # 社交缓存与聊天数据分级预览（默认只读，--apply 仅清 L1 纯缓存）
 fxclear agent-cache                      # AI Coding Agent 缓存预览
+fxclear social-cache                    # 社交缓存与聊天数据分级预览（默认只读，--apply 仅清 L1 纯缓存）
 fxclear agent-cache --apply --yes        # 执行默认勾选的纯缓存/日志清理
 
 fxclear git-blobs <仓库目录> --min-mb 10  # 扫描 Git 历史中 >=10MB 的 blob 对象
@@ -207,6 +209,21 @@ stateDiagram-v2
 - **修复普通开关状态回弹 bug**：Finder/Dock/其他隐藏开关现在直接原地更新内存状态并异步回读真实系统值，不再拨动后又弹回原位。
 - **修复系统设置跳转锚点丢失**：所有隐私权限面板跳转改用 macOS 官方新版前缀 `com.apple.settings.PrivacySecurity.extension?Privacy_*`（旧前缀在新系统会丢失子页面定位只跳首页），新增「系统隐私权限开关直达」（完全磁盘访问、App 管理、辅助功能、屏幕录制、自动化、麦克风、摄像头等 10 项一键直达对应开关列表）。
 - **Gatekeeper 机制适配 macOS 15+（含 macOS 26/27）**：Apple 自 macOS 15 起已正式移除全局「任何来源」开关（`spctl --master-disable` / `--global-disable` 均返回不再支持）。界面现在按系统版本自适应：旧系统保留全局开关，macOS 15+ 自动切换为**「为指定 App 解除隔离放行」**（`xattr -dr com.apple.quarantine`，等效于右键打开或点「仍要打开」，自动扫描下载目录带隔离标记的 App 并支持手动选择，CLI 对应 `fxclear dequarantine <App路径>`）。
+
+
+## v0.4.2：社交聊天与缓存分级清理（支持微信 / 企业微信 / Telegram 等）
+
+新增侧栏「社交聊天缓存」页与 `fxclear social-cache` 命令，专门处理「普通清理工具不敢碰、乱碰会丢聊天记录」的社交数据：
+
+- **四级风险分离（诚实告知后果，不拿「缓存」两个字糊弄用户）**：
+  - **L1 纯缓存·安全（默认勾选）**：内嵌浏览器网页/界面缓存（`Cache`、`Code Cache`、`Service Worker/CacheStorage` 等），**硬编码排除** `Cookies`、`Local Storage`、`IndexedDB` 等登录态与离线数据目录，清理不掉登录；另含运行日志、企业微信 `Publishsys` 前端离线资源包、Telegram 卸载遗留容器。
+  - **L2 云端可重下（默认不勾）**：如 Telegram 媒体缓存——云端永久保存，删除本地后随时重下。
+  - **L3 聊天图片/视频缓存（默认不勾，明确警示）**：**文字聊天记录保留**，但微信/企微服务器不永久保存旧图，服务端过期后删除本地缓存将无法再看到原图。
+  - **L4 接收文件原件（默认不勾，高危提示）**：如 `msg/file`、`Caches/Files`——可能是唯一留存在电脑上的文件副本，提示先另存，默认走保险箱可还原。
+- **聊天文字数据库的「三条铁律」保护**：
+  1. **绝不单文件拆删**：`.db`、`.db-wal`、`.db-shm` 是配套工作的 SQLite 三件套，拆开删任何一个都会损坏数据库。底层 `removal.rs` 写入最高硬红线：**任何模式（含永久删除与保险箱）都拒绝单独处理单个 `.db` / `.sqlite` / `-wal` 文件**。
+  2. **首选官方入口引导**：一键唤起软件（URL Scheme）并精确展示官方存储空间清理菜单路径，由官方程序自己维护数据库索引。
+  3. **可选「整组打包入保险箱」（多重安全门）**：仅在软件进程**已完全退出**（精确 PID 匹配，规避 `pgrep -x` 15 字符截断坑）时可操作；先把整个数据库目录（含全部 db/wal/shm）**原子 rename 整体搬进保险箱**（顺带绕过 macOS 对沙盒容器移入废纸篓的 513 限制），需输入确认词 `确认清空聊天`；下次打开软件会重建空白库，后悔随时去「清理记录 → 时光机保险箱」一键精确还原。从不读取或解密任何聊天内容。
 
 ## 参考项目与鸣谢
 

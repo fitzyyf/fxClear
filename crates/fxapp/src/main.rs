@@ -33,7 +33,8 @@ fn main() -> Result<(), cpui::Error> {
                     "agents" => 10,
                     "launch" => 11,
                     "privacy" => 12,
-                    n => n.parse::<usize>().unwrap_or(0).min(12),
+                    "social" => 13,
+                    n => n.parse::<usize>().unwrap_or(0).min(13),
                 };
                 i += 1;
             }

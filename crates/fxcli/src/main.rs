@@ -54,6 +54,7 @@ fn run(args: &[String]) -> i32 {
         "port" | "ports" => cmd_port(&args[1..]),
         "vault" => cmd_vault(&args[1..]),
         "agent-cache" | "agents" => cmd_agent_cache(&args[1..]),
+        "social-cache" | "social" => cmd_social_cache(&args[1..]),
         "contexts" => cmd_contexts(&args[1..]),
         "dequarantine" => cmd_dequarantine(&args[1..]),
         "git-blobs" | "git" => cmd_git_blobs(&args[1..]),
@@ -559,6 +560,45 @@ fn cmd_dequarantine(args: &[String]) -> i32 {
         Ok(m) => { println!("{}", m); 0 }
         Err(e) => { eprintln!("{}", e); 3 }
     }
+}
+
+
+fn cmd_social_cache(args: &[String]) -> i32 {
+    let mut items = fxcore::social_cleaner::scan_social_items();
+    let cancel = Arc::new(AtomicBool::new(false));
+    for it in &mut items {
+        let mut sz = fxcore::fsutil::total_size(&it.path, &cancel);
+        for s in &it.group_siblings {
+            if s != &it.path { sz += fxcore::fsutil::total_size(s, &cancel); }
+        }
+        it.size_bytes = sz;
+        it.size_known = true;
+    }
+    let mut last_ag = String::new();
+    for it in &items {
+        if it.app_name != last_ag {
+            last_ag = it.app_name.clone();
+            println!("\n■ {}", last_ag);
+        }
+        let sel = if it.default_selected { "[默认勾]" } else if it.tier == fxcore::social_cleaner::SocialTier::ChatTextDatabase { "[受保护]" } else { "[默认不勾]" };
+        println!("  {} {:>10}  {} [{}]", sel, fxcore::models::format_bytes(it.size_bytes), it.title, it.tier.label());
+        println!("      路径: {}", render::safe_text(&it.path));
+        println!("      说明: {}", render::safe_text(&it.detail).chars().take(140).collect::<String>());
+    }
+
+    if has_flag(args, "--apply") {
+        let only_safe = !has_flag(args, "--include-media-files");
+        let chosen: Vec<_> = items.iter().filter(|i| {
+            if only_safe { i.tier == fxcore::social_cleaner::SocialTier::PureCache } else { i.default_selected }
+        }).cloned().collect();
+        if chosen.is_empty() { println!("没有可执行项"); return 0; }
+        if !confirm_or_refuse(has_flag(args, "--yes")) { return 1; }
+        let planned = fxcore::social_cleaner::plan_non_db_items(&chosen);
+        let rep = fxcore::removal::execute_removal(&planned, RemovalMode::Vault, None, Arc::new(AtomicBool::new(false)), |_, _, _| {});
+        println!("\n{}", rep.summary_text());
+        let _ = append_history(&make_record("社交纯缓存清理", RemovalMode::Vault, &rep));
+    }
+    0
 }
 
 fn cmd_agent_cache(args: &[String]) -> i32 {

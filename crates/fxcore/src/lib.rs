@@ -21,6 +21,7 @@ pub mod process_mgr;
 pub mod removal;
 pub mod safety;
 pub mod self_update;
+pub mod social_cleaner;
 pub mod special_rules;
 pub mod trash_native;
 pub mod tcc_cleaner;

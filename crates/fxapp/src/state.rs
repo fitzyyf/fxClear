@@ -248,6 +248,18 @@ pub struct FxClearApp {
     pub update_logs: Vec<String>,
     pub update_ready_tag: String,
     pub confirm_purge_legacy_backups: bool,
+    pub social_items: Vec<fxcore::social_cleaner::SocialItem>,
+    pub social_checked: std::collections::HashSet<String>,
+    pub social_loading: bool,
+    pub social_started: bool,
+    pub social_filter: String,
+    pub social_mode_idx: usize,
+    pub social_quitting: bool,
+    pub social_db_busy: bool,
+    pub social_reset_target: Option<(String, Vec<String>)>,
+    pub social_reset_confirm_text: String,
+    pub social_status_msg: String,
+    pub social_cancel: Arc<AtomicBool>,
 }
 
 impl FxClearApp {
@@ -468,6 +480,18 @@ impl FxClearApp {
             update_logs: Vec::new(),
             update_ready_tag: String::new(),
             confirm_purge_legacy_backups: false,
+            social_items: Vec::new(),
+            social_checked: std::collections::HashSet::new(),
+            social_loading: false,
+            social_started: false,
+            social_filter: String::new(),
+            social_mode_idx: 0,
+            social_quitting: false,
+            social_db_busy: false,
+            social_reset_target: None,
+            social_reset_confirm_text: String::new(),
+            social_status_msg: String::new(),
+            social_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1100,6 +1124,39 @@ impl FxClearApp {
                     self.toasts.push((format!("升级未完成：{}", message.chars().take(40).collect::<String>()), 2));
                 }
             }
+            WorkerMsg::SocialItemsLoaded(list) => {
+                self.social_loading = false;
+                self.social_checked = list.iter().filter(|i| i.default_selected).map(|i| i.id.clone()).collect();
+                self.social_items = list;
+            }
+            WorkerMsg::SocialItemSize { id, size } => {
+                if let Some(it) = self.social_items.iter_mut().find(|x| x.id == id) {
+                    it.size_bytes = size;
+                    it.size_known = true;
+                }
+            }
+            WorkerMsg::SocialQuitDone(r) => {
+                self.social_quitting = false;
+                match r {
+                    Ok(m) => self.toasts.push((m, 0)),
+                    Err(e) => self.toasts.push((e, 2)),
+                }
+            }
+            WorkerMsg::SocialChatDbResetDone(r) => {
+                self.social_db_busy = false;
+                match r {
+                    Ok(m) => {
+                        self.social_status_msg = m.clone();
+                        self.toasts.push(("聊天数据库已整组移入保险箱（可随时还原）".into(), 0));
+                    }
+                    Err(e) => {
+                        self.social_status_msg = e.clone();
+                        self.toasts.push(("未执行聊天库重置，详见页面说明".into(), 2));
+                    }
+                }
+                self.refresh_vault_batches();
+                self.start_social_scan();
+            }
             WorkerMsg::VaultTaskDone { label, mode, toast_msg, report } => {
                 self.vault_task_running = false;
                 self.git_action_running = false;
@@ -1154,6 +1211,9 @@ impl FxClearApp {
                     }
                     ExecKind::CleanDev => {
                         self.start_dev_load();
+                    }
+                    ExecKind::CleanSocial => {
+                        self.start_social_scan();
                     }
                     ExecKind::CleanAgents => {
                         self.start_agent_load();

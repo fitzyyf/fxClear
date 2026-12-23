@@ -17,6 +17,7 @@ pub enum ExecKind {
     CleanOrphans,
     CleanDocker,
     CleanAgents,
+    CleanSocial,
 }
 
 pub enum WorkerMsg {
@@ -67,6 +68,10 @@ pub enum WorkerMsg {
     DequarantineDone { ok: bool, msg: String },
     TweakActionDone(std::result::Result<String, String>),
     SystemFontsLoaded(Vec<String>),
+    SocialItemsLoaded(Vec<fxcore::social_cleaner::SocialItem>),
+    SocialItemSize { id: String, size: u64 },
+    SocialQuitDone(std::result::Result<String, String>),
+    SocialChatDbResetDone(std::result::Result<String, String>),
     PortsLoadedWithRates(Vec<fxcore::port_mgr::PortBinding>, HashMap<i32, (f64, f64)>),
     UpdateCheckResult(std::result::Result<fxcore::self_update::RemoteRelease, String>),
     UpdateProgressLog(String),

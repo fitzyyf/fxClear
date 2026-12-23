@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "fxapp"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "cpui",
  "crossbeam-channel",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "fxcli"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "fxcore",
  "serde_json",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "fxcore"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "crossbeam-channel",
  "libc",
