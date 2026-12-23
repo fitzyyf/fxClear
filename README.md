@@ -195,6 +195,19 @@ stateDiagram-v2
 
 ---
 
+
+## v0.4.1：多容器引擎（Kiri / OrbStack / Docker Desktop）支持与权限开关机制修复
+
+### 容器引擎与 Context 深度适配（Kiri 等）
+- **多引擎 Context 识别**：自动列出本机所有 `docker context`（Docker Desktop、OrbStack、**Kiri**、Podman 等），标注默认项、Socket 就绪状态与关联 App 是否还在。
+- **按 Context 独立清理**：Docker 页可随时切换查看与清理某个指定引擎 Context（自动在 docker 子命令上注入 `--context`，**绝不修改你的全局默认 context**）。CLI 同步支持 `fxclear docker --context orbstack` 与 `fxclear contexts`。
+- **卸载引擎残留专项挖掘**：像 Kiri 卸载后留下的三类隐蔽残留——家目录隐藏目录 `~/.kiri`（含失效软链接）、`~/.docker/contexts/meta/` 里的失效 context 条目（`docker context ls` 仍能看到）、以及 `/etc/resolver/kiri.local` 系统本地域名解析配置——现在在「Docker 清理」和「孤儿残留」页都能自动检出并一键清理（默认进保险箱可还原，`/etc/resolver` 文件经严格内容格式校验后才允许单次管理员提权删除）。卸载对应软件时也会把 `~/.<同名>` 目录与 context 一并列入深度残留候选。
+
+### 权限与开关机制修复
+- **修复普通开关状态回弹 bug**：Finder/Dock/其他隐藏开关现在直接原地更新内存状态并异步回读真实系统值，不再拨动后又弹回原位。
+- **修复系统设置跳转锚点丢失**：所有隐私权限面板跳转改用 macOS 官方新版前缀 `com.apple.settings.PrivacySecurity.extension?Privacy_*`（旧前缀在新系统会丢失子页面定位只跳首页），新增「系统隐私权限开关直达」（完全磁盘访问、App 管理、辅助功能、屏幕录制、自动化、麦克风、摄像头等 10 项一键直达对应开关列表）。
+- **Gatekeeper 机制适配 macOS 15+（含 macOS 26/27）**：Apple 自 macOS 15 起已正式移除全局「任何来源」开关（`spctl --master-disable` / `--global-disable` 均返回不再支持）。界面现在按系统版本自适应：旧系统保留全局开关，macOS 15+ 自动切换为**「为指定 App 解除隔离放行」**（`xattr -dr com.apple.quarantine`，等效于右键打开或点「仍要打开」，自动扫描下载目录带隔离标记的 App 并支持手动选择，CLI 对应 `fxclear dequarantine <App路径>`）。
+
 ## 参考项目与鸣谢
 
 「澄净」的代码由 Rust 独立编写，在实现过程中参考了以下优秀开源项目的设计思想、架构理念与安全契约，在此特别感谢：

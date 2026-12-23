@@ -260,6 +260,7 @@ pub fn is_admin_removal_allowed(path: &str, guard: &SafetyGuard) -> bool {
         || p.starts_with("/usr/local/")
         || p.starts_with("/opt/")
         || p.starts_with("/Users/")
+        || crate::engine_residue::is_valid_engine_resolver_file(p.as_ref())
 }
 
 pub fn shell_quote(s: &str) -> String {

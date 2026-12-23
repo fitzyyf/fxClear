@@ -430,7 +430,84 @@ pub fn gatekeeper_allow_anywhere() -> bool {
     r.stdout.to_lowercase().contains("disabled")
 }
 
+/// 检测当前 macOS 是否仍支持全局关闭 Gatekeeper（「允许任何来源」）。
+/// macOS 15 Sequoia 起 Apple 已废弃 spctl --master-disable / --global-disable。
+pub fn gatekeeper_global_switch_supported() -> bool {
+    let r = fsutil::run_process("/usr/sbin/spctl", &["--disable-status"], 5);
+    let combined = format!("{}{}", r.stdout, r.stderr);
+    if combined.to_lowercase().contains("not available") || combined.to_lowercase().contains("no longer supported") {
+        return false;
+    }
+    let help = fsutil::run_process("/usr/sbin/spctl", &["-h"], 4);
+    let h = format!("{}{}", help.stdout, help.stderr);
+    h.contains("--global-disable") || h.contains("--master-disable")
+}
+
+/// 检查指定 App 是否带有 Gatekeeper 隔离属性（com.apple.quarantine）
+pub fn app_has_quarantine(app_path: &str) -> bool {
+    if !app_path.ends_with(".app") { return false; }
+    let r = fsutil::run_process("/usr/bin/xattr", &["-p", "com.apple.quarantine", app_path], 5);
+    r.ok() && !r.stdout.trim().is_empty()
+}
+
+/// 扫描常见下载/安装目录下带有隔离属性、尚未放行的 App（供用户一键解除隔离放行）
+pub fn list_quarantined_apps() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let home = home_dir();
+    let dirs = [
+        home.join("Downloads"),
+        home.join("Desktop"),
+        home.join("Applications"),
+        std::path::PathBuf::from("/Applications"),
+    ];
+    for d in dirs {
+        for f in fsutil::list_dir(&d.to_string_lossy()) {
+            let ps = f.to_string_lossy().into_owned();
+            if !ps.ends_with(".app") || !seen.insert(ps.clone()) { continue; }
+            if app_has_quarantine(&ps) {
+                let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(ps.clone());
+                out.push((name, ps));
+            }
+        }
+    }
+    out
+}
+
+/// 为单个指定 App 解除 Gatekeeper 隔离属性（等效于右键「打开」或隐私设置中点「仍要打开」，在新版 macOS 上完全有效）
+pub fn dequarantine_single_app(app_path: &str) -> Result<String, String> {
+    let std = lexical_standardize(app_path);
+    let p = std.to_string_lossy().into_owned();
+    if !p.ends_with(".app") || !Path::new(&p).is_dir() {
+        return Err(format!("目标不是一个有效的 .app 应用包：{p}"));
+    }
+    if p.starts_with("/System/") || p.starts_with("/usr/") {
+        return Err("不允许修改系统目录中应用的隔离属性".into());
+    }
+    if !app_has_quarantine(&p) {
+        return Ok(format!("「{}」本来就没有隔离标记，可以直接正常打开", Path::new(&p).file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()));
+    }
+
+    // 先以当前用户权限尝试移除（自己下载的 App 属主就是当前用户，无需密码！）
+    let r1 = fsutil::run_process("/usr/bin/xattr", &["-d", "-r", "com.apple.quarantine", &p], 30);
+    let _ = r1;
+    if !app_has_quarantine(&p) {
+        return Ok(format!("已成功为「{}」解除隔离属性！现在直接双击即可正常打开，无需再去系统设置放行。", Path::new(&p).file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()));
+    }
+
+    // 若属主为 root 等原因导致用户态无权修改，弹一次管理员密码执行
+    run_admin_shell_batch(&[format!("/usr/bin/xattr -dr com.apple.quarantine {}", shell_quote(&p))])?;
+    if app_has_quarantine(&p) {
+        Err("隔离属性移除后仍存在（可能受文件系统保护），请尝试右键点击 App 选择「打开」".into())
+    } else {
+        Ok(format!("已通过管理员权限为「{}」解除隔离属性，现在可以直接双击打开！", Path::new(&p).file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()))
+    }
+}
+
 pub fn set_gatekeeper_allow_anywhere(allow: bool) -> Result<String, String> {
+    if allow && !gatekeeper_global_switch_supported() {
+        return Err("当前 macOS 版本（15 及以上）已禁止全局开启「任何来源」（Apple 已移除 spctl --master-disable 功能）。请使用下方的「为指定 App 解除隔离放行」，只对信任的软件单独放行更安全。".into());
+    }
     let flag = if allow { "--master-disable" } else { "--master-enable" };
     run_admin_shell_batch(&[format!("/usr/sbin/spctl {} && /usr/sbin/spctl --status", flag)])?;
     Ok(if allow {

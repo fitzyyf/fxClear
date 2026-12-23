@@ -54,6 +54,8 @@ fn run(args: &[String]) -> i32 {
         "port" | "ports" => cmd_port(&args[1..]),
         "vault" => cmd_vault(&args[1..]),
         "agent-cache" | "agents" => cmd_agent_cache(&args[1..]),
+        "contexts" => cmd_contexts(&args[1..]),
+        "dequarantine" => cmd_dequarantine(&args[1..]),
         "git-blobs" | "git" => cmd_git_blobs(&args[1..]),
         other => {
             eprintln!("未知子命令：{other}\n");
@@ -410,14 +412,16 @@ fn cmd_outdated(args: &[String]) -> i32 {
 }
 
 fn cmd_docker(args: &[String]) -> i32 {
-    let st = fxcore::docker_mgr::docker_status();
+    let ctx_name = opt_val(args, "--context");
+    let ctx_arg = ctx_name.as_deref();
+    let st = fxcore::docker_mgr::docker_status_for(ctx_arg);
     println!("Docker 状态: available={} context={} 本机socket={} 引擎运行={}", st.available, st.context_name, st.local_socket, st.engine_running);
     println!("{}", st.note);
     if !st.df_summary.is_empty() {
         println!("\n{}", st.df_summary);
     }
     if st.local_socket && st.engine_running {
-        let images = fxcore::docker_mgr::list_docker_images(&st.docker_bin);
+        let images = fxcore::docker_mgr::list_docker_images_for(&st.docker_bin, ctx_arg);
         println!("\n本地镜像（{} 个）：", images.len());
         for im in &images {
             let status = if im.in_use { "容器引用中" } else { "未使用（可清理）" };
@@ -430,7 +434,7 @@ fn cmd_docker(args: &[String]) -> i32 {
                 for im in &unused {
                     planned.push(fxcore::models::PlannedItem {
                         label: format!("{}:{}", im.repository, im.tag),
-                        action: fxcore::models::RemovalAction::Command(fxcore::docker_mgr::rmi_cmd(&st.docker_bin, &im.id)),
+                        action: fxcore::models::RemovalAction::Command(fxcore::docker_mgr::wrap_docker_command_for(ctx_arg, fxcore::docker_mgr::rmi_cmd(&st.docker_bin, &im.id))),
                         size_bytes: im.size_bytes_est,
                     });
                 }
@@ -512,6 +516,50 @@ fn cmd_vault(args: &[String]) -> i32 {
     0
 }
 
+
+
+fn cmd_contexts(args: &[String]) -> i32 {
+    let list = fxcore::docker_mgr::list_engine_contexts();
+    println!("本机检测到的 Docker 引擎与 Context（{} 个）：", list.len());
+    for c in &list {
+        let cur = if c.is_current { "*" } else { " " };
+        let state = if c.is_stale { "【失效残留：引擎已卸载】" } else if c.socket_exists { "【Socket 就绪】" } else { "【未运行】" };
+        println!(" {} {:<14} {:<16} {} {}", cur, c.name, c.engine_kind, state, c.endpoint);
+        println!("      {}", c.note);
+    }
+
+    let residues = fxcore::engine_residue::scan_orphaned_engine_residues();
+    if !residues.is_empty() {
+        println!("\n检测到已卸载容器引擎的跨目录残留（{} 项）：", residues.len());
+        for r in &residues {
+            let loc = if r.leftover.path.is_empty() { "（Docker context 配置）".to_string() } else { r.leftover.path.clone() };
+            println!("  [{}] {} — {}", r.engine_name, r.leftover.name, loc);
+        }
+        println!("\n提示：在「澄净」界面「Docker 清理」或「孤儿残留」页可一键确认清理（默认进保险箱可还原）。");
+    }
+
+    if let Some(rm_name) = opt_val(args, "--rm-stale") {
+        if !confirm_or_refuse(has_flag(args, "--yes")) { return 1; }
+        match fxcore::docker_mgr::remove_docker_context(&rm_name) {
+            Ok(m) => println!("\n{}", m),
+            Err(e) => { eprintln!("\n{}", e); return 3; }
+        }
+    }
+    0
+}
+
+fn cmd_dequarantine(args: &[String]) -> i32 {
+    let Some(path) = first_positional(args, &[]) else {
+        eprintln!("用法：fxclear dequarantine <App路径.app> [--yes]");
+        eprintln!("用途：为单个下载的未签名软件移除 Gatekeeper 隔离属性（macOS 15+ 已不支持全局「任何来源」，请按软件单独放行）。");
+        return 1;
+    };
+    if !confirm_or_refuse(has_flag(args, "--yes")) { return 1; }
+    match fxcore::launch_tweaks::dequarantine_single_app(&path) {
+        Ok(m) => { println!("{}", m); 0 }
+        Err(e) => { eprintln!("{}", e); 3 }
+    }
+}
 
 fn cmd_agent_cache(args: &[String]) -> i32 {
     let days: u32 = opt_val(args, "--days").and_then(|s| s.parse().ok()).unwrap_or(30);

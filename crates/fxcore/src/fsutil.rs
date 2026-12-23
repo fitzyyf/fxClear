@@ -541,3 +541,10 @@ pub fn total_physical_memory_bytes() -> u64 {
     }
     16 * 1024 * 1024 * 1024
 }
+
+/// 获取路径最后修改时间的 Unix 时间戳（秒），失败返回 None
+pub fn mtime_of(path: &str) -> Option<i64> {
+    let md = std::fs::symlink_metadata(path).ok()?;
+    let d = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(d.as_secs() as i64)
+}

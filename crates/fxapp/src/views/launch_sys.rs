@@ -323,10 +323,12 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             std::thread::spawn(move || {
                 let list = fxcore::launch_tweaks::list_simple_toggles();
                 let gk = fxcore::launch_tweaks::gatekeeper_allow_anywhere();
+                let gk_supported = fxcore::launch_tweaks::gatekeeper_global_switch_supported();
                 let dark = fxcore::launch_tweaks::is_dark_mode();
                 let accent = fxcore::launch_tweaks::accent_color_index();
                 let (csr, _) = fxcore::launch_tweaks::system_overview();
-                let _ = tx.send(crate::worker::WorkerMsg::TogglesLoaded { list, gk, dark, accent, csr });
+                let q_apps = fxcore::launch_tweaks::list_quarantined_apps();
+                let _ = tx.send(crate::worker::WorkerMsg::TogglesLoaded { list, gk, gk_supported, dark, accent, csr, q_apps });
                 w.wake();
             });
         }
@@ -339,20 +341,75 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
     ui.scroll().w_fill().h_fill().children(|ui| {
         ui.column().w_fill().gap(14).children(|ui| {
-            // 1. 系统安全 Gatekeeper（任何来源）
+            // 0. 系统隐私权限开关直达（使用苹果官方准确锚点，直接跳到对应开关列表）
             ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
-                ui.text("应用安全（Gatekeeper）").font_semibold().text_size(14);
-                ui.text("打开未签名的「互联网下载应用」时，macOS 默认拦截并提示「无法验证开发者」。开启「任何来源」可解除这层限制（会降低系统防护）。").text_sm().muted().w_fill();
-                ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    if app.tweaks_gk_anywhere {
-                        ui.badge("当前：已允许任何来源（已放宽）").warning();
-                    } else {
-                        ui.badge("当前：默认安全保护（App Store 与认证开发者）").success();
-                    }
-                    if ui.button(if app.tweaks_gk_anywhere { "恢复默认保护" } else { "开启允许任何来源…" }).small().danger().disabled(app.priv_busy).clicked() {
-                        set_gk = Some(!app.tweaks_gk_anywhere);
+                ui.text("系统隐私权限开关直达（macOS 系统级开关）").font_semibold().text_size(14);
+                ui.text("点击直接跳转到「系统设置 → 隐私与安全性」对应的具体开关列表页（不会停在总览页）：").text_sm().muted().w_fill();
+                ui.row().w_fill().gap(6).children(|ui| {
+                    for (label, anchor, _desc) in fxcore::macos::privacy_quick_links().into_iter().take(5) {
+                        if ui.button(label).small().outline().clicked() {
+                            let _ = fxcore::macos::open_privacy_pane(anchor);
+                        }
                     }
                 });
+                ui.row().w_fill().gap(6).children(|ui| {
+                    for (label, anchor, _desc) in fxcore::macos::privacy_quick_links().into_iter().skip(5).take(5) {
+                        if ui.button(label).small().outline().clicked() {
+                            let _ = fxcore::macos::open_privacy_pane(anchor);
+                        }
+                    }
+                });
+            });
+
+            // 1. 系统安全 Gatekeeper（根据 macOS 版本能力自适应）
+            ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+                ui.text("应用安全（Gatekeeper 隔离保护）").font_semibold().text_size(14);
+                if app.tweaks_gk_anywhere {
+                    ui.badge("当前：Gatekeeper 已被关闭（ assessments disabled ）").warning();
+                } else {
+                    ui.badge("当前：Gatekeeper 防护开启（ assessments enabled ）").success();
+                }
+
+                if app.tweaks_gk_supported {
+                    // macOS 14 及更早：支持全局「允许任何来源」开关
+                    ui.text("你的系统支持全局「允许任何来源」开关（修改需输入一次管理员密码）。").text_sm().muted().w_fill();
+                    ui.row().w_fill().justify_end().children(|ui| {
+                        if ui.button(if app.tweaks_gk_anywhere { "恢复默认保护" } else { "开启允许任何来源…" }).small().danger().disabled(app.priv_busy).clicked() {
+                            set_gk = Some(!app.tweaks_gk_anywhere);
+                        }
+                    });
+                } else {
+                    // macOS 15+：全局开关已被 Apple 官方移除，提供按 App 解除隔离放行
+                    ui.text("说明：macOS 15（Sequoia）起，Apple 已正式移除全局「任何来源」总开关（spctl --master-disable 已被废弃），任何工具都无法再全局关闭它。现在官方放行未签名软件的方式是「按单个 App 解除隔离」（等效于右键点「打开」或系统设置里的「仍要打开」）。").text_sm().muted().w_fill();
+
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("扫描下载目录中带隔离标记的 App：").text_sm().font_medium();
+                        ui.spacer();
+                        if ui.button("选择其他 App 放行…").small().outline().clicked() {
+                            ui.show_file_dialog("fxclear_dequarantine_pick", cpui::FileDialog::open_file().title("选择要放行的 .app 应用"));
+                        }
+                    });
+
+                    if app.quarantined_apps.is_empty() {
+                        ui.text("当前在「下载」「桌面」「应用程序」目录中未检测到带隔离属性的 .app（都已正常放行）。").text_sm().muted();
+                    }
+                    let q_list = app.quarantined_apps.clone();
+                    for (name, path) in q_list {
+                        let mut do_dq = false;
+                        ui.row().w_fill().gap(8).items_center().py(3).children(|ui| {
+                            ui.column().w_fill().gap(1).children(|ui| {
+                                ui.text(&name).text_sm().font_medium().w_fill().truncate();
+                                ui.text(&path).text_sm().mono().muted().truncate();
+                            });
+                            if ui.button("解除隔离并放行").small().primary().disabled(app.dequarantine_running).clicked() {
+                                do_dq = true;
+                            }
+                        });
+                        if do_dq {
+                            app.start_dequarantine_app(path);
+                        }
+                    }
+                }
             });
 
             // 2. 系统颜色（强调色 + 深色）
@@ -395,25 +452,25 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 ui.text("颜色写入系统全局偏好立即保存，个别已打开的 App 窗口重开后完全变色。").text_sm().muted();
             });
 
-            // 3. 日常实用开关分组
+            // 3. 日常实用开关分组（原地更新 simple_toggles 中的 is_on 状态，修复拨动后回弹 bug）
             let cats = ["Finder 与桌面", "Dock 栏", "其他应用"];
             for cat in cats {
                 ui.column().w_fill().bordered().rounded(6).p(12).gap(6).children(|ui| {
                     ui.text(cat).font_semibold().text_size(14);
-                    for tg in app.simple_toggles.iter().filter(|t| t.category == cat) {
-                        let mut on = tg.is_on;
+                    for tg in app.simple_toggles.iter_mut().filter(|t| t.category == cat) {
                         let id = tg.id.clone();
+                        let before = tg.is_on;
                         ui.row().w_fill().gap(10).items_center().py(3).children(|ui| {
                             ui.column().w_fill().gap(2).children(|ui| {
                                 ui.text(&tg.title).text_sm().font_medium();
                                 ui.text(&tg.detail).text_sm().muted().w_fill();
                             });
-                            ui.switch(&mut on, "");
+                            ui.switch(&mut tg.is_on, "");
                         });
-                        if on != tg.is_on {
-                            toggle_changes.push((id, on));
-                        }
                         hairline(ui);
+                        if tg.is_on != before {
+                            toggle_changes.push((id, tg.is_on));
+                        }
                     }
                 });
             }
@@ -462,10 +519,45 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         }
     }
     if !toggle_changes.is_empty() {
-        for (id, on) in toggle_changes {
-            let _ = fxcore::launch_tweaks::apply_simple_toggle(&id, on);
+        let tx = app.tx.clone();
+        let w = app.waker.clone();
+        std::thread::spawn(move || {
+            let mut last_msg = String::new();
+            for (id, on) in toggle_changes {
+                match fxcore::launch_tweaks::apply_simple_toggle(&id, on) {
+                    Ok(m) => last_msg = m,
+                    Err(e) => { last_msg = e; }
+                }
+            }
+            // 重新读取真实状态（若系统拒绝了某写入，界面自动回显真实值并提示原因）
+            let list = fxcore::launch_tweaks::list_simple_toggles();
+            let gk = fxcore::launch_tweaks::gatekeeper_allow_anywhere();
+            let gk_supported = fxcore::launch_tweaks::gatekeeper_global_switch_supported();
+            let dark = fxcore::launch_tweaks::is_dark_mode();
+            let accent = fxcore::launch_tweaks::accent_color_index();
+            let (csr, _) = fxcore::launch_tweaks::system_overview();
+            let q_apps = fxcore::launch_tweaks::list_quarantined_apps();
+            let _ = tx.send(crate::worker::WorkerMsg::TogglesRefreshed { list, gk, gk_supported, dark, accent, csr, q_apps, toast: Some(last_msg) });
+            if let Some(wk) = w { wk.wake(); }
+        });
+    }
+
+    // 处理单 App 解除隔离后台结果
+    if let Some((msg, ok)) = app.dequarantine_toast.take() {
+        app.toasts.push((msg, if ok { 0 } else { 2 }));
+        let q = fxcore::launch_tweaks::list_quarantined_apps();
+        app.quarantined_apps = q;
+    }
+
+    if let Some(picked) = ui.file_dialog_result("fxclear_dequarantine_pick") {
+        if let Some(first) = picked.first() {
+            let ps = first.to_string_lossy().into_owned();
+            if ps.ends_with(".app") {
+                app.start_dequarantine_app(ps);
+            } else {
+                app.toasts.push(("请选择 .app 应用包（文件夹形式的 App）".into(), 2));
+            }
         }
-        app.toasts.push(("开关设置已应用".into(), 0));
     }
 }
 

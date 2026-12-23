@@ -437,6 +437,15 @@ where
     // ---------- 后处理 B: 厂商目录提升（仅当父目录下所有子项都属于本应用） ----------
     promote_vendor_parents(&mut c);
 
+    // ---------- 补充：容器/开发引擎跨目录专项残留（~/.kiri、Docker context、/etc/resolver） ----------
+    let extra_cli: Vec<String> = target.extra_tokens.clone();
+    for item in crate::engine_residue::extra_residues_for_uninstall(&target.name, &target.bundle_id, &extra_cli) {
+        let key = item.id.clone();
+        if !c.items.contains_key(&key) {
+            c.items.insert(key, item);
+        }
+    }
+
     // ---------- 后处理 C: 祖先折叠（父目录已包含时移除子项，避免重复计数） ----------
     collapse_descendants(&mut c);
 

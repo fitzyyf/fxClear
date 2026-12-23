@@ -14,11 +14,107 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.column().w_fill().fill().px(16).py(14).gap(10).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.column().gap(2).children(|ui| {
-                ui.text("Docker 镜像与空间清理").font_bold().text_size(18);
-                ui.text("调用 Docker 官方 prune / rmi 命令清理，绝不直接删除虚拟磁盘（Docker.raw），绝不强删在用镜像").text_sm().muted();
+                ui.text("容器引擎与 Docker 清理").font_bold().text_size(18);
+                ui.text("支持 Docker Desktop / OrbStack / Kiri 等兼容 Docker API 的引擎，按 Context 独立清理，绝不修改你的默认引擎").text_sm().muted();
             });
             if ui.button("刷新 Docker 状态").icon(cpui::IconName::Refresh).small().outline().disabled(app.docker_loading || app.exec_running).clicked() {
                 app.start_docker_refresh();
+            }
+        });
+
+        // 本机容器引擎与 Docker Context 列表（支持 Kiri / OrbStack / Docker Desktop 多引擎）
+        ui.card().w_fill().p(12).gap(8).children(|ui| {
+            ui.row().w_fill().justify_between().items_center().children(|ui| {
+                ui.text("本机 Docker 引擎与 Context").font_semibold();
+                ui.row().gap(6).children(|ui| {
+                    if !app.docker_selected_context.is_empty() {
+                        if ui.button("回到当前默认引擎").small().outline().clicked() {
+                            app.docker_selected_context.clear();
+                            app.docker_img_checked.clear();
+                            app.start_docker_refresh();
+                        }
+                    }
+                    if ui.button("刷新引擎列表").small().ghost().clicked() {
+                        app.start_docker_refresh();
+                    }
+                });
+            });
+            ui.text("Kiri、OrbStack、Docker Desktop 各自运行独立引擎；下方「查看/清理」仅作用于选中的引擎（不修改 docker context use 默认项）。软件已卸载留下的失效 context 可直接清理。").text_sm().muted().w_fill();
+
+            let contexts = app.docker_contexts.clone();
+            if contexts.is_empty() && !app.docker_loading {
+                ui.text("暂未读取到 Docker context（请确认 docker 命令已安装）。").text_sm().muted();
+            }
+
+            for ctx in &contexts {
+                let is_sel_target = (!app.docker_selected_context.is_empty() && app.docker_selected_context == ctx.name)
+                    || (app.docker_selected_context.is_empty() && ctx.is_current);
+                let cname = ctx.name.clone();
+                let cname_for_rm = ctx.name.clone();
+                let is_stale = ctx.is_stale;
+                let is_current = ctx.is_current;
+                let kind = ctx.engine_kind.clone();
+                let ep = ctx.endpoint.clone();
+                let note = ctx.note.clone();
+
+                ui.column().w_fill().bg_muted().rounded(6).p(8).gap(4).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(&kind).font_semibold().text_sm().w(100);
+                        ui.text(format!("context: {}", &cname)).text_sm().mono().font_medium().w(120).truncate();
+                        if is_current { ui.badge("系统默认").primary(); }
+                        if is_stale {
+                            ui.badge("引擎已卸载·失效残留").danger();
+                        } else if is_sel_target {
+                            ui.badge("当前查看目标").success();
+                        }
+                        ui.spacer();
+                        if is_stale && !is_current {
+                            if ui.button("清理此残留…").small().danger().disabled(app.docker_loading).clicked() {
+                                // 收集对应引擎的残留目录（如 ~/.kiri）与 resolver 文件
+                                let mut paths = Vec::new();
+                                let home = std::env::home_dir().unwrap_or_default();
+                                let short_k = cname_for_rm.split('-').next().unwrap_or(&cname_for_rm).to_lowercase();
+                                let hdir = home.join(format!(".{}", short_k));
+                                if hdir.exists() { paths.push(hdir.to_string_lossy().into_owned()); }
+                                let rf = format!("/private/etc/resolver/{}.local", short_k);
+                                if fxcore::engine_residue::is_valid_engine_resolver_file(&rf) { paths.push(rf); }
+                                app.confirm_remove_context = Some((cname_for_rm.clone(), paths));
+                            }
+                        } else if !is_sel_target && !is_stale && ctx.endpoint.starts_with("unix://") {
+                            if ui.button("查看并清理此引擎").small().outline().disabled(app.docker_loading).clicked() {
+                                app.docker_selected_context = cname.clone();
+                                app.docker_img_checked.clear();
+                                app.docker_prune_checked.clear();
+                                app.start_docker_refresh();
+                            }
+                        }
+                    });
+                    ui.text(format!("Endpoint: {}", ep)).text_sm().muted().mono().w_fill().truncate();
+                    ui.text(&note).text_sm().muted().w_fill();
+                });
+            }
+
+            // 清理失效引擎残留的确认弹窗
+            if app.confirm_remove_context.is_some() && !ui.is_dialog_open("fxclear_rm_ctx") {
+                ui.open_dialog("fxclear_rm_ctx");
+            }
+            if let Some((cname, paths)) = app.confirm_remove_context.clone() {
+                if ui.alert_dialog("fxclear_rm_ctx", format!("清理失效引擎「{cname}」的残留？"))
+                    .description(format!(
+                        "将执行以下清理（不影响正在使用的 OrbStack / Docker）：\n1. 通过 docker context rm 移除失效 context「{cname}」\n2. 把关联残留目录移入保险箱（可还原）：\n{}\n\n若包含 /etc/resolver 下的系统 DNS 残留，会弹一次管理员密码框删除。确认继续？",
+                        if paths.is_empty() { "（无额外文件目录）".to_string() } else { paths.iter().map(|p| format!("• {p}")).collect::<Vec<_>>().join("\n") }
+                    ))
+                    .cancel("取消")
+                    .confirm("确认清理")
+                    .danger()
+                    .confirmed()
+                {
+                    app.confirm_remove_context = None;
+                    app.start_remove_stale_engine_context(&cname, paths);
+                }
+            }
+            if ui.dialog_dismissed("fxclear_rm_ctx") {
+                app.confirm_remove_context = None;
             }
         });
 
@@ -106,21 +202,22 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 });
                 if run_prune {
                     let bin = app.docker_status.as_ref().map(|s| s.docker_bin.clone()).unwrap_or_else(|| "docker".into());
+                    let target_ctx = if app.docker_selected_context.is_empty() { None } else { Some(app.docker_selected_context.as_str()) };
                     let mut planned: Vec<PlannedItem> = Vec::new();
                     if sel_keys.contains("builder") {
-                        planned.push(PlannedItem { label: "Docker 构建缓存清理".into(), action: RemovalAction::Command(builder_prune_cmd(&bin, app.config.docker_until_hours)), size_bytes: 0 });
+                        planned.push(PlannedItem { label: "Docker 构建缓存清理".into(), action: RemovalAction::Command(wrap_ctx(target_ctx, builder_prune_cmd(&bin, app.config.docker_until_hours))), size_bytes: 0 });
                     }
                     if sel_keys.contains("dangling") {
-                        planned.push(PlannedItem { label: "Docker 悬空镜像清理".into(), action: RemovalAction::Command(docker_cmd(&bin, &["image", "prune", "-f"])), size_bytes: 0 });
+                        planned.push(PlannedItem { label: "Docker 悬空镜像清理".into(), action: RemovalAction::Command(wrap_ctx(target_ctx, docker_cmd(&bin, &["image", "prune", "-f"]))), size_bytes: 0 });
                     }
                     if sel_keys.contains("unused") {
-                        planned.push(PlannedItem { label: "Docker 未使用镜像清理".into(), action: RemovalAction::Command(docker_cmd(&bin, &["image", "prune", "-a", "-f"])), size_bytes: 0 });
+                        planned.push(PlannedItem { label: "Docker 未使用镜像清理".into(), action: RemovalAction::Command(wrap_ctx(target_ctx, docker_cmd(&bin, &["image", "prune", "-a", "-f"]))), size_bytes: 0 });
                     }
                     if sel_keys.contains("stopped") {
-                        planned.push(PlannedItem { label: "Docker 已停止容器清理".into(), action: RemovalAction::Command(docker_cmd(&bin, &["container", "prune", "-f"])), size_bytes: 0 });
+                        planned.push(PlannedItem { label: "Docker 已停止容器清理".into(), action: RemovalAction::Command(wrap_ctx(target_ctx, docker_cmd(&bin, &["container", "prune", "-f"]))), size_bytes: 0 });
                     }
                     if sel_keys.contains("volumes") {
-                        planned.push(PlannedItem { label: "Docker 未挂载数据卷清理".into(), action: RemovalAction::Command(docker_cmd(&bin, &["volume", "prune", "-f"])), size_bytes: 0 });
+                        planned.push(PlannedItem { label: "Docker 未挂载数据卷清理".into(), action: RemovalAction::Command(wrap_ctx(target_ctx, docker_cmd(&bin, &["volume", "prune", "-f"]))), size_bytes: 0 });
                     }
                     let warn = if sel_keys.contains("volumes") {
                         Some("你勾选了「数据卷清理 (volume prune)」！未挂载的数据卷（可能含数据库数据）将被永久删除，不可恢复。请再次确认。".to_string())
@@ -130,8 +227,8 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
                     app.pending_exec = Some(PendingExec {
                         kind: ExecKind::CleanDocker,
-                        history_title: format!("Docker 空间清理（{} 项）", planned.len()),
-                        dialog_title: "确认执行 Docker 官方 prune 清理？".into(),
+                        history_title: format!("Docker 空间清理（context: {}，{} 项）", app.docker_status.as_ref().map(|s| s.context_name.as_str()).unwrap_or("default"), planned.len()),
+                        dialog_title: format!("确认对引擎 context「{}」执行 Docker prune 清理？", app.docker_status.as_ref().map(|s| s.context_name.as_str()).unwrap_or("default")),
                         mode: RemovalMode::Permanent,
                         items: planned,
                         terminate_app: None,
@@ -213,7 +310,7 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         let bin = app.docker_status.as_ref().map(|s| s.docker_bin.clone()).unwrap_or_else(|| "docker".into());
                         let planned: Vec<PlannedItem> = chosen.iter().map(|im| PlannedItem {
                             label: format!("{}:{}", shorten_home(&im.repository), im.tag),
-                            action: RemovalAction::Command(rmi_cmd(&bin, &im.id)),
+                            action: RemovalAction::Command(wrap_ctx(if app.docker_selected_context.is_empty() { None } else { Some(app.docker_selected_context.as_str()) }, rmi_cmd(&bin, &im.id))),
                             size_bytes: im.size_bytes_est,
                         }).collect();
                         let n = chosen.len();
@@ -236,4 +333,8 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
         });
     });
+}
+
+fn wrap_ctx(ctx: Option<&str>, cmd: Vec<String>) -> Vec<String> {
+    fxcore::docker_mgr::wrap_docker_command_for(ctx, cmd)
 }

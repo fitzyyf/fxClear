@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use fxcore::config::save_config;
-use fxcore::docker_mgr::{docker_status, list_docker_images};
+
 use fxcore::process_mgr::list_processes;
 use fxcore::updater::{brew_upgrade_command, check_updates, run_streaming_command};
 
@@ -113,14 +113,17 @@ impl FxClearApp {
         self.docker_loading = true;
         self.docker_started = true;
         let tx = self.tx.clone();
+        let sel_ctx = self.docker_selected_context.trim().to_string();
         std::thread::spawn(move || {
-            let status = docker_status();
+            let contexts = fxcore::docker_mgr::list_engine_contexts();
+            let ctx_arg = if sel_ctx.is_empty() { None } else { Some(sel_ctx.as_str()) };
+            let status = fxcore::docker_mgr::docker_status_for(ctx_arg);
             let images = if status.local_socket && status.engine_running {
-                list_docker_images(&status.docker_bin)
+                fxcore::docker_mgr::list_docker_images_for(&status.docker_bin, ctx_arg)
             } else {
                 Vec::new()
             };
-            let _ = tx.send(WorkerMsg::DockerLoaded { status, images });
+            let _ = tx.send(WorkerMsg::DockerLoaded { status, images, contexts });
             waker.wake();
         });
     }
@@ -594,6 +597,75 @@ impl FxClearApp {
                     let _ = tx.send(WorkerMsg::UpdateUpgradeDone { ok: false, message: e, tag: String::new() });
                 }
             }
+            waker.wake();
+        });
+    }
+}
+
+
+impl FxClearApp {
+    pub fn start_remove_stale_engine_context(&mut self, ctx_name: &str, extra_paths: Vec<String>) {
+        let Some(waker) = self.waker.clone() else { return };
+        let cname = ctx_name.to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut notes: Vec<String> = Vec::new();
+            if !cname.is_empty() {
+                match fxcore::docker_mgr::remove_docker_context(&cname) {
+                    Ok(m) => notes.push(m),
+                    Err(e) => notes.push(e),
+                }
+            }
+            let mut vault_paths: Vec<String> = Vec::new();
+            let mut resolver_paths: Vec<String> = Vec::new();
+            for p in extra_paths {
+                if fxcore::engine_residue::is_valid_engine_resolver_file(&p) {
+                    resolver_paths.push(p);
+                } else if std::path::Path::new(&p).exists() {
+                    vault_paths.push(p);
+                }
+            }
+            if !vault_paths.is_empty() {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let planned: Vec<fxcore::models::PlannedItem> = vault_paths.iter().map(|p| fxcore::models::PlannedItem {
+                    label: p.clone(),
+                    action: fxcore::models::RemovalAction::Path(p.clone()),
+                    size_bytes: 0,
+                }).collect();
+                let rep = fxcore::removal::execute_removal(&planned, fxcore::models::RemovalMode::Vault, None, cancel, |_, _, _| {});
+                notes.push(format!("已把 {} 个引擎目录移入保险箱（可还原），失败 {} 项", rep.trashed_count + rep.deleted_count, rep.failed_count));
+            }
+            for rp in resolver_paths {
+                let script = format!("/bin/rm -f {}", fxcore::safety::shell_quote(&rp));
+                let osa = format!("do shell script {} with administrator privileges", fxcore::safety::shell_quote(&script));
+                let r = fxcore::fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 120);
+                if r.ok() {
+                    notes.push(format!("已移除系统 DNS 配置残留 {}", rp));
+                } else {
+                    notes.push(format!("移除 {} 需管理员授权，已跳过或取消", rp));
+                }
+            }
+            let msg = if notes.is_empty() { "未找到需要清理的残留项".to_string() } else { notes.join("；") };
+            let _ = tx.send(WorkerMsg::DockerContextActionDone(Ok(msg)));
+            waker.wake();
+        });
+    }
+}
+
+
+impl FxClearApp {
+    pub fn start_dequarantine_app(&mut self, path: String) {
+        if self.dequarantine_running { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.dequarantine_running = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = fxcore::launch_tweaks::dequarantine_single_app(&path);
+            let (ok, msg) = match r {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            };
+            let _ = tx.send(WorkerMsg::DequarantineDone { ok, msg });
             waker.wake();
         });
     }

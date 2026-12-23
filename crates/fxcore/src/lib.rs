@@ -5,6 +5,7 @@ pub mod dev_cleaner;
 pub mod fda;
 pub mod docker_mgr;
 pub mod font_enum;
+pub mod engine_residue;
 pub mod fsutil;
 pub mod git_cleaner;
 pub mod history;

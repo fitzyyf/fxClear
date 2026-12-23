@@ -121,6 +121,9 @@ pub struct FxClearApp {
     pub docker_started: bool,
     pub docker_prune_checked: HashSet<String>,
     pub docker_img_checked: HashSet<String>,
+    pub docker_contexts: Vec<fxcore::docker_mgr::EngineContext>,
+    pub docker_selected_context: String,
+    pub confirm_remove_context: Option<(String, Vec<String>)>,
     pub docker_search: String,
 
     pub procs: Vec<ProcessInfo>,
@@ -208,6 +211,10 @@ pub struct FxClearApp {
     pub simple_toggles: Vec<SimpleToggle>,
     pub toggles_loading: bool,
     pub tweaks_gk_anywhere: bool,
+    pub tweaks_gk_supported: bool,
+    pub quarantined_apps: Vec<(String, String)>,
+    pub dequarantine_running: bool,
+    pub dequarantine_toast: Option<(String, bool)>,
     pub tweaks_dark: bool,
     pub tweaks_accent: i32,
     pub tweaks_csr_text: String,
@@ -338,6 +345,9 @@ impl FxClearApp {
                 s
             },
             docker_img_checked: HashSet::new(),
+            docker_contexts: Vec::new(),
+            docker_selected_context: String::new(),
+            confirm_remove_context: None,
             docker_search: String::new(),
             procs: Vec::new(),
             procs_loading: false,
@@ -421,6 +431,10 @@ impl FxClearApp {
             simple_toggles: Vec::new(),
             toggles_loading: false,
             tweaks_gk_anywhere: false,
+            tweaks_gk_supported: false,
+            quarantined_apps: Vec::new(),
+            dequarantine_running: false,
+            dequarantine_toast: None,
             tweaks_dark: false,
             tweaks_accent: 0,
             tweaks_csr_text: String::new(),
@@ -613,7 +627,38 @@ impl FxClearApp {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let _ = tx.send(WorkerMsg::OrphansLoaded { job_gen, items: items.clone() });
+            let mut items_with_eng = items.clone();
+            for m in fxcore::engine_residue::scan_orphaned_engine_residues() {
+                let li = m.leftover;
+                if items_with_eng.iter().any(|x| !li.path.is_empty() && x.path == li.path) {
+                    continue;
+                }
+                let plain_what = if li.path.starts_with("/private/etc/resolver") {
+                    format!("{} 留下的本地域名解析配置（.local 域名指向已失效，删除不影响你正常上网和现有引擎）", m.engine_name)
+                } else if li.name.contains("Context") {
+                    format!("{} 卸载后留在 Docker 配置里的无效条目（删掉后 docker context ls 不再冒出失效条目）", m.engine_name)
+                } else {
+                    format!("{} 软件已经不在了，这是它留在主目录隐藏处的配置和日志残留", m.engine_name)
+                };
+                let mtime = fxcore::fsutil::mtime_of(&li.path).unwrap_or(0);
+                items_with_eng.push(OrphanItem {
+                    id: li.id.clone(),
+                    path: li.path.clone(),
+                    name: li.name.clone(),
+                    inferred_identifier: li.path.clone(),
+                    size_bytes: li.size_bytes,
+                    size_known: true,
+                    reason: li.reason.clone(),
+                    confidence: li.confidence,
+                    needs_admin: li.needs_admin,
+                    kind_label: "引擎卸载残留".to_string(),
+                    verdict: 0,
+                    plain_source: format!("{}（已卸载）", m.engine_name),
+                    plain_what,
+                    last_modified_ts: mtime,
+                });
+            }
+            let _ = tx.send(WorkerMsg::OrphansLoaded { job_gen, items: items_with_eng.clone() });
             waker.wake();
             for it in &items {
                 if cancel.load(Ordering::Relaxed) {
@@ -799,12 +844,20 @@ impl FxClearApp {
                 self.toasts.push((format!("批量升级完成：成功 {} 个，失败 {} 个。运行中的应用建议重启后生效。", ok, fail), tone));
                 self.start_check_updates();
             }
-            WorkerMsg::DockerLoaded { status, images } => {
+            WorkerMsg::DockerLoaded { status, images, contexts } => {
                 self.docker_loading = false;
                 let alive: HashSet<String> = images.iter().map(|i| i.id.clone()).collect();
                 self.docker_img_checked.retain(|id| alive.contains(id));
+                self.docker_contexts = contexts;
                 self.docker_status = Some(status);
                 self.docker_images = images;
+            }
+            WorkerMsg::DockerContextActionDone(r) => {
+                match r {
+                    Ok(msg) => self.toasts.push((msg, 0)),
+                    Err(e) => self.toasts.push((e, 2)),
+                }
+                self.start_docker_refresh();
             }
             WorkerMsg::ProcsLoaded(list) => {
                 self.procs_loading = false;
@@ -958,25 +1011,53 @@ impl FxClearApp {
                 }
                 self.start_privacy_scan_all();
             }
-            WorkerMsg::TogglesLoaded { list, gk, dark, accent, csr } => {
+            WorkerMsg::TogglesLoaded { list, gk, gk_supported, dark, accent, csr, q_apps } => {
                 self.toggles_loading = false;
                 self.simple_toggles = list;
                 self.tweaks_gk_anywhere = gk;
+                self.tweaks_gk_supported = gk_supported;
                 self.tweaks_dark = dark;
                 self.tweaks_accent = accent;
                 self.tweaks_csr_text = csr;
+                self.quarantined_apps = q_apps;
+            }
+            WorkerMsg::TogglesRefreshed { list, gk, gk_supported, dark, accent, csr, q_apps, toast } => {
+                self.simple_toggles = list;
+                self.tweaks_gk_anywhere = gk;
+                self.tweaks_gk_supported = gk_supported;
+                self.tweaks_dark = dark;
+                self.tweaks_accent = accent;
+                self.tweaks_csr_text = csr;
+                self.quarantined_apps = q_apps;
+                if let Some(t) = toast {
+                    let is_ok = !t.contains("失败") && !t.contains("错误");
+                    self.toasts.push((t, if is_ok { 0 } else { 2 }));
+                }
+            }
+            WorkerMsg::DequarantineDone { ok, msg } => {
+                self.dequarantine_running = false;
+                self.dequarantine_toast = Some((msg, ok));
             }
             WorkerMsg::TweakActionDone(r) => {
                 self.priv_busy = false;
                 match r {
-                    Ok(msg) => {
-                        self.toasts.push((msg, 0));
-                        self.simple_toggles.clear(); // 触发下次刷新开关状态
-                        self.toggles_loading = false;
-                    }
-                    Err(e) => {
-                        self.toasts.push((e, 2));
-                    }
+                    Ok(msg) => self.toasts.push((msg, 0)),
+                    Err(e) => self.toasts.push((e, 2)),
+                }
+                // 后台重新拉取 Gatekeeper 与开关最新状态
+                if let Some(w) = self.waker.clone() {
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let list = fxcore::launch_tweaks::list_simple_toggles();
+                        let gk = fxcore::launch_tweaks::gatekeeper_allow_anywhere();
+                        let gk_supported = fxcore::launch_tweaks::gatekeeper_global_switch_supported();
+                        let dark = fxcore::launch_tweaks::is_dark_mode();
+                        let accent = fxcore::launch_tweaks::accent_color_index();
+                        let (csr, _) = fxcore::launch_tweaks::system_overview();
+                        let q_apps = fxcore::launch_tweaks::list_quarantined_apps();
+                        let _ = tx.send(WorkerMsg::TogglesRefreshed { list, gk, gk_supported, dark, accent, csr, q_apps, toast: None });
+                        w.wake();
+                    });
                 }
             }
             WorkerMsg::SystemFontsLoaded(list) => {
