@@ -1,7 +1,9 @@
 /target/
 /build/
 /dist/
-/release/
+/release/*.zip
+release/*.cxdelta
+release/.rehearse_tmp/
 .DS_Store
 *.swp
 .idea/
