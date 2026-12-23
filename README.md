@@ -298,7 +298,7 @@ stateDiagram-v2
 
 ## 开发者一键发布脚本
 
-本项目提供一键构建、增量打包与发布脚本 [`Scripts/release.sh`](Scripts/release.sh)：
+本项目提供一键构建、增量打包与发布脚本 [`Scripts/release.sh`](Scripts/release.sh)。**对使用者（或 AI 助手）：当用户对 AI 助手说「发包 / 发版」时，由 AI 助手自动运行此脚本完成全部流程**（脚本本身亦可直接执行）：
 
 ```bash
 # 一键发布指定版本（升版本号 → 全量测试 → Release 编译打包 → 生成 .cxdelta 增量包
