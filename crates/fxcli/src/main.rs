@@ -57,6 +57,8 @@ fn run(args: &[String]) -> i32 {
         "social-cache" | "social" => cmd_social_cache(&args[1..]),
         "contexts" => cmd_contexts(&args[1..]),
         "dequarantine" => cmd_dequarantine(&args[1..]),
+        "delta-pack" => cmd_delta_pack(&args[1..]),
+        "apply-delta" => cmd_apply_delta(&args[1..]),
         "git-blobs" | "git" => cmd_git_blobs(&args[1..]),
         other => {
             eprintln!("未知子命令：{other}\n");
@@ -547,6 +549,53 @@ fn cmd_contexts(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+
+fn cmd_delta_pack(args: &[String]) -> i32 {
+    // 生成 .cxdelta 增量升级包（用于发布时针对上一个官方 Release 二进制制作差分包）
+    let (Some(old_g), Some(new_g), Some(from), Some(to), Some(out_p)) = (
+        opt_val(args, "--old-gui"), opt_val(args, "--new-gui"), opt_val(args, "--from"), opt_val(args, "--to"), opt_val(args, "--out")
+    ) else {
+        eprintln!("用法：fxclear delta-pack --old-gui <旧主程序> --new-gui <新主程序> [--old-cli <旧CLI> --new-cli <新CLI>] --from <旧版本号> --to <新版本号> --out <输出.cxdelta>");
+        return 1;
+    };
+    let read_file = |p: &str| -> Result<Vec<u8>, String> {
+        std::fs::read(p).map_err(|e| format!("读取文件 {} 失败: {e}", p))
+    };
+    let old_bytes = match read_file(&old_g) { Ok(v) => v, Err(e) => { eprintln!("{}", e); return 2; } };
+    let new_bytes = match read_file(&new_g) { Ok(v) => v, Err(e) => { eprintln!("{}", e); return 2; } };
+    let old_c = match opt_val(args, "--old-cli") { Some(p) => match read_file(&p) { Ok(v) => Some(v), Err(e) => { eprintln!("{}", e); return 2; } }, None => None };
+    let new_c = match opt_val(args, "--new-cli") { Some(p) => match read_file(&p) { Ok(v) => Some(v), Err(e) => { eprintln!("{}", e); return 2; } }, None => None };
+
+    let t0 = std::time::Instant::now();
+    let pkg = match fxcore::delta_patch::create_delta_package(
+        &old_bytes, &new_bytes,
+        old_c.as_deref(), new_c.as_deref(),
+        &from, &to,
+    ) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("生成增量包失败: {e}"); return 3; }
+    };
+    if let Err(e) = std::fs::write(&out_p, &pkg) { eprintln!("写出增量包失败: {}", e); return 2; }
+    println!("增量包已生成: {}（耗时 {:.2}s）", out_p, t0.elapsed().as_secs_f64());
+    println!("  旧主程序: {:.2} MB -> 新主程序: {:.2} MB", old_bytes.len() as f64/1048576.0, new_bytes.len() as f64/1048576.0);
+    println!("  增量包大小: {:.2} KB（占全量主程序的 {:.2}%）", pkg.len() as f64/1024.0, pkg.len() as f64 / old_bytes.len().max(1) as f64 * 100.0);
+    println!("  新主程序 SHA-256: {}", fxcore::delta_patch::sha256_hex(&new_bytes));
+    0
+}
+
+fn cmd_apply_delta(args: &[String]) -> i32 {
+    let (Some(pkg_p), Some(gui_t)) = (first_positional(args, &["--target", "--target-cli"]), opt_val(args, "--target")) else {
+        eprintln!("用法：fxclear apply-delta <补丁包.cxdelta> --target <目标主程序路径> [--target-cli <目标CLI路径>]");
+        return 1;
+    };
+    let bytes = match std::fs::read(&pkg_p) { Ok(v) => v, Err(e) => { eprintln!("读取增量包失败: {}", e); return 2; } };
+    let cli_t = opt_val(args, "--target-cli").map(std::path::PathBuf::from);
+    match fxcore::delta_patch::apply_delta_to_files(&bytes, std::path::Path::new(&gui_t), cli_t.as_deref()) {
+        Ok(h) => { println!("增量升级成功：{} → {}", h.from_version, h.to_version); 0 }
+        Err(e) => { eprintln!("增量升级失败: {e}"); 3 }
+    }
 }
 
 fn cmd_dequarantine(args: &[String]) -> i32 {

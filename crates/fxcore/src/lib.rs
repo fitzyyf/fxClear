@@ -3,6 +3,7 @@ pub mod app_inventory;
 pub mod config;
 pub mod dev_cleaner;
 pub mod fda;
+pub mod delta_patch;
 pub mod docker_mgr;
 pub mod font_enum;
 pub mod engine_residue;

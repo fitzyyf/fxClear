@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use fxcore::models::{PlannedItem, RemovalAction, RemovalMode};
-use fxcore::self_update::prepare_upgrade_repo;
+
 use fxcore::social_cleaner::{execute_chatdb_vault_reset, social_app_profiles};
 
 
@@ -151,59 +151,92 @@ fn sandbox_end_to_end_all_core_engines() {
         println!("✓ [3] 软链接删除只删链接不删目标目录实测通过");
     }
 
-    // ==================== 4. 增量升级 prepare_upgrade_repo 真实 Git Tag 往返测试（含已存在 tag、跨多 tag 跳转） ====================
+    // ==================== 4. 增量补丁包磁盘原子升级端到端测试（唯一升级渠道） ====================
     {
-        let _sh = SandboxHome::new("upgrade-git");
-        // 在沙盒内用本地 file:// Git 仓库做远端，绝对不走网络、不碰用户仓库！
-        let base = std::env::temp_dir().join(format!("fxc-upd-git-{}", std::process::id()));
-        fs::remove_dir_all(&base).ok();
-        let src = base.join("origin-src");
-        fs::create_dir_all(&src).unwrap();
-        let git = |dir: &Path, args: &[&str]| {
-            let out = std::process::Command::new("/usr/bin/git").arg("-C").arg(dir).args(args).output().unwrap();
-            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        git(&src, &["init", "-q", "-b", "main"]);
-        git(&src, &["config", "user.email", "t@t"]);
-        git(&src, &["config", "user.name", "t"]);
+        let sh = SandboxHome::new("delta-patch-e2e");
+        // 模拟真实的 1MB 旧版主程序和旧版 CLI
+        let mut old_gui = vec![0u8; 1024 * 1024];
+        let mut st: u64 = 77;
+        for b in &mut old_gui {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (st >> 40) as u8;
+        }
+        let mut old_cli = vec![0xABu8; 200_000];
+        for i in (0..200_000).step_by(97) { old_cli[i] = (i % 200) as u8; }
 
-        // v1.0.0（commit A） -> v2.0.0（commit B） -> main 前进（模拟远端 main 比 tag 更新）
-        fs::write(src.join("version.txt"), "version 1.0.0").unwrap();
-        git(&src, &["add", "."]);
-        git(&src, &["commit", "-qm", "v1"]);
-        git(&src, &["tag", "-a", "v1.0.0", "-m", "release 1"]); // annotated tag 测试！
+        // 造一个模拟新版本：在多处插入代码块并修改几个区域
+        let mut new_gui = old_gui.clone();
+        for pos in [20_000usize, 300_000, 700_000] {
+            let filler: Vec<u8> = (0..2048).map(|k| ((k * 13 + pos) % 255) as u8).collect();
+            new_gui.splice(pos..pos, filler);
+        }
+        let mut new_cli = old_cli.clone();
+        new_cli.splice(50_000..50_000, b"NEW CLI FEATURE ADDED BY DELTA PATCH PACKAGE".iter().copied());
 
-        fs::write(src.join("version.txt"), "version 2.0.0").unwrap();
-        git(&src, &["add", "."]);
-        git(&src, &["commit", "-qm", "v2"]);
-        git(&src, &["tag", "-a", "v2.0.0", "-m", "release 2"]);
+        let pkg = fxcore::delta_patch::create_delta_package(&old_gui, &new_gui, Some(&old_cli), Some(&new_cli), "0.4.3", "0.4.4").unwrap();
 
-        fs::write(src.join("version.txt"), "main head newer than tags").unwrap();
-        git(&src, &["add", "."]);
-        git(&src, &["commit", "-qm", "after release"]);
+        // 建立假安装路径（.app/Contents/MacOS/fxClear 结构，测试 ad-hoc 签名与目录上溯逻辑）
+        let app_root = sh.dir.join("Applications/澄净.app");
+        let macos_dir = app_root.join("Contents/MacOS");
+        fs::create_dir_all(&macos_dir).unwrap();
+        fs::create_dir_all(app_root.join("Contents/Resources")).unwrap();
+        fs::write(app_root.join("Contents/Info.plist"), r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.fxclear.sandbox-test</string>
+  <key>CFBundleExecutable</key><string>fxClear</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#).unwrap();
+        // 直接编译两个版本的 Rust 代码生成真实 Mach-O 用于 codesign 与执行实测
+        // 在 __LINKEDIT 尾部区域外随便改数据段不安全会破坏签名——其实我们 ad-hoc codesign 会重签整个文件，所以把两个版本各自的代码区注释改法改成重新编译一个测试小 C/Rust 程序？
+        // 最稳：直接调用系统 rustc 编译两段不同源码产生真实可执行 Mach-O 来测试 codesign 和可执行运行！
+        let src_v1 = sh.dir.join("v1.rs");
+        let src_v2 = sh.dir.join("v2.rs");
+        fs::write(&src_v1, "fn main() { println!(\"HELLO_FROM_VERSION_1\"); }").unwrap();
+        fs::write(&src_v2, "fn main() { println!(\"HELLO_FROM_VERSION_2_DELTA_UPGRADED\"); }").unwrap();
+        let rustc = PathBuf::from(&sh.orig_home).join(".cargo/bin/rustc");
+        assert!(std::process::Command::new(&rustc).arg(&src_v1).arg("-o").arg(&sh.dir.join("old_bin")).output().unwrap().status.success());
+        assert!(std::process::Command::new(&rustc).arg(&src_v2).arg("-o").arg(&sh.dir.join("new_bin")).output().unwrap().status.success());
 
-        let cache_repo = base.join("UpdaterRepo");
-        let url = format!("file://{}", src.display());
+        let bin_v1 = fs::read(sh.dir.join("old_bin")).unwrap();
+        let bin_v2 = fs::read(sh.dir.join("new_bin")).unwrap();
+        let pkg_real = fxcore::delta_patch::create_delta_package(&bin_v1, &bin_v2, None, Some(&bin_v2), "0.4.3", "0.4.4").unwrap();
 
-        // 场景 A：首次拉取 v2.0.0（不是 main 的 HEAD）
-        prepare_upgrade_repo(&url, &cache_repo, "v2.0.0", None, &|_m: &str| {}).expect("首次拉取 v2.0.0 必须成功");
-        assert_eq!(fs::read_to_string(cache_repo.join("version.txt")).unwrap(), "version 2.0.0", "拉下来的代码内容必须精确等于 tag v2.0.0，不能是 main 最新 HEAD！");
+        let gui_target = macos_dir.join("fxClear");
+        fs::write(&gui_target, &bin_v1).unwrap();
+        let cli_target = sh.dir.join(".local/bin/fxclear");
+        fs::create_dir_all(cli_target.parent().unwrap()).unwrap();
+        fs::write(&cli_target, &bin_v1).unwrap(); // 旧 CLI 与旧 GUI 同源
 
-        // 场景 B：缓存仓库已存在，升级/切换到 v1.0.0（老 tag，且是 annotated tag）
-        prepare_upgrade_repo(&url, &cache_repo, "v1.0.0", None, &|_m: &str| {}).expect("已有缓存仓库切换到老 tag v1.0.0 必须成功");
-        assert_eq!(fs::read_to_string(cache_repo.join("version.txt")).unwrap(), "version 1.0.0");
+        let (hdr, _) = fxcore::delta_patch::parse_delta_header(&pkg_real).unwrap();
+        assert_eq!(hdr.from_version, "0.4.3");
 
-        // 场景 C：重复执行同一 tag（模拟用户点两次升级按钮）必须幂等成功
-        prepare_upgrade_repo(&url, &cache_repo, "v1.0.0", None, &|_m: &str| {}).expect("重复拉取同一 tag 必须幂等成功");
+        // 执行真实磁盘打补丁！
+        let applied = fxcore::delta_patch::apply_delta_to_files(&pkg_real, &gui_target, Some(&cli_target)).expect("磁盘增量升级应成功");
+        assert_eq!(applied.to_version, "0.4.4");
+        // 内存打补丁字节必须严格等于原始编译产物 bin_v2（100% 逐字节一致，未受重签影响）
+        let (_, mem_gui, mem_cli) = fxcore::delta_patch::apply_delta_in_memory(&pkg_real, &bin_v1, Some(&bin_v1)).unwrap();
+        assert_eq!(mem_gui, bin_v2, "内存增量补丁重建的 GUI 必须与原始 v2 编译产物逐字节 100% 相等！");
+        // 磁盘上经 codesign 重签后，文件 SHA 仍须等于打补丁并签名后的状态，且与 .prev 旧版不同
+        assert_ne!(fs::read(&gui_target).unwrap(), fs::read(app_root.join("Contents/MacOS/fxClear.prev")).unwrap(), "磁盘主程序必须已被替换为新版本");
+        let cs_v = std::process::Command::new("/usr/bin/codesign").arg("--verify").arg("--strict").arg(app_root.join("Contents/MacOS/fxClear")).output().unwrap();
+        assert!(cs_v.status.success(), "重签后的主程序 codesign 验证必须通过");
+        let _ = mem_cli;
+        assert!(app_root.join("Contents/MacOS/fxClear.prev").is_file(), "必须保留 .prev 旧版本备份");
 
-        // 场景 D：不存在的 tag 与恶意 tag 必须明确报错，绝不留下半成品状态
-        assert!(prepare_upgrade_repo(&url, &cache_repo, "v9.9.9-not-exist", None, &|_: &str| {}).is_err());
-        assert!(prepare_upgrade_repo(&url, &cache_repo, "--help", None, &|_: &str| {}).is_err());
-        assert!(prepare_upgrade_repo(&url, &cache_repo, "v1;rm -rf", None, &|_: &str| {}).is_err());
+        // 真正运行升级后的新二进制，验证它能执行且输出 v2 的内容！
+        let run_out = std::process::Command::new(&gui_target).output().expect("运行升级后的新二进制");
+        assert!(run_out.status.success(), "升级后的二进制必须可正常执行（codesign 签名有效）: {:?}", run_out.stderr);
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "HELLO_FROM_VERSION_2_DELTA_UPGRADED");
+        let _ = (pkg, old_cli, new_cli, old_gui, new_gui);
 
-        fs::remove_dir_all(&base).unwrap();
-        println!("✓ [4] 增量升级 Git 准备阶段（指定 tag 浅克隆、annotated tag、跨版本切换、重复执行幂等、非法输入拦截）全部实测通过");
+        // 负向测试：损坏的增量包绝不能破坏磁盘上现有二进制
+        let before_sha = fxcore::delta_patch::sha256_file_hex(&gui_target).unwrap();
+        let bad_res = fxcore::delta_patch::apply_delta_to_files(&pkg_real, &gui_target, None);
+        assert!(bad_res.is_err(), "已升级到 v0.4.4 后再次打 0.4.3→0.4.4 补丁必须因基线不匹配而失败");
+        assert_eq!(fxcore::delta_patch::sha256_file_hex(&gui_target).unwrap(), before_sha, "失败升级绝不能损坏已安装的新二进制！");
+
+        println!("✓ [4] 增量补丁包磁盘原子升级全链路实测通过（真实 rustc 二进制 → 打补丁 → codesign → 运行输出新版本内容 → 失败不破坏原文件）");
     }
 
     // ==================== 5. 启动项禁用/恢复真实文件搬移往返测试 ====================

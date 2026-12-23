@@ -551,10 +551,7 @@ impl FxClearApp {
             waker.wake();
         });
     }
-}
 
-
-impl FxClearApp {
     pub fn start_check_self_update(&mut self) {
         if self.update_checking { return; }
         let Some(waker) = self.waker.clone() else { return };
@@ -568,7 +565,7 @@ impl FxClearApp {
         });
     }
 
-    pub fn start_do_self_upgrade(&mut self, use_git_incremental: bool) {
+    pub fn start_do_delta_upgrade(&mut self) {
         if self.update_running { return; }
         let Some(rel) = self.update_info.clone() else { return };
         let Some(waker) = self.waker.clone() else { return };
@@ -584,11 +581,7 @@ impl FxClearApp {
                 w_log.wake();
             };
             let cancel = AtomicBool::new(false);
-            let res = if use_git_incremental {
-                fxcore::self_update::run_git_incremental_upgrade(&rel.tag_name, &cancel, log_cb)
-            } else {
-                fxcore::self_update::run_release_package_upgrade(&rel, &cancel, log_cb)
-            };
+            let res = fxcore::self_update::run_delta_patch_upgrade(&rel, &cancel, log_cb);
             match res {
                 Ok(msg) => {
                     let _ = tx.send(WorkerMsg::UpdateUpgradeDone { ok: true, message: msg, tag });
@@ -602,8 +595,31 @@ impl FxClearApp {
     }
 }
 
-
 impl FxClearApp {
+    pub fn start_social_scan(&mut self) {
+        let Some(waker) = self.waker.clone() else { return };
+        self.social_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.social_cancel = Arc::clone(&cancel);
+        self.social_loading = true;
+        self.social_started = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let items = fxcore::social_cleaner::scan_social_items();
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return; }
+            let _ = tx.send(WorkerMsg::SocialItemsLoaded(items.clone()));
+            waker.wake();
+
+            let tx_s = tx.clone();
+            let w_s = waker.clone();
+            fxcore::social_cleaner::compute_social_sizes(&items, cancel, move |id, size| {
+                let _ = tx_s.send(WorkerMsg::SocialItemSize { id: id.to_string(), size });
+                w_s.wake();
+            });
+            waker.wake();
+        });
+    }
+
     pub fn start_remove_stale_engine_context(&mut self, ctx_name: &str, extra_paths: Vec<String>) {
         let Some(waker) = self.waker.clone() else { return };
         let cname = ctx_name.to_string();
@@ -650,10 +666,7 @@ impl FxClearApp {
             waker.wake();
         });
     }
-}
 
-
-impl FxClearApp {
     pub fn start_dequarantine_app(&mut self, path: String) {
         if self.dequarantine_running { return; }
         let Some(waker) = self.waker.clone() else { return };
@@ -666,33 +679,6 @@ impl FxClearApp {
                 Err(e) => (false, e),
             };
             let _ = tx.send(WorkerMsg::DequarantineDone { ok, msg });
-            waker.wake();
-        });
-    }
-}
-
-
-impl FxClearApp {
-    pub fn start_social_scan(&mut self) {
-        let Some(waker) = self.waker.clone() else { return };
-        self.social_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.social_cancel = Arc::clone(&cancel);
-        self.social_loading = true;
-        self.social_started = true;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let items = fxcore::social_cleaner::scan_social_items();
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return; }
-            let _ = tx.send(WorkerMsg::SocialItemsLoaded(items.clone()));
-            waker.wake();
-
-            let tx_s = tx.clone();
-            let w_s = waker.clone();
-            fxcore::social_cleaner::compute_social_sizes(&items, cancel, move |id, size| {
-                let _ = tx_s.send(WorkerMsg::SocialItemSize { id: id.to_string(), size });
-                w_s.wake();
-            });
             waker.wake();
         });
     }

@@ -211,7 +211,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         // ===== 版本与增量升级卡 =====
         ui.column().w_fill().bordered().rounded(6).p(16).gap(10).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
-                ui.text("版本与软件升级").font_bold().text_size(15);
+                ui.text("版本与增量升级").font_bold().text_size(15);
                 ui.text(format!("当前版本：v{}", fxcore::self_update::CURRENT_VERSION)).font_semibold().text_sm().mono();
             });
 
@@ -233,16 +233,18 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         if !notes.trim().is_empty() {
                             ui.text(notes).text_sm().muted().line_clamp(5).w_fill();
                         }
-                        ui.text("两种升级方式：").text_sm().font_medium();
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            if ui.button("方式一：Git 增量升级（推荐本机）").small().primary().disabled(app.update_running).tooltip("只 git fetch 拉取代码差异（几十~几百 KB），本地增量编译替换二进制。需要本机装有 Rust（您已安装）").clicked() {
-                                app.start_do_self_upgrade(true);
-                            }
-                            if ui.button("方式二：下载 Release 安装包升级").small().outline().disabled(app.update_running).tooltip("直接从 GitHub Release 下载最新打包好的 .app 压缩包并替换（约 12MB，无需 Rust 编译环境）").clicked() {
-                                app.start_do_self_upgrade(false);
+                        ui.text("唯一升级渠道：下载增量补丁包（只拉取二进制差异，不用 Cargo 编译，不用下载全量安装包）").text_sm().font_medium().w_fill();
+                        let has_delta = rel.find_delta_asset_for().is_some();
+                        if let Some(da) = rel.find_delta_asset_for() {
+                            ui.text(format!("增量包：{} · 约 {:.1} KB", da.name, da.size as f64 / 1024.0)).text_sm().muted().mono();
+                        } else {
+                            ui.text("注意：当前 Release 暂未提供 .cxdelta 增量包，请等发布者上传后再升级").text_sm().font_medium();
+                        }
+                        ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                            if ui.button(format!("下载增量包并升级到 {}", rel.tag_name)).small().primary().disabled(app.update_running || !has_delta).clicked() {
+                                app.start_do_delta_upgrade();
                             }
                         });
-                        ui.text("增量升级在独立的缓存目录编译，不会改动你的 fxClear 开发目录；升级前自动备份旧二进制（fxClear.prev）。").text_sm().muted().w_fill();
                     });
                 }
             }
