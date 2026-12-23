@@ -1,9 +1,8 @@
 use cpui::Ui;
 
-/// 建筑结构主义骨架构件库（清水混凝土梁柱秩序）
-/// 模数原则：所有留白与间距遵循 8px 模数（8 / 16 / 24 / 32）。
+/// 温和圆润的公共页面骨架组件（保留原有函数名以兼容全部页面，内部改为温润圆角样式）。
 
-/// 1. 顶梁（Header Beam）：编号小字 + 主标题 + 副说明 + 右侧集中操作区，下压 1px 细缝
+/// 页头：标题 + 柔和副说明 + 右侧集中操作区（无硬黑线压顶）
 pub fn top_beam<R>(
     ui: &mut Ui<'_>,
     code: &str,
@@ -11,14 +10,18 @@ pub fn top_beam<R>(
     subtitle: &str,
     right: impl FnOnce(&mut Ui<'_>) -> R,
 ) {
-    ui.column().w_fill().pt(16).pb(12).gap(12).px(24).children(|ui| {
+    ui.column().w_fill().pt(18).pb(10).gap(8).px(24).children(|ui| {
         ui.row().w_fill().justify_between().items_center().gap(16).children(|ui| {
-            ui.column().w_fill().gap(4).children(|ui| {
-                if !code.is_empty() {
-                    ui.text(code).text_sm().muted().mono();
+            ui.column().w_fill().gap(5).children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text(title).font_bold().text_size(22).w_fill();
+                    if !code.is_empty() {
+                        ui.text(code).text_sm().muted();
+                    }
+                });
+                if !subtitle.trim().is_empty() {
+                    ui.text(subtitle).text_sm().muted().w_fill();
                 }
-                ui.text(title).font_bold().text_size(20).w_fill();
-                ui.text(subtitle).text_sm().muted().w_fill();
             });
             ui.row().gap(8).items_center().children(|ui| {
                 right(ui);
@@ -27,38 +30,44 @@ pub fn top_beam<R>(
     });
 }
 
-/// 2. 荷载横梁（Load-Transfer Strip）：两根 1px 水平细缝夹着的 4 格等分跨距参数带（无盒子背景，通透克制）
+/// 参数概览条：圆角温润小卡片带（替代原来的 1px 硬线横梁与冷冰冰等宽粗体数字）
 pub fn load_strip(ui: &mut Ui<'_>, items: &[(&str, String)]) {
-    let line = ui.theme().border;
-    ui.column().w_fill().children(|ui| {
-        ui.row().w_fill().h(1).bg(line).children(|_| {});
-        ui.row().w_fill().px(24).py(12).gap(16).children(|ui| {
-            for (label, value) in items {
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text(*label).text_sm().muted();
-                    ui.text(value.clone()).font_bold().text_size(20).mono().truncate();
+    ui.row().w_fill().px(24).py(6).gap(12).children(|ui| {
+        for (idx, (label, value)) in items.iter().enumerate() {
+            let accent = ui.theme().accent;
+            let surface = ui.theme().surface;
+            ui.column().w_fill().gap(0).children(|ui| {
+                ui.column().w_fill().bg(surface).bordered().rounded_lg().p(12).gap(6).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        // 左侧柔和暖色小圆点代替刻板的硬线
+                        ui.canvas(8, 8).paint(move |p| {
+                            p.rounded(cpui::Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, accent.alpha((0.85 - (idx as f32) * 0.12).max(0.35)));
+                        });
+                        ui.text(*label).text_sm().muted().truncate().w_fill();
+                    });
+                    ui.text(value.clone()).font_bold().text_size(20).truncate().w_fill();
                 });
-            }
-        });
-        ui.row().w_fill().h(1).bg(line).children(|_| {});
+            });
+        }
     });
 }
 
-/// 3. 基础地梁（Foundation Beam）：顶部 2px 承重线 + 固定内边距基座，承载底部执行动作
+/// 底部执行托底栏：悬浮圆角操作台（替代原来的 2px 粗钢梁）
 pub fn foundation_beam(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>)) {
-    let heavy = ui.theme().border_strong;
-    ui.column().w_fill().children(|ui| {
-        ui.row().w_fill().h(2).bg(heavy).children(|_| {});
-        ui.row().w_fill().px(24).py(12).gap(16).items_center().children(|ui| {
-            f(ui);
+    ui.column().w_fill().px(20).pb(12).pt(6).children(|ui| {
+        let surface = ui.theme().surface;
+        ui.column().w_fill().bg(surface).bordered().rounded_lg().p(12).children(|ui| {
+            ui.row().w_fill().gap(14).items_center().children(|ui| {
+                f(ui);
+            });
         });
     });
 }
 
-/// 4. 柱网工作区容器（Bay Workspace）：左右 24px 对齐轴线、8px 基线间距
+/// 主工作区滚动容器：舒适留白与节奏
 pub fn bay_container(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>)) {
     ui.scroll().w_fill().h_fill().children(|ui| {
-        ui.column().w_fill().px(24).pt(20).pb(20).gap(16).children(|ui| {
+        ui.column().w_fill().px(24).pt(16).pb(22).gap(14).children(|ui| {
             f(ui);
         });
     });

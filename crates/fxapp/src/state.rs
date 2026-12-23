@@ -263,6 +263,64 @@ pub struct FxClearApp {
     pub port_pending_kill: Option<(i32, u16)>,
     pub social_running_cache: std::collections::HashMap<String, bool>,
     pub social_running_last_poll: Option<std::time::Instant>,
+    pub celebration: Option<crate::warmth::CelebrationState>,
+    pub last_rendered_page: usize,
+    pub page_switch_started: Option<std::time::Instant>,
+    pub exec_mode_label_vault: bool,
+    pub public_ip_info: Option<fxcore::net_info::PublicIpInfo>,
+    pub net_routes: Option<fxcore::net_info::NetworkRoutesInfo>,
+    pub port_map_screen_nodes: Vec<(String, f32, f32)>,
+    pub port_map_hovered: Option<String>,
+    pub port_auto_refresh_paused: bool,
+    pub upload_snapshot: Option<fxcore::upload_monitor::UploadSnapshot>,
+    pub upload_worker_started: bool,
+    pub upload_paused: bool,
+    pub upload_only_uploaded: bool,
+    pub upload_sort_idx: usize,
+    pub upload_search: String,
+    pub upload_pending_kill: Option<(i32, String)>,
+    pub upload_running_flag: Arc<AtomicBool>,
+    pub upload_paused_flag: Arc<AtomicBool>,
+    pub upload_reset_flag: Arc<AtomicBool>,
+    pub upload_tick_count: u64,
+    pub brew_market_items: Vec<fxcore::brew_market::BrewItem>,
+    pub brew_search_results: Vec<fxcore::brew_market::BrewItem>,
+    pub brew_market_loaded: bool,
+    pub brew_market_loading: bool,
+    pub brew_search_loading: bool,
+    pub brew_search_query: String,
+    pub brew_last_searched_query: String,
+    pub brew_tab_idx: usize,
+    pub brew_category_filter: String,
+    pub brew_only_uninstalled: bool,
+    pub brew_action_running: bool,
+    pub brew_action_label: String,
+    pub brew_action_logs: Vec<String>,
+    pub brew_log_expanded: bool,
+    pub brew_pending_uninstall: Option<(fxcore::brew_market::BrewKind, String, String)>,
+    pub brew_cancel_flag: Arc<AtomicBool>,
+    pub brew_dry_run: bool,
+    pub brew_dry_run_actions: Vec<(String, fxcore::brew_market::BrewKind, String)>,
+    pub sys_update_items: Vec<fxcore::system_update::SystemUpdateItem>,
+    pub sys_update_history: Vec<(String, String, String)>,
+    pub sys_update_checking: bool,
+    pub sys_update_loaded: bool,
+    pub sys_update_stage: String,
+    pub sys_update_error: String,
+    pub sys_update_cancel: Arc<AtomicBool>,
+    pub mas_check_done: bool,
+    pub mas_installed: bool,
+    pub mas_outdated_items: Vec<fxcore::system_update::MasOutdatedItem>,
+    pub mas_error: String,
+    pub app_store_app_count: usize,
+    pub public_ip_loading: bool,
+    pub public_ip_error: String,
+    pub public_ip_fetched_at: Option<std::time::Instant>,
+    pub lan_ips: Vec<fxcore::net_info::LanIpInfo>,
+    pub port_protocols: std::collections::HashMap<String, fxcore::net_info::ProtocolAnalysis>,
+    pub port_protocol_probing: bool,
+    pub port_proto_next_try: Option<std::time::Instant>,
+    pub port_star_collapsed: bool,
 }
 
 impl FxClearApp {
@@ -498,6 +556,64 @@ impl FxClearApp {
             port_pending_kill: None,
             social_running_cache: std::collections::HashMap::new(),
             social_running_last_poll: None,
+            celebration: None,
+            last_rendered_page: 0,
+            page_switch_started: None,
+            exec_mode_label_vault: false,
+            public_ip_info: None,
+            net_routes: None,
+            port_map_screen_nodes: Vec::new(),
+            port_map_hovered: None,
+            port_auto_refresh_paused: false,
+            upload_snapshot: None,
+            upload_worker_started: false,
+            upload_paused: false,
+            upload_only_uploaded: true,
+            upload_sort_idx: 0,
+            upload_search: String::new(),
+            upload_pending_kill: None,
+            upload_running_flag: Arc::new(AtomicBool::new(true)),
+            upload_paused_flag: Arc::new(AtomicBool::new(false)),
+            upload_reset_flag: Arc::new(AtomicBool::new(false)),
+            upload_tick_count: 0,
+            brew_market_items: Vec::new(),
+            brew_search_results: Vec::new(),
+            brew_market_loaded: false,
+            brew_market_loading: false,
+            brew_search_loading: false,
+            brew_search_query: String::new(),
+            brew_last_searched_query: String::new(),
+            brew_tab_idx: 0,
+            brew_category_filter: String::new(),
+            brew_only_uninstalled: false,
+            brew_action_running: false,
+            brew_action_label: String::new(),
+            brew_action_logs: Vec::new(),
+            brew_log_expanded: true,
+            brew_pending_uninstall: None,
+            brew_cancel_flag: Arc::new(AtomicBool::new(false)),
+            brew_dry_run: false,
+            brew_dry_run_actions: Vec::new(),
+            sys_update_items: Vec::new(),
+            sys_update_history: Vec::new(),
+            sys_update_checking: false,
+            sys_update_loaded: false,
+            sys_update_stage: String::new(),
+            sys_update_error: String::new(),
+            sys_update_cancel: Arc::new(AtomicBool::new(false)),
+            mas_check_done: false,
+            mas_installed: false,
+            mas_outdated_items: Vec::new(),
+            mas_error: String::new(),
+            app_store_app_count: 0,
+            public_ip_loading: false,
+            public_ip_error: String::new(),
+            public_ip_fetched_at: None,
+            lan_ips: Vec::new(),
+            port_protocols: std::collections::HashMap::new(),
+            port_protocol_probing: false,
+            port_proto_next_try: None,
+            port_star_collapsed: false,
         }
     }
 
@@ -721,6 +837,7 @@ impl FxClearApp {
 
         let tx = self.tx.clone();
         let mode = plan.mode;
+        self.exec_mode_label_vault = mode == fxcore::models::RemovalMode::Vault;
         let title = plan.history_title.clone();
         let kind = plan.kind;
         let target = plan.target.clone();
@@ -1112,8 +1229,23 @@ impl FxClearApp {
                 self.system_fonts_loading = false;
                 self.system_fonts = list;
             }
-            WorkerMsg::PortsLoadedWithRates(list, rates) => {
+            WorkerMsg::PortsLoadedWithRates(list, rates, manual) => {
                 self.ports_loading = false;
+                if !manual && self.port_auto_refresh_paused {
+                    return;
+                }
+                // 同步静态推断预填（微秒级，不主动连端口），保证协议按钮立即可见；后台真实探测随后覆盖
+                let lan_ip_now = self.lan_ips.iter().find(|l| l.is_primary).or_else(|| self.lan_ips.first()).map(|l| l.ip.clone());
+                for b in &list {
+                    if !self.port_protocols.contains_key(&b.id) {
+                        let pnames = b.processes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(",");
+                        let static_guess = fxcore::net_info::probe_port_protocol(b.port, &b.proto, "STATIC_ONLY_NO_CONNECT", &b.addr, lan_ip_now.as_deref(), &pnames);
+                        self.port_protocols.insert(b.id.clone(), static_guess);
+                    }
+                }
+                // 清理已不存在的端口协议缓存，避免无限增长
+                let alive: std::collections::HashSet<&str> = list.iter().map(|b| b.id.as_str()).collect();
+                self.port_protocols.retain(|k, _| alive.contains(k.as_str()));
                 self.last_port_rates = rates;
                 self.ports = list;
             }
@@ -1146,6 +1278,98 @@ impl FxClearApp {
                     self.toasts.push(("软件升级成功，点击重启立即生效".into(), 0));
                 } else {
                     self.toasts.push((format!("升级未完成：{}", message.chars().take(40).collect::<String>()), 2));
+                }
+            }
+            WorkerMsg::BrewMarketLoaded(items) => {
+                self.brew_market_items = items;
+                self.brew_market_loaded = true;
+                self.brew_market_loading = false;
+            }
+            WorkerMsg::BrewSearchFinished { query, result } => {
+                self.brew_search_loading = false;
+                self.brew_last_searched_query = query;
+                match result {
+                    Ok(items) => {
+                        let n = items.len();
+                        self.brew_search_results = items;
+                        self.brew_tab_idx = 3;
+                        self.toasts.push((format!("全市场搜索完成：找到 {} 个匹配项", n), 0));
+                    }
+                    Err(e) => {
+                        self.toasts.push((format!("搜索失败：{e}"), 2));
+                    }
+                }
+            }
+            WorkerMsg::BrewActionLog(line) => {
+                self.brew_action_logs.push(line);
+                if self.brew_action_logs.len() > 600 {
+                    let excess = self.brew_action_logs.len() - 600;
+                    self.brew_action_logs.drain(0..excess);
+                }
+                self.brew_log_expanded = true;
+            }
+            WorkerMsg::BrewActionDone { summary, is_err } => {
+                self.brew_action_running = false;
+                self.toasts.push((summary.clone(), if is_err { 2 } else { 0 }));
+                self.brew_action_logs.push(format!("==> {}", summary));
+                // 安装/卸载完成后后台刷新精选与搜索结果里的已安装状态
+                self.refresh_brew_installed_badges();
+            }
+            WorkerMsg::SystemUpdateStage(s) => {
+                self.sys_update_stage = s;
+            }
+            WorkerMsg::SystemUpdateLoaded { result, history, mas, app_store_count } => {
+                self.app_store_app_count = app_store_count;
+                self.sys_update_checking = false;
+                self.sys_update_loaded = true;
+                self.sys_update_history = history;
+                self.mas_check_done = true;
+                match mas {
+                    Some(Ok(list)) => {
+                        self.mas_installed = true;
+                        self.mas_outdated_items = list;
+                        self.mas_error.clear();
+                    }
+                    Some(Err(e)) => {
+                        self.mas_installed = true;
+                        self.mas_error = e;
+                    }
+                    None => {
+                        self.mas_installed = false;
+                        self.mas_outdated_items.clear();
+                    }
+                }
+                match result {
+                    Ok(items) => {
+                        self.sys_update_items = items;
+                        self.sys_update_error.clear();
+                    }
+                    Err(e) => {
+                        self.sys_update_error = e;
+                    }
+                }
+            }
+            WorkerMsg::UploadTick(snap) => {
+                if !self.upload_paused {
+                    self.upload_snapshot = Some(snap);
+                    self.upload_tick_count = self.upload_tick_count.saturating_add(1);
+                }
+            }
+            WorkerMsg::NetRoutesLoaded(routes) => {
+                self.public_ip_loading = false;
+                self.public_ip_fetched_at = Some(std::time::Instant::now());
+                self.public_ip_info = routes.active_exit().cloned();
+                if self.public_ip_info.is_none() {
+                    self.public_ip_error = "暂未获取到公网出口 IP（直连与代理均未响应，可点重试）".into();
+                } else {
+                    self.public_ip_error.clear();
+                }
+                self.net_routes = Some(routes);
+            }
+            WorkerMsg::PortProtocolsDone(map) => {
+                self.port_protocol_probing = false;
+                for (k, v) in map {
+                    self.port_protocols.insert(k, v);
                 }
             }
             WorkerMsg::SocialRunningMap(m) => {
@@ -1207,6 +1431,10 @@ impl FxClearApp {
                 self.refresh_vault_batches();
                 let tone = if report.failed_count == 0 { 0 } else { 1 };
                 self.toasts.push((toast_msg, tone));
+                if tone == 0 && label.contains("放回原处") && report.deleted_count > 0 && self.config.warm_animations {
+                    let seed = (self.history.len() as u64).wrapping_mul(2654435761).wrapping_add(99);
+                    self.celebration = Some(crate::warmth::CelebrationState::new(report.freed_bytes, true, seed));
+                }
             }
             WorkerMsg::ExecDone { job_gen, kind, report, target } => {
                 if job_gen != self.exec_gen {
@@ -1225,6 +1453,14 @@ impl FxClearApp {
                     0
                 };
                 self.toasts.push((report.summary_text(), tone));
+                if tone == 0 && self.config.warm_animations {
+                    let restored_freed = report.freed_bytes.saturating_add(report.trashed_bytes);
+                    if removed_any || report.vault_stored_count > 0 {
+                        let amt = if restored_freed > 0 { restored_freed } else { report.vault_stored_bytes };
+                        let seed = (self.history.len() as u64).wrapping_mul(1315423911).wrapping_add(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+                        self.celebration = Some(crate::warmth::CelebrationState::new(amt, false, seed));
+                    }
+                }
                 self.show_failures = !report.failures.is_empty();
                 self.last_failures = report.failures.clone();
                 self.disk_checked_at = None;
@@ -1306,6 +1542,7 @@ pub struct FlowParticle {
     pub progress: f32, // 0.0 -> 1.0
     pub inbound: bool, // true: 从外部节点流向中心 Mac（下载）；false: 从 Mac 流向外部（上传）
     pub speed: f32,    // 每秒推进进度比例
+    #[allow(dead_code)]
     pub lane: f32,     // 法向偏移像素，双车道分流
 }
 

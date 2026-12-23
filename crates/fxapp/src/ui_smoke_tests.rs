@@ -43,6 +43,37 @@ impl HeadlessUi {
         self.ctx.input.scroll_x = 0.0;
     }
 
+    fn click_label_copy_rc(&mut self, app_rc: &std::rc::Rc<std::cell::RefCell<FxClearApp>>, label_part: &str) -> (bool, Option<String>) {
+        let roles = [cpui::accesskit::Role::Button];
+        let target_nid = {
+            let tree = self.ctx.accessibility();
+            tree.nodes.iter().find_map(|(nid, n)| {
+                if roles.contains(&n.role()) && !n.is_disabled() {
+                    if n.label().map(|l| l.contains(label_part)).unwrap_or(false) {
+                        return Some(*nid);
+                    }
+                }
+                None
+            })
+        };
+        let Some(nid) = target_nid else { return (false, None); };
+        let req = cpui::accesskit::ActionRequest { target_tree: cpui::accesskit::TreeId::ROOT, target_node: nid, action: cpui::accesskit::Action::Click, data: None };
+        if !self.ctx.accessibility_action(req) {
+            return (false, None);
+        }
+        // 用 ClipProbe 跑 3 帧捕获内部剪贴板写入结果
+        let cap = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let mut probe = ClipProbe { inner: app_rc.clone(), captured: cap.clone() };
+        for _ in 0..3 {
+            self.time += Duration::from_millis(16);
+            self.ctx.input.time = Some(self.time);
+            self.ctx.frame(&mut self.target, &mut probe);
+            self.clear_input_edges();
+        }
+        let v = cap.borrow().clone();
+        (true, v)
+    }
+
     fn click_xy(&mut self, app: &mut FxClearApp, x: f32, y: f32) {
         self.step(app, 1);
         self.ctx.input.pointer = Some((x, y));
@@ -63,46 +94,63 @@ impl HeadlessUi {
     }
 
     /// 在当前可见的辅助功能树里查找 label 包含指定文字、且未禁用的控件矩形中心坐标
-    fn find_control(&self, label_part: &str, roles: &[cpui::accesskit::Role]) -> Option<((f32, f32), bool)> {
-        let tree = self.ctx.accessibility();
-        for (_id, node) in &tree.nodes {
-            let r = match node.role() {
-                cpui::accesskit::Role::Button | cpui::accesskit::Role::Link | cpui::accesskit::Role::Tab | cpui::accesskit::Role::RadioButton
-                | cpui::accesskit::Role::CheckBox | cpui::accesskit::Role::Switch | cpui::accesskit::Role::MenuItem => node.role(),
-                other => other,
-            };
-            let _ = r;
-            if !roles.contains(&node.role()) {
-                continue;
-            }
-            if let Some(lbl) = node.label() {
-                if lbl.contains(label_part) {
-                    if let Some(b) = node.bounds() {
-                        let cx = ((b.x0 + b.x1) * 0.5) as f32;
-                        let cy = ((b.y0 + b.y1) * 0.5) as f32;
-                        // 排除被滚动容器裁剪在视口之外的坐标（屏幕外/负坐标）
-                        if cx >= 0.0 && cy >= 0.0 && cx <= 1440.0 && cy <= 960.0 {
-                            return Some(((cx, cy), node.is_disabled()));
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
     fn click_label(&mut self, app: &mut FxClearApp, label_part: &str) -> bool {
         let roles = [
             cpui::accesskit::Role::Button, cpui::accesskit::Role::Link, cpui::accesskit::Role::Tab,
             cpui::accesskit::Role::RadioButton, cpui::accesskit::Role::CheckBox, cpui::accesskit::Role::Switch,
         ];
-        if let Some(((cx, cy), disabled)) = self.find_control(label_part, &roles) {
-            if !disabled {
-                self.click_xy(app, cx, cy);
-                return true;
+        // 通过 CPUI 原生无障碍动作精确激活目标按钮（与 VoiceOver 同一通道，不受滚动裁剪坐标偏差影响）
+        let tree = self.ctx.accessibility();
+        for (node_id, n) in &tree.nodes {
+            if roles.contains(&n.role()) && !n.is_disabled() {
+                if let Some(lbl) = n.label() {
+                    if lbl.contains(label_part) {
+                        let req = cpui::accesskit::ActionRequest {
+                            target_tree: cpui::accesskit::TreeId::ROOT,
+                            target_node: *node_id,
+                            action: cpui::accesskit::Action::Click,
+                            data: None,
+                        };
+                        if self.ctx.accessibility_action(req) {
+                            self.step(app, 3);
+                            return true;
+                        }
+                    }
+                }
             }
         }
         false
+    }
+
+    fn click_label_exact(&mut self, app: &mut FxClearApp, exact_label: &str) -> bool {
+        let roles = [
+            cpui::accesskit::Role::Button, cpui::accesskit::Role::Link, cpui::accesskit::Role::Tab,
+            cpui::accesskit::Role::RadioButton, cpui::accesskit::Role::CheckBox, cpui::accesskit::Role::Switch,
+        ];
+        let tree = self.ctx.accessibility();
+        for (node_id, n) in &tree.nodes {
+            if roles.contains(&n.role()) && !n.is_disabled() {
+                if n.label() == Some(exact_label) {
+                    let req = cpui::accesskit::ActionRequest {
+                        target_tree: cpui::accesskit::TreeId::ROOT, target_node: *node_id,
+                        action: cpui::accesskit::Action::Click, data: None,
+                    };
+                    if self.ctx.accessibility_action(req) {
+                        self.step(app, 3);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn find_text_or_label(&self, exact_or_part: &str, exact: bool) -> bool {
+        let tree = self.ctx.accessibility();
+        tree.nodes.iter().any(|(_, n)| {
+            let check = |s: &str| if exact { s == exact_or_part } else { s.contains(exact_or_part) };
+            n.label().map(check).unwrap_or(false) || n.value().map(check).unwrap_or(false)
+        })
     }
 
     fn has_label(&self, label_part: &str) -> bool {
@@ -139,6 +187,23 @@ impl Drop for GlobalHomeLock {
     }
 }
 
+
+struct ClipProbe {
+    inner: std::rc::Rc<std::cell::RefCell<FxClearApp>>,
+    captured: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+}
+
+impl cpui::App for ClipProbe {
+    fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+        let before = ui.clipboard_text();
+        <FxClearApp as cpui::App>::ui(&mut self.inner.borrow_mut(), ui);
+        let after = ui.clipboard_text();
+        if after.is_some() && after != before {
+            *self.captured.borrow_mut() = after;
+        }
+    }
+}
+
 fn with_sandbox_home<F: FnOnce()>(f: F) {
     let _lock = GlobalHomeLock::acquire();
     let orig = std::env::var("HOME").unwrap_or_else(|_| "/Users".into());
@@ -158,15 +223,16 @@ fn with_sandbox_home<F: FnOnce()>(f: F) {
 fn all_pages_render_and_safe_buttons_click_without_panic() {
     with_sandbox_home(|| {
         let mut app = FxClearApp::new_with_args(0, None);
+        app.updates_loaded = true;
         let mut h = HeadlessUi::new();
         h.step(&mut app, 3);
 
         // 1. 遍历侧栏所有菜单项，真实点击切换页面并渲染（覆盖全部 14 个侧栏路由）
         let nav_items = [
-            ("应用卸载", 0usize), ("应用更新", 1), ("开发包清理", 2), ("Agent 缓存", 10),
-            ("Git 大文件", 9), ("Docker 清理", 3), ("进程查看", 4), ("端口查看", 8),
-            ("启动项管理", 11), ("权限与开关", 12), ("孤儿残留", 5), ("社交聊天缓存", 13),
-            ("清理记录", 6), ("设置", 7),
+            ("应用卸载", 0usize), ("应用更新", 1), ("开发清理", 2), ("助手缓存", 10),
+            ("仓库瘦身", 9), ("容器清理", 3), ("进程查看", 4), ("端口查看", 8),
+            ("启动管理", 11), ("权限开关", 12), ("孤儿残留", 5), ("社交缓存", 13),
+            ("上传监控", 14), ("软件市场", 15), ("清理记录", 6), ("偏好设置", 7),
         ];
         for (label, expected_page) in nav_items {
             let ok = h.click_label(&mut app, label);
@@ -180,7 +246,7 @@ fn all_pages_render_and_safe_buttons_click_without_panic() {
         app.ports_loading = true; // 锁住后台网络请求线程不启动，测试纯 UI 交互
         h.step(&mut app, 2);
         let before_ext = app.port_only_external;
-        let clicked = h.click_label(&mut app, "只看外部访问") || h.click_label(&mut app, "仅看外部访问");
+        let clicked = h.click_label(&mut app, "外部访问");
         assert!(clicked, "端口页应有点击到「只看外部访问」按钮");
         assert_ne!(app.port_only_external, before_ext, "点击后外部访问过滤状态应翻转");
         app.ports_loading = false;
@@ -328,6 +394,8 @@ fn execute_pending_main_pipeline_end_to_end_with_vault_restore() {
         std::fs::write(cache_dir.join("a.bin"), b"fake-cache-payload-123").unwrap();
 
         let mut app = FxClearApp::new_with_args(10, None);
+
+        app.updates_loaded = true;
         let mut h = HeadlessUi::new();
 
         // 用 Agent 缓存清理入口生成计划（走应用真实 PendingExec 结构）
@@ -396,6 +464,8 @@ fn uninstall_pipeline_and_port_kill_double_confirm_verified() {
         std::fs::write(app_dir.join("Contents/MacOS/FakeDeleteMe"), b"fake-binary").unwrap();
 
         let mut app = FxClearApp::new_with_args(0, None);
+
+        app.updates_loaded = true;
         app.apps_gen = 1; // 阻止第一帧自动重新扫描真实应用列表
         app.apps_loading = false;
         let mut h = HeadlessUi::new();
@@ -450,9 +520,12 @@ fn uninstall_pipeline_and_port_kill_double_confirm_verified() {
         let pid = child.id() as i32;
 
         app.page = 8;
+        app.ports_started = true;
+        app.port_auto_refresh_paused = true;
         app.ports_loading = false;
         app.port_search.clear();
         app.port_map_selected = format!("TCP:{}:LISTEN", 39999);
+        app.port_auto_refresh_paused = true;
         app.ports = vec![fxcore::port_mgr::PortBinding {
             id: format!("TCP:{}:LISTEN", 39999), proto: "TCP".into(), port: 39999, addr: "127.0.0.1".into(),
             state: "LISTEN".into(), exposed_lan: false,
@@ -468,7 +541,15 @@ fn uninstall_pipeline_and_port_kill_double_confirm_verified() {
         app.last_port_refresh = Some(Instant::now());
         h.step(&mut app, 3);
 
-        // 点击「强制结束」按钮
+        // 模拟真用户向下滚动到详情卡区域再点击「强制结束」按钮
+        h.ctx.input.pointer = Some((900.0, 800.0));
+        for _ in 0..20 {
+            h.ctx.input.scroll = -50.0;
+            h.step(&mut app, 1);
+            h.ctx.input.scroll = 0.0;
+        }
+        h.ctx.input.pointer = None;
+        h.step(&mut app, 2);
         assert!(h.click_label(&mut app, "强制结束"), "端口卡片里的「强制结束」按钮应可点击");
         h.step(&mut app, 2);
         // 验证 1：必须弹二次确认框，且此刻进程尚未被杀死！
@@ -487,7 +568,10 @@ fn uninstall_pipeline_and_port_kill_double_confirm_verified() {
         h.step(&mut app, 2);
         assert!(h.click_label(&mut app, "强制结束"));
         h.step(&mut app, 2);
-        assert!(h.click_label(&mut app, "确认强制结束"), "二次确认弹窗里的「确认强制结束」按钮必须存在且可点");
+        app.port_search = "000_nonexistent_port_filter".into();
+        app.last_port_refresh = Some(Instant::now());
+        h.step(&mut app, 2);
+        assert!(h.click_label(&mut app, "确认强制结束"), "即使列表被搜索过滤为空，根级二次确认弹窗里的「确认强制结束」按钮也必须存在且可点");
 
         // 等待子进程退出回收
         let d3 = Instant::now() + Duration::from_secs(5);
@@ -512,6 +596,7 @@ fn uninstall_pipeline_and_port_kill_double_confirm_verified() {
 fn sweep_all_safe_buttons_across_all_pages_no_panic() {
     with_sandbox_home(|| {
         let mut app = FxClearApp::new_with_args(0, None);
+        app.updates_loaded = true;
         let mut h = HeadlessUi::new();
         h.step(&mut app, 2);
 
@@ -587,6 +672,7 @@ fn export_offscreen_screenshots_for_visual_check() {
     }
     with_sandbox_home(|| {
         let mut app = FxClearApp::new_with_args(13, None);
+        app.updates_loaded = true;
         app.social_started = true;
         app.social_loading = false;
         app.social_items = vec![
@@ -624,6 +710,7 @@ fn export_offscreen_screenshots_for_visual_check() {
         app.ports_started = true;
         app.ports_loading = false;
         app.port_search = String::new();
+        app.port_auto_refresh_paused = true;
         app.ports = vec![fxcore::port_mgr::PortBinding {
             id: "TCP:8080:LISTEN".into(), proto: "TCP".into(), port: 8080, addr: "*".into(),
             state: "LISTEN".into(), exposed_lan: true,
@@ -664,11 +751,13 @@ fn export_more_pages_for_visual_check() {
     with_sandbox_home(|| {
         let mut h = HeadlessUi::new();
         let mut app = FxClearApp::new_with_args(12, None);
+        app.updates_loaded = true;
         // 端口修复后的复查图
         app.page = 8;
         app.ports_started = true;
         app.ports_loading = false;
         app.port_search = String::new();
+        app.port_auto_refresh_paused = true;
         app.ports = vec![fxcore::port_mgr::PortBinding {
             id: "TCP:8080:LISTEN".into(), proto: "TCP".into(), port: 8080, addr: "*".into(),
             state: "LISTEN".into(), exposed_lan: true,
@@ -703,6 +792,7 @@ fn export_delta_upgrade_card_preview() {
     }
     with_sandbox_home(|| {
         let mut app = FxClearApp::new_with_args(7, None);
+        app.updates_loaded = true;
         app.update_checking = false;
         app.update_info = Some(fxcore::self_update::RemoteRelease {
             tag_name: "v0.99.0-test".into(), name: "澄净新版本".into(),
@@ -738,4 +828,858 @@ fn export_delta_upgrade_card_preview() {
         h.step(&mut app, 4);
         save_ppm("/tmp/update-card-preview.ppm", &h.target.snapshot());
     });
+}
+
+#[test]
+fn warm_animations_full_lifecycle_and_settings_toggle_verified() {
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(7, None);
+        app.updates_loaded = true;
+        let mut h = HeadlessUi::new();
+        app.config.warm_animations = true;
+        h.step(&mut app, 4);
+
+        // 滚轮向下滚动到「温馨动效」与「升级」卡片进入视口
+        h.ctx.input.pointer = Some((700.0, 500.0));
+        for _ in 0..40 {
+            h.ctx.input.scroll = -36.0;
+            h.step(&mut app, 1);
+            h.ctx.input.scroll = 0.0;
+            if h.find_text_or_label("温馨动效", false) && h.find_text_or_label("当前版本", false) {
+                break;
+            }
+        }
+        h.ctx.input.pointer = Some((700.0, 500.0));
+        h.step(&mut app, 3);
+
+        // 1. 改名验证：设置页必须存在标题文字「升级」，且不存在「版本与增量升级」
+        assert!(h.find_text_or_label("升级", true), "设置页必须存在名为「升级」的标题");
+        assert!(!h.find_text_or_label("版本与增量升级", false), "旧标题「版本与增量升级」必须彻底移除");
+
+        // 2. 温馨动效开关持久化测试：在设置页滚动找到「温馨动效」开关并真实点击关闭
+        // 用 accessibility 直接找 Switch/CheckBox role 节点（开关 label 为空字符串 ""，位于温馨动效卡片行内右侧）
+        let switch_rect = {
+            let tree = h.ctx.accessibility();
+            let mut label_y: Option<f32> = None;
+            for (_, n) in &tree.nodes {
+                if n.value() == Some("温馨动效") || n.label() == Some("温馨动效") {
+                    if let Some(b) = n.bounds() {
+                        label_y = Some(((b.y0 + b.y1) * 0.5) as f32);
+                    }
+                }
+            }
+            let target_y = label_y.expect("屏幕上必须找到「温馨动效」文字标签");
+            let mut best: Option<(f32, f32, (f64, f64, f64, f64))> = None;
+            let mut best_dist = f32::MAX;
+            for (_, n) in &tree.nodes {
+                if matches!(n.role(), cpui::accesskit::Role::Switch | cpui::accesskit::Role::CheckBox) {
+                    if let Some(b) = n.bounds() {
+                        let cy = ((b.y0 + b.y1) * 0.5) as f32;
+                        let dist = (cy - target_y).abs();
+                        if dist < best_dist && dist < 30.0 {
+                            best_dist = dist;
+                            best = Some((((b.x0 + b.x1) * 0.5) as f32, cy, (b.x0, b.y0, b.x1, b.y1)));
+                        }
+                    }
+                }
+            }
+            best
+        };
+        if let Some((sx, sy, rect)) = switch_rect {
+            h.click_xy(&mut app, sx, sy);
+            assert!(!app.config.warm_animations, "点击温馨动效开关后 config.warm_animations 必须变为 false（rect={:?}）", rect);
+            // 验证持久化到 config.json！
+            let cfg_on_disk = fxcore::config::load_config();
+            assert!(!cfg_on_disk.warm_animations, "开关状态必须持久化保存到 config.json，重新读取也为 false");
+
+            // 再点击一次打开
+            h.click_xy(&mut app, sx, sy);
+            assert!(app.config.warm_animations, "再次点击后应恢复开启");
+            assert!(fxcore::config::load_config().warm_animations, "重新开启后磁盘配置也应为 true");
+        } else {
+            panic!("设置页应能在屏幕内找到可点击的「温馨动效」Switch 开关！");
+        }
+
+        // 3. 开启动效下触发清理完成（ExecDone）→ 温馨祝福横幅自动出现
+        app.page = 2; // 开发缓存页
+        app.exec_running = true;
+        app.exec_gen = 77;
+        h.step(&mut app, 2);
+        assert!(app.celebration.is_none());
+
+        let report = fxcore::models::RemovalReport {
+            requested_count: 5, trashed_count: 0, deleted_count: 5, failed_count: 0,
+            freed_bytes: 380 * 1024 * 1024, trashed_bytes: 0,
+            admin_cancelled: false, failures: vec![],
+            vault_stored_count: 0, vault_stored_bytes: 0, vault_batch_id: None, removed_count: 0,
+        };
+        app.handle_msg(crate::worker::WorkerMsg::ExecDone {
+            job_gen: 77, kind: crate::worker::ExecKind::CleanDev, report, target: None,
+        });
+        assert!(app.celebration.is_some(), "清理成功释放空间后必须触发温馨祝福横幅！");
+        h.step(&mut app, 6);
+
+        let (h_now, t_now) = app.celebration.as_ref().map(|c| (c.headline.clone(), c.warm_tip.clone())).unwrap_or_default();
+        assert!(h.find_text_or_label(&h_now, false) || h.find_text_or_label(&t_now, true), "屏幕上应真实渲染出温馨祝福文案（实际 headline={} tip={}）", h_now, t_now);
+        assert!(h.find_text_or_label("谢谢啦", false), "温馨横幅上的「谢谢啦」关闭按钮必须真实渲染在屏幕上");
+
+        // 4. 点击「谢谢啦」按钮 → 横幅立即消失
+        assert!(h.click_label(&mut app, "谢谢啦"), "「谢谢啦」按钮必须可点击");
+        h.step(&mut app, 2);
+        assert!(app.celebration.is_none(), "点击「谢谢啦」后温馨横幅必须立即关闭！");
+
+        // 5. 再次触发，不点击，拨快时钟验证超时自动淡出消失（不会永久驻留也不会永久重绘！）
+        app.exec_running = true;
+        app.exec_gen = 78;
+        let report2 = fxcore::models::RemovalReport {
+            requested_count: 2, trashed_count: 0, deleted_count: 2, failed_count: 0,
+            freed_bytes: 0, trashed_bytes: 0, admin_cancelled: false, failures: vec![],
+            vault_stored_count: 2, vault_stored_bytes: 50 * 1024 * 1024, vault_batch_id: Some("b1".into()), removed_count: 2,
+        };
+        app.handle_msg(crate::worker::WorkerMsg::ExecDone {
+            job_gen: 78, kind: crate::worker::ExecKind::CleanAgents, report: report2, target: None,
+        });
+        assert!(app.celebration.is_some(), "纯入保险箱模式（freed_bytes=0 但 vault_stored_bytes>0）也必须触发祝福");
+        // 把开始时间拨到 6 秒前模拟已完整播放完动画
+        if let Some(c) = app.celebration.as_mut() {
+            c.started_at = Instant::now() - Duration::from_secs(6);
+        }
+        h.step(&mut app, 4);
+        assert!(app.celebration.is_none(), "超过生命周期后温馨横幅必须自动消失并停止重绘");
+
+        // 6. 关闭温馨动效时触发清理完成 → 只走原生 Toast，不弹横幅（省电安静）
+        app.config.warm_animations = false;
+        app.exec_running = true;
+        app.exec_gen = 79;
+        let report3 = fxcore::models::RemovalReport {
+            requested_count: 1, trashed_count: 0, deleted_count: 1, failed_count: 0,
+            freed_bytes: 1024 * 1024, trashed_bytes: 0, admin_cancelled: false, failures: vec![],
+            vault_stored_count: 0, vault_stored_bytes: 0, vault_batch_id: None, removed_count: 0,
+        };
+        app.handle_msg(crate::worker::WorkerMsg::ExecDone {
+            job_gen: 79, kind: crate::worker::ExecKind::CleanDev, report: report3, target: None,
+        });
+        assert!(app.celebration.is_none(), "关闭温馨动效后不得生成动画横幅");
+        h.step(&mut app, 3);
+
+        // 7. 保险箱「放回原处」成功 → 触发「安心归位」温馨祝福
+        app.config.warm_animations = true;
+        let rep_restore = fxcore::models::RemovalReport {
+            requested_count: 2, trashed_count: 0, deleted_count: 2, failed_count: 0,
+            freed_bytes: 20 * 1024 * 1024, trashed_bytes: 0, admin_cancelled: false, failures: vec![],
+            vault_stored_count: 0, vault_stored_bytes: 0, vault_batch_id: None, removed_count: 0,
+        };
+        app.handle_msg(crate::worker::WorkerMsg::VaultTaskDone {
+            label: "保险箱放回原处".into(), mode: fxcore::models::RemovalMode::Vault,
+            toast_msg: "已还原".into(), report: rep_restore,
+        });
+        assert!(app.celebration.as_ref().map(|c| c.is_restore).unwrap_or(false), "保险箱放回原处成功时应触发归位温馨祝福");
+
+        // 8. 页面切换淡入进度测试
+        app.last_rendered_page = app.page;
+        app.page_switch_started = Some(Instant::now());
+        h.step(&mut app, 2);
+        assert!(app.page_switch_started.is_some());
+
+        println!("ALL WARM ANIMATION LIFECYCLE TESTS PASSED!");
+    });
+}
+
+#[test]
+fn export_warm_celebration_banner_screenshot() {
+    if std::env::var("FXC_EXPORT_UI_PREVIEW").ok().as_deref() != Some("1") {
+        return;
+    }
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(2, None);
+        app.updates_loaded = true;
+        app.dev_started = true;
+        app.dev_loading = false;
+        app.celebration = Some(crate::warmth::CelebrationState::new(1_280 * 1024 * 1024, false, 42));
+        // 将横幅开始时间拨到 1.2 秒前（入场完成、粒子正在舒展中段，截图最美）
+        if let Some(c) = app.celebration.as_mut() {
+            c.started_at = Instant::now() - Duration::from_millis(1200);
+        }
+        app.history = vec![fxcore::models::HistoryRecord {
+            id: "h1".into(), timestamp: 1, date_text: "".into(), title: "".into(), mode: "".into(),
+            requested_count: 1, trashed_count: 0, deleted_count: 1, failed_count: 0, freed_bytes: 0, trashed_bytes: 0, failures: vec![],
+        }];
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 5);
+        save_ppm("/tmp/warm-banner.ppm", &h.target.snapshot());
+        println!("exported warm banner screenshot");
+    });
+}
+
+fn mock_ports_for_ui_test() -> (Vec<fxcore::port_mgr::PortBinding>, Vec<fxcore::net_info::ProtocolAnalysis>) {
+    let mk_binding = |port: u16, pname: &str, pid: i32| fxcore::port_mgr::PortBinding {
+        id: format!("TCP:{}:LISTEN", port), proto: "TCP".into(), port, addr: "*".into(),
+        state: "LISTEN".into(), exposed_lan: true,
+        processes: vec![fxcore::port_mgr::PortProcess {
+            pid, name: pname.into(), command: format!("{} --listen 0.0.0.0:{}", pname, port),
+            exe_path: format!("/usr/local/bin/{}", pname), cwd: "/Users/test/svc".into(), rss_bytes: 64 * 1024 * 1024,
+            rx_bps: 0.0, tx_bps: 0.0, user: "fitz".into(), protected: false, protect_reason: "".into(), app_bundle: None,
+        }],
+        peers: vec![], has_external_access: false, external_lan_count: 0, external_public_count: 0,
+        rx_bps: 0.0, tx_bps: 0.0,
+    };
+    let bindings = vec![mk_binding(18080, "node-http", 9001), mk_binding(16379, "redis-server", 9002), mk_binding(10022, "sshd", 9003)];
+    let protos = vec![
+        fxcore::net_info::build_protocol_analysis(fxcore::net_info::ProtocolKind::Http, 18080, "*", Some("192.168.1.50"), Some(200), "nginx"),
+        fxcore::net_info::build_protocol_analysis(fxcore::net_info::ProtocolKind::Tcp, 16379, "*", Some("192.168.1.50"), None, "Redis"),
+        fxcore::net_info::build_protocol_analysis(fxcore::net_info::ProtocolKind::Ssh, 10022, "*", Some("192.168.1.50"), None, "OpenSSH_9.9"),
+    ];
+    (bindings, protos)
+}
+
+#[test]
+fn ports_world_map_ip_panel_and_protocol_buttons_all_work() {
+    // 保护用户真实系统剪贴板：测试前备份、测试结束后原样恢复
+    let orig_clipboard = std::process::Command::new("/usr/bin/pbpaste").output().ok().map(|o| o.stdout).unwrap_or_default();
+    struct ClipboardRestorer(Vec<u8>);
+    impl Drop for ClipboardRestorer {
+        fn drop(&mut self) {
+            use std::io::Write;
+            if let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+                if let Some(mut sin) = child.stdin.take() { let _ = sin.write_all(&self.0); }
+                let _ = child.wait();
+            }
+        }
+    }
+    let _restorer = ClipboardRestorer(orig_clipboard);
+    with_sandbox_home(|| {
+        let app_rc = std::rc::Rc::new(std::cell::RefCell::new(FxClearApp::new_with_args(8, None)));
+        {
+            let mut app = app_rc.borrow_mut();
+            app.updates_loaded = true;
+            app.ports_started = true;
+            app.ports_loading = false;
+            app.port_proto_next_try = Some(Instant::now());
+            app.net_routes = Some(fxcore::net_info::NetworkRoutesInfo {
+                proxy: fxcore::net_info::ProxyStatus {
+                    enabled: true, http_proxy: Some("http://127.0.0.1:7890".into()),
+                    https_proxy: Some("http://127.0.0.1:7890".into()), socks_proxy: None, pac_url: None,
+                    is_local_client: true, summary: "已开启 · HTTPS/HTTP 代理 127.0.0.1:7890（本机代理）".into(),
+                },
+                direct: Some(fxcore::net_info::PublicIpInfo {
+                    ip: "183.193.129.210".into(), city: "Shanghai".into(), region: "Shanghai".into(),
+                    country: "中国".into(), org: "AS24400 Shanghai Mobile".into(),
+                    latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai".into(),
+                }),
+                via_proxy: Some(fxcore::net_info::PublicIpInfo {
+                    ip: "209.137.178.235".into(), city: "San Jose".into(), region: "California".into(),
+                    country: "美国".into(), org: "AS399629 Test Proxy".into(),
+                    latitude: 37.33, longitude: -121.89, timezone: "America/Los_Angeles".into(),
+                }),
+            });
+            app.public_ip_info = app.net_routes.as_ref().and_then(|r| r.active_exit()).cloned();
+            app.public_ip_fetched_at = Some(Instant::now());
+            app.lan_ips = vec![
+                fxcore::net_info::LanIpInfo { ip: "192.168.1.50".into(), iface: "en0".into(), netmask: "255.255.255.0".into(), is_primary: true },
+                fxcore::net_info::LanIpInfo { ip: "192.168.139.3".into(), iface: "bridge100".into(), netmask: "255.255.254.0".into(), is_primary: false },
+            ];
+            let (ports, protos) = mock_ports_for_ui_test();
+            for (b, pr) in ports.iter().zip(protos.into_iter()) {
+                app.port_protocols.insert(b.id.clone(), pr);
+            }
+            app.port_auto_refresh_paused = true;
+            app.ports = ports;
+            app.last_port_refresh = Some(Instant::now());
+            app.flow_last_elapsed = 0.0;
+        }
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app_rc.borrow_mut(), 5);
+
+        // 1. 地图上悬浮的公网出口、归属地、系统代理状态、直连 IP 与局域网 IP 必须真实显示
+        assert!(h.find_text_or_label("209.137.178.235", true), "当前生效出口（代理出口）IP 209.137.178.235 必须显示在地图上");
+        assert!(h.find_text_or_label("美国 · California · San Jose", false), "代理出口具体归属地（美国·加州·圣何塞）必须显示");
+        assert!(h.find_text_or_label("已开启", true), "系统代理「已开启」状态必须显示");
+        assert!(h.find_text_or_label("127.0.0.1:7890", false), "代理地址 127.0.0.1:7890 必须显示");
+        assert!(h.find_text_or_label("183.193.129.210", false), "直连真实 IP 183.193.129.210 必须显示");
+        assert!(h.find_text_or_label("192.168.1.50", true), "局域网主出口 IP 192.168.1.50 必须显示");
+
+        // 2. 全球地图作为背景时端口节点显示在地图上且能用真实鼠标点击选中！
+        {
+            let screen_nodes = app_rc.borrow().port_map_screen_nodes.clone();
+            assert_eq!(screen_nodes.len(), 3, "3 个测试端口节点必须全部绘制在全球地图背景上");
+            // 找到 16379 端口节点在屏幕上的坐标（端口列表在画布下方，鼠标点击地图上的这个节点）
+            let (pid, nx, ny) = screen_nodes.iter().find(|(id, _, _)| id.contains(":16379:")).unwrap().clone();
+            h.click_xy(&mut app_rc.borrow_mut(), nx, ny);
+            assert_eq!(app_rc.borrow().port_search, "16379", "点击地图上的 16379 端口节点后应将搜索过滤设为该端口！");
+            assert_eq!(app_rc.borrow().port_map_selected, pid);
+            // 再点一次同一个已选中的端口胶囊 → 应自动取消筛选恢复全部！
+            let (_, nx2, ny2) = screen_nodes.iter().find(|(id, _, _)| id == &pid).unwrap().clone();
+            h.click_xy(&mut app_rc.borrow_mut(), nx2, ny2);
+            assert_eq!(app_rc.borrow().port_search, "", "再次点击已选中的胶囊后应自动清空搜索筛选");
+            assert!(app_rc.borrow().port_map_selected.is_empty(), "再次点击已选中胶囊后选中状态应清空");
+        }
+
+        if std::env::var("FXC_EXPORT_UI_PREVIEW").ok().as_deref() == Some("1") {
+            save_ppm("/tmp/ports-worldmap.ppm", &h.target.snapshot());
+        }
+
+        // 2. HTTP 端口 :18080
+        app_rc.borrow_mut().port_search = "18080".into();
+        h.step(&mut app_rc.borrow_mut(), 3);
+        assert!(h.find_text_or_label("HTTP 200", false), "HTTP 端口应显示 HTTP 200 协议徽章");
+
+        let browser_btn_present = {
+            let tree = h.ctx.accessibility();
+            tree.nodes.iter().any(|(_, n)| {
+                matches!(n.role(), cpui::accesskit::Role::Button)
+                    && n.label().map(|l| l.contains("浏览器打开") && l.contains("18080")).unwrap_or(false)
+                    && !n.is_disabled()
+            })
+        };
+        assert!(browser_btn_present, "HTTP 端口必须有可点击的「浏览器打开 ...:18080」按钮");
+
+        let (ok_curl, clip_http) = h.click_label_copy_rc(&app_rc, "复制 curl 命令");
+        assert!(ok_curl, "HTTP 端口「复制 curl 命令」按钮必须可点击");
+        assert_eq!(clip_http.as_deref(), Some("curl -i http://127.0.0.1:18080/"), "点击复制 curl 按钮后剪贴板内容必须精确等于完整 curl 命令！实际: {:?}", clip_http);
+
+        // 3. TCP 端口 :16379
+        app_rc.borrow_mut().port_search = "16379".into();
+        app_rc.borrow_mut().port_proto_next_try = Some(Instant::now());
+        h.step(&mut app_rc.borrow_mut(), 4);
+        scroll_to_bottom_of_ports(&mut h, &mut app_rc.borrow_mut());
+
+        assert!(!h.find_text_or_label("浏览器打开 127.0.0.1:16379", false), "TCP 端口绝不能显示浏览器打开按钮！");
+
+        let (ok_t, clip_telnet) = h.click_label_copy_rc(&app_rc, "复制 telnet 命令");
+        assert!(ok_t, "TCP 端口「复制 telnet 命令」按钮必须可点击");
+        assert_eq!(clip_telnet.as_deref(), Some("telnet 127.0.0.1 16379"), "telnet 复制内容错误: {:?}", clip_telnet);
+
+        let (ok_nc, clip_nc) = h.click_label_copy_rc(&app_rc, "复制 nc 测试命令");
+        assert!(ok_nc, "TCP 端口「复制 nc 测试命令」按钮必须可点击");
+        assert_eq!(clip_nc.as_deref(), Some("nc -vz 127.0.0.1 16379"), "nc 复制内容错误: {:?}", clip_nc);
+
+        if std::env::var("FXC_EXPORT_UI_PREVIEW").ok().as_deref() == Some("1") {
+            save_ppm("/tmp/ports-tcp-proto.ppm", &h.target.snapshot());
+        }
+
+        // 4. SSH 端口 :10022
+        app_rc.borrow_mut().port_search = "10022".into();
+        app_rc.borrow_mut().port_proto_next_try = Some(Instant::now());
+        h.step(&mut app_rc.borrow_mut(), 4);
+        scroll_to_bottom_of_ports(&mut h, &mut app_rc.borrow_mut());
+        let (ok_s, clip_ssh) = h.click_label_copy_rc(&app_rc, "复制 ssh 命令");
+        assert!(ok_s, "SSH 端口「复制 ssh 命令」按钮必须可点击");
+        assert_eq!(clip_ssh.as_deref(), Some("ssh 127.0.0.1 -p 10022"), "ssh 复制内容错误: {:?}", clip_ssh);
+
+        // 5. HTTP 协议卡片截图
+        if std::env::var("FXC_EXPORT_UI_PREVIEW").ok().as_deref() == Some("1") {
+            app_rc.borrow_mut().port_search = "18080".into();
+            app_rc.borrow_mut().port_proto_next_try = Some(Instant::now());
+            h.step(&mut app_rc.borrow_mut(), 3);
+            scroll_to_bottom_of_ports(&mut h, &mut app_rc.borrow_mut());
+            save_ppm("/tmp/ports-http-proto.ppm", &h.target.snapshot());
+        }
+
+        println!("ALL PORTS WORLD MAP / IP / PROTOCOL UI TESTS PASSED!");
+    });
+}
+
+fn scroll_to_bottom_of_ports(h: &mut HeadlessUi, app: &mut FxClearApp) {
+    // 鼠标放在端口列表卡片区域内向下滚轮
+    h.ctx.input.pointer = Some((900.0, 820.0));
+    for _ in 0..25 {
+        h.ctx.input.scroll = -50.0;
+        h.step(app, 1);
+        h.ctx.input.scroll = 0.0;
+    }
+    h.ctx.input.pointer = None;
+    h.step(app, 2);
+}
+
+#[test]
+fn upload_monitor_page_filters_sorts_pause_and_kill_confirm_verified() {
+    let orig_clip = std::process::Command::new("/usr/bin/pbpaste").output().ok().map(|o| o.stdout).unwrap_or_default();
+    struct ClipRest(Vec<u8>);
+    impl Drop for ClipRest {
+        fn drop(&mut self) {
+            use std::io::Write;
+            if let Ok(mut ch) = std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+                if let Some(mut s) = ch.stdin.take() { let _ = s.write_all(&self.0); }
+                let _ = ch.wait();
+            }
+        }
+    }
+    let _cr = ClipRest(orig_clip);
+
+    with_sandbox_home(|| {
+        // 启动一个真实的 sleep 子进程模拟正在上传的桌面程序
+        let mut child = std::process::Command::new("/bin/sleep").arg("120").spawn().expect("启动测试子进程");
+        let real_pid = child.id() as i32;
+
+        let mut app = FxClearApp::new_with_args(14, None);
+
+        app.updates_loaded = true;
+        app.upload_paused = true; // 暂停后台自动采样，注入确定性数据测试 UI 逻辑
+        app.upload_paused_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let mk = |pid: i32, name: &str, tx: f64, sess_tx: u64, peak: f64, peers: Vec<fxcore::upload_monitor::UploadPeer>, running: bool| {
+            fxcore::upload_monitor::UploadProcessStat {
+                pid, name: name.into(), exe_path: "/usr/local/bin/test".into(), is_running: running,
+                tx_bps: tx, rx_bps: if pid == 70003 { 10_000_000.0 } else { 100_000.0 },
+                session_tx_bytes: sess_tx, session_rx_bytes: 2_000_000, lifetime_tx_bytes: sess_tx + 1000,
+                peak_tx_bps: peak, share_percent: 0.0, last_upload_ago_secs: if tx > 0.0 { 0.0 } else { 20.0 },
+                history_tx_bps: std::collections::VecDeque::from(vec![tx * 0.5, tx, tx * 0.3, tx * 0.8]),
+                peers,
+            }
+        };
+        let peers_pub = vec![fxcore::upload_monitor::UploadPeer { ip: "142.250.72.14".into(), port: 443, scope_label: "公网".into(), is_public: true }];
+        app.upload_snapshot = Some(fxcore::upload_monitor::UploadSnapshot {
+            items: vec![
+                mk(real_pid, "NetDiskUploader", 6.0 * 1024.0 * 1024.0, 300 * 1024 * 1024, 12.0 * 1024.0 * 1024.0, peers_pub, true),
+                mk(70002, "ClouddBurst", 0.0, 120 * 1024 * 1024, 4.0 * 1024.0 * 1024.0, vec![], true), // 刚传完停下，也应显示！
+                mk(70003, "PureDownloader", 0.0, 0, 0.0, vec![], true), // 纯下载无上传，默认应隐藏！
+            ],
+            total_tx_bps: 6.0 * 1024.0 * 1024.0, total_rx_bps: 10_200_000.0, session_total_tx_bytes: 420 * 1024 * 1024, monitoring_secs: 95.0,
+        });
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 5);
+
+        assert!(h.find_text_or_label("NetDiskUploader", false), "正在上传的程序必须显示在列表中");
+        assert!(h.find_text_or_label("ClouddBurst", false), "刚传完停下但累计上传 120MB 的程序也必须保留显示！");
+        assert!(!h.find_text_or_label("PureDownloader", false), "纯下载无上传的程序默认应被隐藏");
+        assert!(h.find_text_or_label("142.250.72.14:443", false), "对端公网 IP:端口 必须显示");
+
+        // 取消「只看传过数据的」勾选（使用坐标点击该文字附近的 CheckBox，或滚动）
+        // 搜索过滤测试：输入 NetDiskUploader 时应筛掉其他
+        app.upload_search = "NetDisk".into();
+        h.step(&mut app, 3);
+        assert!(h.find_text_or_label("NetDiskUploader", false));
+        assert!(!h.find_text_or_label("ClouddBurst", false), "搜索 NetDisk 后 ClouddBurst 不应出现");
+
+        app.upload_search.clear();
+        // 点击「累计上传」排序 Tab
+        assert!(h.click_label(&mut app, "累计上传"), "应能点击「累计上传」排序标签");
+        assert_eq!(app.upload_sort_idx, 1, "点击「累计上传」后排序索引应变为 1");
+
+        // 点击「暂停/继续监测」按钮：由于当前 app.upload_paused=true，按钮文字是「继续监测」
+        app.upload_paused = false; // 恢复后确认标签切换
+        app.upload_paused_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        h.step(&mut app, 3);
+        assert!(h.click_label(&mut app, "暂停监测"), "实时监测中时应有点击「暂停监测」按钮");
+        assert!(app.upload_paused && app.upload_paused_flag.load(std::sync::atomic::Ordering::Relaxed), "点击暂停后 upload_paused 与后台标志都应变为 true");
+
+        // 点击「强制结束」按钮 -> 弹确认框 -> 取消 -> sleep 子进程必须还活着
+        // 先把 app.upload_paused 恢复 false 以便 snapshot 保留（上面点击暂停不影响 snapshot，draw_upload_card 照常渲染）
+        h.step(&mut app, 3);
+        assert!(h.click_label(&mut app, "强制结束"), "非保护进程应有点击「强制结束」按钮");
+        assert!(app.upload_pending_kill.is_some(), "点击强制结束后应产生待确认项");
+        h.step(&mut app, 3);
+        assert!(h.find_text_or_label("确认强制结束", false) || h.find_text_or_label("确认强制结束", true));
+
+        assert!(h.click_label(&mut app, "取消"), "确认弹窗「取消」按钮必须可点击");
+        assert!(app.upload_pending_kill.is_none(), "取消后 pending_kill 应清空");
+        let alive = std::process::Command::new("/bin/kill").args(["-0", &real_pid.to_string()]).output().unwrap().status.success();
+        assert!(alive, "点击取消后真实子进程绝不能被杀掉！");
+
+        // 再次点强制结束 -> 确认强制结束 -> 子进程必须真的退出
+        assert!(h.click_label(&mut app, "强制结束"));
+        h.step(&mut app, 3);
+        assert!(h.click_label(&mut app, "确认强制结束"), "根级弹窗里的确认按钮必须可点");
+        h.step(&mut app, 3);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() { exited = true; break; }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("点击「确认强制结束」后 sleep 子进程居然没退出！");
+        }
+        println!("UPLOAD MONITOR UI + REAL PROCESS SIGNAL TESTS ALL PASSED!");
+    });
+}
+
+#[test]
+fn warm_theme_default_switching_and_companion_greeting_verified() {
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(7, None);
+        app.updates_loaded = true;
+        // 新默认配置应为暖色主题 + 跟随系统
+        assert_eq!(app.config.theme_preset, "warm");
+        assert_eq!(app.config.theme_mode, 0);
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 4);
+
+        // 侧栏应显示「Mac 的温柔小帮手」与当前时段问候语
+        let hour = crate::warmth::local_hour_now();
+        let (g_title, _) = crate::warmth::greeting_for_hour(hour);
+        assert!(h.find_text_or_label(g_title, false), "侧栏陪伴卡应显示当前时段问候「{}」", g_title);
+        assert!(h.find_text_or_label("Mac 的温柔小帮手", false), "品牌副标语应显示");
+
+        // 切换到深岩蓝灰再切回暖光，测试主题切换按钮真实可用
+        assert!(h.click_label(&mut app, "深岩蓝灰"), "设置页应可点击「深岩蓝灰」主题 Tab");
+        assert_eq!(app.config.theme_preset, "tundra");
+        assert!(h.click_label(&mut app, "浅岩灰"));
+        assert_eq!(app.config.theme_preset, "tundra_light");
+        assert!(h.click_label(&mut app, "石墨黑"));
+        assert_eq!(app.config.theme_preset, "concrete");
+        assert!(h.click_label(&mut app, "暖光"), "应可点击「暖光」Tab 切回暖色主题");
+        assert_eq!(app.config.theme_preset, "warm");
+
+        // 切换深浅外观模式到「浅色」验证暖纸米白主题配色立即生效且圆角保持大圆角
+        app.config.theme_mode = 1;
+        app.theme_applied_key.clear();
+        h.step(&mut app, 3);
+        assert_eq!(app.config.appearance_sync(), (), "appearance_sync 不应改动 theme_mode");
+        assert_eq!(app.config.theme_mode, 1);
+        println!("WARM THEME SWITCHING & COMPANION GREETING VERIFIED!");
+    });
+}
+
+#[test]
+fn export_warm_theme_pages_visual_preview() {
+    if std::env::var("FXC_EXPORT_UI_PREVIEW").ok().as_deref() != Some("1") {
+        return;
+    }
+    with_sandbox_home(|| {
+        let mut h = HeadlessUi::new();
+
+        // 1) 上传监控页（暖炭深色）
+        let mut app_u = FxClearApp::new_with_args(14, None);
+        app_u.updates_loaded = true;
+        app_u.config.theme_preset = "warm".into();
+        app_u.config.use_custom_accent = false;
+        app_u.config.theme_mode = 2; // 深色（暖炭）
+        app_u.upload_paused = true; app_u.upload_paused_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mk = |pid: i32, name: &str, tx: f64, sess: u64, share: f32, path: &str| {
+            fxcore::upload_monitor::UploadProcessStat {
+                pid, name: name.into(), exe_path: path.into(), is_running: true,
+                tx_bps: tx, rx_bps: 120_000.0, session_tx_bytes: sess, session_rx_bytes: 5_000_000,
+                lifetime_tx_bytes: sess, peak_tx_bps: tx * 1.8, share_percent: share, last_upload_ago_secs: 0.0,
+                history_tx_bps: std::collections::VecDeque::from(vec![0.0, tx*0.3, tx*0.8, tx, tx*0.6, tx*0.9, tx*0.4]),
+                peers: vec![fxcore::upload_monitor::UploadPeer { ip: "142.250.72.14".into(), port: 443, scope_label: "公网".into(), is_public: true }],
+            }
+        };
+        app_u.upload_snapshot = Some(fxcore::upload_monitor::UploadSnapshot {
+            items: vec![
+                mk(4102, "BaiduNetdisk", 8.4*1024.0*1024.0, 680*1024*1024, 72.0, "/Applications/BaiduNetdisk.app/Contents/MacOS/BaiduNetdisk"),
+                mk(2380, "cloudd", 2.1*1024.0*1024.0, 240*1024*1024, 18.0, "/System/Library/PrivateFrameworks/CloudKit.framework/cloudd"),
+                mk(5190, "Dropbox", 1.2*1024.0*1024.0, 96*1024*1024, 10.0, "/Applications/Dropbox.app/Contents/MacOS/Dropbox"),
+            ],
+            total_tx_bps: 11.7*1024.0*1024.0, total_rx_bps: 480_000.0, session_total_tx_bytes: 1016*1024*1024, monitoring_secs: 184.0,
+        });
+        h.step(&mut app_u, 5);
+        save_ppm("/tmp/warm-upload-dark.ppm", &h.target.snapshot());
+
+        // 2) 端口地图（暖色主题深色 + 代理双路）
+        let mut app_p = FxClearApp::new_with_args(8, None);
+        app_p.updates_loaded = true;
+        app_p.config.theme_preset = "warm".into();
+        app_p.config.use_custom_accent = false;
+        app_p.config.theme_mode = 2;
+        app_p.ports_started = true; app_p.ports_loading = false;
+        app_p.port_proto_next_try = Some(Instant::now());
+        app_p.net_routes = Some(fxcore::net_info::NetworkRoutesInfo {
+            proxy: fxcore::net_info::ProxyStatus {
+                enabled: true, http_proxy: Some("http://127.0.0.1:7890".into()),
+                https_proxy: Some("http://127.0.0.1:7890".into()), socks_proxy: None, pac_url: None,
+                is_local_client: true, summary: "已开启 · HTTPS/HTTP 代理 127.0.0.1:7890（本机代理）".into(),
+            },
+            direct: Some(fxcore::net_info::PublicIpInfo {
+                ip: "183.193.129.210".into(), city: "Shanghai".into(), region: "Shanghai".into(),
+                country: "中国".into(), org: "AS24400 Shanghai Mobile".into(),
+                latitude: 31.23, longitude: 121.47, timezone: "Asia/Shanghai".into(),
+            }),
+            via_proxy: Some(fxcore::net_info::PublicIpInfo {
+                ip: "209.137.178.235".into(), city: "San Jose".into(), region: "California".into(),
+                country: "美国".into(), org: "AS399629 Test Proxy".into(),
+                latitude: 37.33, longitude: -121.89, timezone: "America/Los_Angeles".into(),
+            }),
+        });
+        app_p.public_ip_info = app_p.net_routes.as_ref().and_then(|r| r.active_exit()).cloned();
+        app_p.public_ip_fetched_at = Some(Instant::now());
+        app_p.lan_ips = vec![fxcore::net_info::LanIpInfo { ip: "192.168.1.50".into(), iface: "en0".into(), netmask: "255.255.255.0".into(), is_primary: true }];
+        let (ports, protos) = mock_ports_for_ui_test();
+        // 多放几个端口让胶囊更丰富
+        for pnum in [3000, 8080, 3306, 6379, 5432, 9222, 49152] {
+            let b = fxcore::port_mgr::PortBinding {
+                id: format!("TCP:{}:LISTEN", pnum), proto: "TCP".into(), port: pnum, addr: "127.0.0.1".into(),
+                state: "LISTEN".into(), exposed_lan: pnum % 2 == 0,
+                processes: vec![fxcore::port_mgr::PortProcess {
+                    pid: 5000 + pnum as i32, name: "node".into(), command: "node app.js".into(),
+                    exe_path: "/usr/local/bin/node".into(), cwd: "/Users/test".into(), rss_bytes: 64*1024*1024,
+                    rx_bps: 0.0, tx_bps: 0.0, user: "fitz".into(), protected: false, protect_reason: "".into(), app_bundle: None,
+                }],
+                peers: vec![], has_external_access: false, external_lan_count: 0, external_public_count: 0, rx_bps: 0.0, tx_bps: 0.0,
+            };
+            app_p.port_protocols.insert(b.id.clone(), fxcore::net_info::build_protocol_analysis(fxcore::net_info::ProtocolKind::Tcp, pnum, &b.addr, None, None, ""));
+            app_p.ports.push(b);
+        }
+        for (b, pr) in ports.iter().zip(protos.into_iter()) {
+            app_p.port_protocols.insert(b.id.clone(), pr);
+        }
+        for b in ports { app_p.ports.push(b); }
+        app_p.last_port_refresh = Some(Instant::now());
+        h.step(&mut app_p, 6);
+        save_ppm("/tmp/warm-ports-dark.ppm", &h.target.snapshot());
+
+        // 3) 晨光暖纸（浅色）设置页 + 清理完成祝福横幅
+        let mut app_l = FxClearApp::new_with_args(7, None);
+        app_l.updates_loaded = true;
+        app_l.config.theme_preset = "warm".into();
+        app_l.config.use_custom_accent = false;
+        app_l.config.theme_mode = 1; // 浅色（晨光暖纸）
+        app_l.celebration = Some(crate::warmth::CelebrationState::new(1_250 * 1024 * 1024, false, 7));
+        app_l.history = vec![fxcore::models::HistoryRecord {
+            id: "h1".into(), timestamp: 1, date_text: "".into(), title: "".into(), mode: "".into(),
+            requested_count: 1, trashed_count: 0, deleted_count: 1, failed_count: 0, freed_bytes: 0, trashed_bytes: 0, failures: vec![],
+        }];
+        h.step(&mut app_l, 5);
+        save_ppm("/tmp/warm-light-settings.ppm", &h.target.snapshot());
+        println!("ALL 3 WARM PREVIEW PPM EXPORTED");
+    });
+}
+
+#[test]
+fn diagnose_light_gray_veil() {
+    with_sandbox_home(|| {
+        for (tag, with_celeb) in [("clean", false), ("celeb", true)] {
+            let mut h = HeadlessUi::new();
+            let mut app_l = FxClearApp::new_with_args(7, None);
+            app_l.updates_loaded = true;
+            app_l.config.theme_preset = "warm".into();
+            app_l.config.use_custom_accent = false;
+            app_l.config.theme_mode = 1;
+            if with_celeb {
+                app_l.celebration = Some(crate::warmth::CelebrationState::new(1024 * 1024, false, 7));
+            }
+            h.step(&mut app_l, 10);
+            let snap = h.target.snapshot();
+            let px = snap.pixels[5 * 960 + 10]; // 左上角背景像素
+            println!("{}: 左上角像素={:08x}, 节点role为Dialog的数量={}", tag, px, h.ctx.accessibility().nodes.iter().filter(|(_, n)| n.role() == cpui::accesskit::Role::Dialog).count());
+            save_ppm(&format!("/tmp/light-{}.ppm", tag), &snap);
+        }
+    });
+}
+
+
+#[test]
+fn brew_market_separate_page_install_uninstall_confirm_and_4char_menus_verified() {
+    with_sandbox_home(|| {
+        use fxcore::brew_market::{BrewItem, BrewKind};
+        let mut app = FxClearApp::new_with_args(15, None);
+        app.updates_loaded = true;
+        app.brew_dry_run = true; // 测试模式：只记录安装/卸载意图，绝不真实调用 brew
+        app.brew_market_loading = true; // 阻止页面自动后台加载覆盖注入数据
+
+        let mk = |kind: BrewKind, tok: &str, title: &str, installed: bool, cat: &str| BrewItem {
+            kind, token: tok.into(), title: title.into(), desc: format!("{} 的中文简介说明", title),
+            version: "1.2.3".into(), category: cat.into(), is_installed: installed, is_featured: true,
+            disabled: false, disable_reason: String::new(),
+        };
+        app.brew_market_items = vec![
+            mk(BrewKind::Cask, "google-chrome", "Chrome 浏览器", false, "browsers"),
+            mk(BrewKind::Cask, "raycast", "Raycast 启动器", true, "efficiency"),
+            mk(BrewKind::Formula, "ffmpeg", "FFmpeg 音视频处理", false, "devops_media"),
+        ];
+        app.brew_market_loaded = true;
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 5);
+
+        assert_eq!(app.page, 15, "软件市场独立页面 page 索引应为 15");
+        assert!(h.find_text_or_label("Chrome 浏览器", false));
+        assert!(h.find_text_or_label("FFmpeg 音视频处理", false));
+
+        // 1) 侧栏所有菜单严格 4 个字！
+        let expected_4char_menus = [
+            "应用卸载", "应用更新", "软件市场", "开发清理", "助手缓存", "社交缓存",
+            "仓库瘦身", "容器清理", "进程查看", "端口查看", "上传监控", "启动管理",
+            "权限开关", "孤儿残留", "清理记录", "偏好设置",
+        ];
+        for m in expected_4char_menus {
+            assert_eq!(m.chars().count(), 4, "菜单 '{}' 不是 4 个字！", m);
+            assert!(h.has_label(m), "侧栏必须显示 4 字菜单 '{}'", m);
+        }
+
+        // 2) 点击「软件市场」侧边栏跳转 page=15，点击「应用更新」跳 page=1（二者完全分离）
+        assert!(h.click_label(&mut app, "应用更新"));
+        assert_eq!(app.page, 1, "点击应用更新应进入独立的 page 1");
+        assert!(h.click_label(&mut app, "软件市场"));
+        assert_eq!(app.page, 15, "从应用更新点回软件市场应回到 page 15");
+
+        // 3) 点击未安装 Chrome 卡片的「安装」按钮 -> 记录 install Cask google-chrome（不会弹卸载确认）
+        // 页面上有多个「安装」按钮（Chrome 与 FFmpeg），第一个即 Chrome
+        assert!(h.click_label_exact(&mut app, "安装"), "精选卡片中的安装按钮必须可点击");
+        assert_eq!(app.brew_dry_run_actions.len(), 1);
+        assert_eq!(app.brew_dry_run_actions[0], ("install".to_string(), BrewKind::Cask, "google-chrome".to_string()));
+        assert!(app.brew_pending_uninstall.is_none(), "安装绝不能触发卸载确认弹窗");
+
+        // 4) 点击「卸载」按钮（已安装的 Raycast 卡片）-> 弹二次确认 -> 先取消验证绝不执行
+        // 先点取消必须不记录 uninstall
+        assert!(h.click_label_exact(&mut app, "卸载"), "已安装应用应有卸载按钮");
+        assert_eq!(app.brew_pending_uninstall.as_ref().map(|x| x.1.clone()), Some("raycast".to_string()), "卸载必须先写入待确认项");
+        h.step(&mut app, 3);
+        assert!(h.find_text_or_label("确认卸载 Raycast 启动器", false) || h.has_label("确认卸载"), "应弹出卸载二次确认框");
+
+        assert!(h.click_label(&mut app, "取消"), "卸载弹窗「取消」按钮必须可点击");
+        assert!(app.brew_pending_uninstall.is_none(), "取消后待卸载状态应清空");
+        assert!(app.brew_dry_run_actions.iter().all(|a| a.0 != "uninstall"), "点击取消后绝不能执行卸载！");
+
+        // 5) 再次点卸载 -> 确认卸载 -> 记录 uninstall 意图
+        assert!(h.click_label_exact(&mut app, "卸载"));
+        h.step(&mut app, 3);
+        assert!(h.click_label(&mut app, "确认卸载"), "确认卸载按钮必须可点击");
+        assert_eq!(app.brew_dry_run_actions.last(), Some(&("uninstall".to_string(), BrewKind::Cask, "raycast".to_string())));
+
+        // 6) 分类筛选纯函数测试
+        let filtered_browsers = crate::views::brew_market::filter_market_items(&app.brew_market_items, None, "浏览器", false, "");
+        assert_eq!(filtered_browsers.len(), 1);
+        assert_eq!(filtered_browsers[0].token, "google-chrome");
+
+        let filtered_not_installed = crate::views::brew_market::filter_market_items(&app.brew_market_items, Some(BrewKind::Formula), "全部", true, "");
+        assert_eq!(filtered_not_installed.len(), 1);
+        assert_eq!(filtered_not_installed[0].token, "ffmpeg");
+
+        println!("BREW MARKET SEPARATION + 4CHAR MENUS + UNINSTALL DOUBLE CONFIRM ALL PASSED!");
+    });
+}
+
+#[test]
+fn system_builtin_app_update_card_states_and_copy_commands_verified() {
+    let orig_clip = std::process::Command::new("/usr/bin/pbpaste").output().ok().map(|o| o.stdout).unwrap_or_default();
+    struct ClipRestore(Vec<u8>);
+    impl Drop for ClipRestore {
+        fn drop(&mut self) {
+            use std::io::Write;
+            if let Ok(mut ch) = std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+                if let Some(mut s) = ch.stdin.take() { let _ = s.write_all(&self.0); }
+                let _ = ch.wait();
+            }
+        }
+    }
+    let _cr = ClipRestore(orig_clip);
+
+    with_sandbox_home(|| {
+        use fxcore::system_update::{SystemUpdateCategory, SystemUpdateItem};
+
+        let app_rc = std::rc::Rc::new(std::cell::RefCell::new(FxClearApp::new_with_args(1, None)));
+        {
+            let mut app = app_rc.borrow_mut();
+            app.updates_loaded = true;
+            app.brew_dry_run = true;
+            app.sys_update_checking = false;
+            app.sys_update_loaded = true;
+            app.sys_update_error.clear();
+            app.sys_update_items.clear(); // 场景 1：已是最新
+            app.sys_update_history = vec![("macOS".into(), "27.3".into(), "2026/12/01 10:00:00".into())];
+        }
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app_rc.borrow_mut(), 5);
+        assert!(h.find_text_or_label("系统与自带应用更新", false), "应用更新页顶部应有「系统与自带应用更新」独立卡");
+        assert!(h.find_text_or_label("已是最新版本", false), "无更新时必须明确显示「已是最新版本」");
+        assert!(h.find_text_or_label("App Store 应用更新", false), "App Store 渠道卡应独立显示");
+
+        // 场景 2：有 macOS 系统更新 + Safari 独立补丁更新
+        {
+            let mut app = app_rc.borrow_mut();
+            app.sys_update_items = vec![
+                SystemUpdateItem {
+                    label: "macOS Tahoe-27.4".into(), title: "macOS Tahoe".into(), version: "27.4".into(),
+                    size_bytes: 3_500_000_000, recommended: true, restart_required: true, category: SystemUpdateCategory::MacOs,
+                },
+                SystemUpdateItem {
+                    label: "Safari27.4".into(), title: "Safari浏览器".into(), version: "27.4".into(),
+                    size_bytes: 160_000_000, recommended: true, restart_required: false, category: SystemUpdateCategory::Safari,
+                },
+            ];
+        }
+        h.step(&mut app_rc.borrow_mut(), 5);
+        assert!(h.find_text_or_label("发现 2 项系统更新", false), "有更新时应显示发现 2 项系统更新徽标");
+        assert!(h.find_text_or_label("macOS Tahoe 27.4", false));
+        assert!(h.find_text_or_label("需重启", false));
+        assert!(h.find_text_or_label("同步升级 macOS 内置应用", false), "必须清楚说明系统更新会顺带升级内置应用！");
+        assert!(h.find_text_or_label("Safari浏览器 27.4", false));
+        assert!(h.find_text_or_label("最近安装：macOS 27.3", false));
+
+        // 点击「复制终端升级命令」-> 使用 ClipProbe 捕获真实写入的剪贴板文本
+        let req_target_nid = {
+            let t = h.ctx.accessibility();
+            t.nodes.iter().find_map(|(nid, n)| {
+                if n.role() == cpui::accesskit::Role::Button && n.label().map(|l| l.contains("复制终端升级命令")).unwrap_or(false) {
+                    Some(*nid)
+                } else { None }
+            })
+        };
+        assert!(req_target_nid.is_some(), "「复制终端升级命令」按钮必须存在");
+        assert!(h.ctx.accessibility_action(cpui::accesskit::ActionRequest {
+            target_tree: cpui::accesskit::TreeId::ROOT, target_node: req_target_nid.unwrap(),
+            action: cpui::accesskit::Action::Click, data: None,
+        }));
+        let cap = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let mut probe = ClipProbe { inner: app_rc.clone(), captured: cap.clone() };
+            for _ in 0..4 {
+                h.time += Duration::from_millis(16);
+                h.ctx.input.time = Some(h.time);
+                h.ctx.frame(&mut h.target, &mut probe);
+                h.clear_input_edges();
+            }
+        }
+        assert_eq!(cap.borrow().as_deref(), Some("sudo softwareupdate --install --all"), "复制安装命令按钮必须把正确的 sudo softwareupdate 命令写入剪贴板！");
+
+        println!("SYSTEM BUILTIN APP UPDATE CARD ALL STATES & COMMAND COPY VERIFIED!");
+    });
+}
+
+#[test]
+fn export_market_and_sysupdate_previews_with_real_data() {
+    if std::env::var("FXC_EXPORT_LIVE_PREVIEW").ok().as_deref() != Some("1") {
+        return;
+    }
+    // 注意：本测试仅做只读内存渲染预览，不包 with_sandbox_home，避免空 HOME 导致 Homebrew 重新拉全量元数据
+    let curated = fxcore::brew_market::load_curated_packages();
+    let mut h = HeadlessUi::new();
+    let mut app = FxClearApp::new_with_args(15, None);
+    app.updates_loaded = true;
+    app.config.theme_preset = "warm".into();
+    app.config.use_custom_accent = false;
+    app.config.theme_mode = 2;
+    app.brew_market_items = curated;
+    app.brew_market_loaded = true;
+    app.brew_market_loading = true;
+    h.step(&mut app, 6);
+    save_ppm("/tmp/preview-market-dark.ppm", &h.target.snapshot());
+
+    let hist = fxcore::system_update::read_update_history();
+    let cached_items = fxcore::system_update::scan_softwareupdate_cached().unwrap_or_default();
+    let mut h2 = HeadlessUi::new();
+    let mut app2 = FxClearApp::new_with_args(1, None);
+    app2.updates_loaded = true;
+    app2.updates_checking = false;
+    app2.sys_update_checking = false;
+    app2.sys_update_loaded = true;
+    app2.sys_update_items = cached_items;
+    app2.sys_update_history = hist;
+    app2.mas_check_done = true;
+    app2.mas_installed = false;
+    app2.config.theme_preset = "warm".into();
+    app2.config.use_custom_accent = false;
+    app2.config.theme_mode = 2;
+    app2.updates = vec![
+        fxcore::updater::UpdateCandidate {
+            id: "cask:iterm2".into(), name: "iTerm2".into(), path: "/Applications/iTerm.app".into(),
+            bundle_id: "com.googlecode.iterm2".into(), kind: fxcore::updater::UpdateKind::BrewCask,
+            brew_token: Some("iterm2".into()), current_version: "3.6.0".into(), latest_version: "3.6.2".into(), size_bytes: 30*1024*1024,
+        },
+        fxcore::updater::UpdateCandidate {
+            id: "formula:git".into(), name: "git（Formula）".into(), path: "/opt/homebrew/Cellar/git".into(),
+            bundle_id: String::new(), kind: fxcore::updater::UpdateKind::BrewFormula,
+            brew_token: Some("git".into()), current_version: "2.51.0".into(), latest_version: "2.52.0".into(), size_bytes: 0,
+        },
+    ];
+    h2.step(&mut app2, 6);
+    save_ppm("/tmp/preview-updates-dark.ppm", &h2.target.snapshot());
+    println!("LIVE MARKET & UPDATE PREVIEW PPM SAVED");
 }

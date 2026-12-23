@@ -57,7 +57,7 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 let ep = ctx.endpoint.clone();
                 let note = ctx.note.clone();
 
-                ui.column().w_fill().bg_muted().rounded(6).p(8).gap(4).children(|ui| {
+                ui.column().w_fill().bg_muted().rounded_md().p(8).gap(4).children(|ui| {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text(&kind).font_semibold().text_sm().w(100);
                         ui.text(format!("context: {}", &cname)).text_sm().mono().font_medium().w(120).truncate();
@@ -137,7 +137,7 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 ui.text(&st.note).text_sm().muted().w_fill();
                 if !st.df_summary.is_empty() {
                     let bg = ui.theme().muted;
-                    ui.column().w_fill().bg(bg).rounded(6).p(8).children(|ui| {
+                    ui.column().w_fill().bg(bg).rounded_md().p(8).children(|ui| {
                         for line in st.df_summary.lines() {
                             ui.text(line).text_sm().mono();
                         }

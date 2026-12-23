@@ -1,3 +1,4 @@
+use std::os::unix::process::CommandExt;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +44,30 @@ pub struct UpdateCandidate {
 impl UpdateCandidate {
     pub fn upgradable_via_brew(&self) -> bool {
         matches!(self.kind, UpdateKind::BrewCask | UpdateKind::BrewFormula) && self.brew_token.is_some()
+    }
+
+    /// 支持一键自动升级（Brew 包 或 通过 mas 检测到的 App Store 过期项）
+    pub fn one_click_command(&self) -> Option<Vec<String>> {
+        if self.upgradable_via_brew() {
+            if let Some(brew) = fsutil::find_executable("brew") {
+                return Some(brew_upgrade_command(self.kind, &brew, self.brew_token.as_deref().unwrap_or("")));
+            }
+            return None;
+        }
+        if self.kind == UpdateKind::AppStore {
+            if let Some(adam_id) = self.id.strip_prefix("mas:") {
+                if !adam_id.is_empty() && adam_id.chars().all(|c| c.is_ascii_digit()) {
+                    if let Some(mas) = crate::system_update::find_mas_executable() {
+                        return Some(vec![mas, "upgrade".into(), adam_id.to_string()]);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn can_one_click(&self) -> bool {
+        self.one_click_command().is_some()
     }
 }
 
@@ -126,46 +151,71 @@ where
     }
 
     if include_other_channels {
-        progress("正在识别 App Store 与自更新（Sparkle 等）应用…");
+        // 1) App Store 应用：仅当本机安装有 `mas` 时用 `mas outdated` 输出真实过期项；
+        // 未装 mas 时不在列表里伪造更新（由顶部「App Store 渠道卡」提供打开商店/安装 mas 入口）。
+        progress("正在检查 App Store 更新（优先通过 mas 比对真实版本）…");
+        match crate::system_update::check_mas_outdated() {
+            Some(Ok(mas_items)) => {
+                for m in mas_items {
+                    let matched = installed.iter().find(|a| a.bundle_id == m.name || a.name.eq_ignore_ascii_case(&m.name));
+                    out.push(UpdateCandidate {
+                        id: format!("mas:{}", m.adam_id),
+                        name: m.name.clone(),
+                        path: matched.map(|a| a.path.clone()).unwrap_or_else(|| format!("/Applications/{}.app", m.name)),
+                        bundle_id: matched.map(|a| a.bundle_id.clone()).unwrap_or_default(),
+                        kind: UpdateKind::AppStore,
+                        brew_token: None,
+                        current_version: m.current_version,
+                        latest_version: m.latest_version,
+                        size_bytes: matched.map(|a| a.size_bytes).unwrap_or(0),
+                    });
+                }
+            }
+            Some(Err(e)) => progress(&format!("mas 查询未完成（{}），App Store 更新可在 App Store 页面查看", e)),
+            None => progress("未安装 mas：App Store 更新可使用页面顶部「打开 App Store 更新」入口查看"),
+        }
+
+        // 2) Sparkle 自更新应用：真实请求 SUFeedURL 解析 appcast 版本号，仅列入确有新版本的 App
+        let mut sparkle_cands = Vec::new();
         for a in &installed {
-            if a.is_system || a.source == AppSource::HomebrewCask || a.source == AppSource::HomebrewFormula {
-                continue;
+            if a.is_system || a.source == AppSource::HomebrewCask || a.source == AppSource::HomebrewFormula { continue; }
+            if !a.path.ends_with(".app") { continue; }
+            if std::path::Path::new(&a.path).join("Contents/_MASReceipt/receipt").is_file() { continue; }
+            let plist_p = std::path::Path::new(&a.path).join("Contents/Info.plist");
+            if let Some(d) = fsutil::read_plist_dict(&plist_p.to_string_lossy()) {
+                if let Some(url) = d.get("SUFeedURL").and_then(|v| v.as_string()) {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        sparkle_cands.push(crate::system_update::SparkleCandidate {
+                            name: a.name.clone(), path: a.path.clone(), bundle_id: a.bundle_id.clone(),
+                            current_version: a.version.clone(), feed_url: url.to_string(), size_bytes: a.size_bytes,
+                        });
+                    }
+                }
             }
-            if !a.path.ends_with(".app") {
-                continue;
-            }
-            let mas = std::path::Path::new(&a.path).join("Contents/_MASReceipt/receipt").is_file();
-            if mas {
+        }
+        if !sparkle_cands.is_empty() {
+            progress(&format!("正在比对 {} 个 Sparkle 自更新应用的在线版本…", sparkle_cands.len()));
+            for su in crate::system_update::check_sparkle_outdated(sparkle_cands) {
                 out.push(UpdateCandidate {
-                    id: format!("mas:{}", a.id),
-                    name: a.name.clone(),
-                    path: a.path.clone(),
-                    bundle_id: a.bundle_id.clone(),
-                    kind: UpdateKind::AppStore,
-                    brew_token: None,
-                    current_version: a.version.clone(),
-                    latest_version: "App Store 商店更新".into(),
-                    size_bytes: a.size_bytes,
-                });
-            } else {
-                let su_feed = fxcore_plist_has_key(&a.path, "SUFeedURL");
-                out.push(UpdateCandidate {
-                    id: format!("self:{}", a.id),
-                    name: a.name.clone(),
-                    path: a.path.clone(),
-                    bundle_id: a.bundle_id.clone(),
+                    id: format!("self:{}", su.path),
+                    name: su.name,
+                    path: su.path,
+                    bundle_id: su.bundle_id,
                     kind: UpdateKind::SelfUpdate,
                     brew_token: None,
-                    current_version: a.version.clone(),
-                    latest_version: if su_feed { "Sparkle 内置更新".into() } else { "应用菜单内检查更新".into() },
-                    size_bytes: a.size_bytes,
+                    current_version: su.current_version,
+                    latest_version: su.latest_version,
+                    size_bytes: su.size_bytes,
                 });
             }
         }
     }
 
     out.sort_by(|a, b| a.kind_label_order().cmp(&b.kind_label_order()).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    progress(&format!("检查完成：共发现 {} 个 Brew 可一键升级项", out.iter().filter(|x| x.upgradable_via_brew()).count()));
+    progress(&format!("检查完成：Brew 可一键升级 {} 个，App Store 可升级 {} 个，Sparkle 有新版 {} 个",
+        out.iter().filter(|x| x.upgradable_via_brew()).count(),
+        out.iter().filter(|x| x.kind == UpdateKind::AppStore).count(),
+        out.iter().filter(|x| x.kind == UpdateKind::SelfUpdate).count()));
     out
 }
 
@@ -180,12 +230,6 @@ impl UpdateCandidate {
     }
 }
 
-fn fxcore_plist_has_key(app_path: &str, key: &str) -> bool {
-    let p = std::path::Path::new(app_path).join("Contents/Info.plist");
-    fsutil::read_plist_dict(&p.to_string_lossy())
-        .map(|d| d.get(key).is_some())
-        .unwrap_or(false)
-}
 
 fn pick_latest(v: &serde_json::Value) -> String {
     v.get("latest_version").and_then(|x| x.as_str())
@@ -231,6 +275,7 @@ where
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
         .env("HOMEBREW_NO_ENV_HINTS", "1")
         .env("HOMEBREW_NO_COLOR", "1")
+        .process_group(0)
         .spawn()
     {
         Ok(c) => c,
@@ -257,9 +302,9 @@ where
             on_line(line);
         }
         if cancel.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(timeout_secs) {
-            let _ = child.kill();
+            crate::fsutil::kill_process_group_of(&mut child);
             let _ = child.wait();
-            on_line("已取消或超时，终止该命令。".into());
+            on_line("已取消或超时，已终止整个命令进程组（含全部子进程）。".into());
             break;
         }
         match child.try_wait() {

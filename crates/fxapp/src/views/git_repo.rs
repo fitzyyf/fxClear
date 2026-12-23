@@ -103,7 +103,7 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
         // 仓库详情与前置检查信息
         if let Some(r) = &app.git_repo {
-            ui.column().w_fill().bg_muted().rounded(6).p(12).gap(4).children(|ui| {
+            ui.column().w_fill().bg_muted().rounded_md().p(12).gap(4).children(|ui| {
                 ui.text(format!("仓库根目录：{}　·　HEAD：{}", r.path, r.head_sha)).text_sm().mono().w_fill();
                 ui.text(format!("最近提交：{}　·　累计提交数：{}　·　远程：{}", r.last_commit_summary, r.commit_count, if r.has_remote { "已配置（本工具绝不自动 git push）" } else { "无" })).text_sm().muted().w_fill();
                 if let Some(prog) = &r.in_progress {
@@ -119,7 +119,7 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
         // 历史遗留旧备份引用提醒（用户之前清理过但残留旧备份引用导致大文件被重扫/占体积的场景）
         if app.git_legacy_backup_refs > 0 {
-            ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.text(format!("检测到 {} 个历史回滚备份引用正在保留旧 Git 对象", app.git_legacy_backup_refs)).font_semibold().text_sm();
                     if ui.button("清理全部旧备份并立即 GC 瘦身").small().primary().disabled(app.git_action_running || app.git_cleaning).clicked() {
@@ -149,7 +149,7 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
         // 最近一次清理结果与「回滚 / GC」操作面板（核心安全闭环）
         if !app.git_last_summary.is_empty() || app.git_action_running {
-            ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
                 ui.text("执行结果与后续确认").font_semibold();
                 if app.git_action_running {
                     ui.row().gap(8).items_center().children(|ui| {
@@ -309,15 +309,15 @@ fn draw_git_confirm_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.dialog("fxclear_git_exec_confirm").title(if is_rewrite { "确认重写 Git 历史清除大对象？" } else { "确认在当前版本删除并提交？" }).children(|ui| {
         ui.column().w_fill().gap(12).children(|ui| {
             ui.row().w_fill().gap(8).children(|ui| {
-                ui.column().w_fill().bg_muted().rounded(6).p(8).gap(2).children(|ui| {
+                ui.column().w_fill().bg_muted().rounded_md().p(8).gap(2).children(|ui| {
                     ui.text("blob 对象数").text_sm().muted();
                     ui.text(format!("{n} 个")).font_semibold();
                 });
-                ui.column().w_fill().bg_muted().rounded(6).p(8).gap(2).children(|ui| {
+                ui.column().w_fill().bg_muted().rounded_md().p(8).gap(2).children(|ui| {
                     ui.text("逻辑大小合计").text_sm().muted();
                     ui.text(format_bytes(total_sz)).font_semibold();
                 });
-                ui.column().w_fill().bg_muted().rounded(6).p(8).gap(2).children(|ui| {
+                ui.column().w_fill().bg_muted().rounded_md().p(8).gap(2).children(|ui| {
                     ui.text("其中在 HEAD 中").text_sm().muted();
                     ui.text(format!("{in_head_n} 个")).font_semibold();
                 });

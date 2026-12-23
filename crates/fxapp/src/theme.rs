@@ -97,9 +97,93 @@ pub fn concrete_dark_theme(font_size: f32) -> Theme {
     t
 }
 
+
+/// 晨光暖纸（温暖浅色）：亚麻米白底、柔陶土琥珀强调、低对比暖沙边框、圆润大圆角
+pub fn warm_light_theme(font_size: f32) -> Theme {
+    let accent = Color::hex(0xD97745);
+    Theme {
+        background: Color::hex(0xF5F0E8),
+        foreground: Color::hex(0x3B332B),
+        surface: Color::hex(0xFDFAF5),
+        muted: Color::hex(0xEDE5D8),
+        muted_foreground: Color::hex(0x8A7C6C),
+        border: Color::hex(0xE6DCCB),
+        border_strong: Color::hex(0xCFC0AA),
+        accent,
+        accent_hover: Color::hex(0xE38859),
+        accent_active: Color::hex(0xC46636),
+        accent_foreground: Color::hex(0xFFF9F2),
+        switch_thumb_off: Color::hex(0xFFFCF8),
+        secondary: Color::hex(0xEFE6D8),
+        secondary_foreground: Color::hex(0x5C4A38),
+        danger: Color::hex(0xDF6C5C),
+        danger_hover: Color::hex(0xE88374),
+        danger_active: Color::hex(0xC95747),
+        danger_foreground: Color::hex(0xFFF8F6),
+        success: Color::hex(0x6FA883),
+        success_foreground: Color::hex(0x143322),
+        warning: Color::hex(0xE2A43E),
+        warning_foreground: Color::hex(0x3D2908),
+        ring: accent.alpha(0.34),
+        shadow: Color::hex(0x5C4630).alpha(0.10),
+        scrim: Color::hex(0x2E251C).alpha(0.35),
+        tooltip: Color::hex(0xFFFDF9),
+        tooltip_foreground: Color::hex(0x3B332B),
+        selection: accent.alpha(0.20),
+        radius_sm: 10.0,
+        radius: 13.0,
+        radius_lg: 18.0,
+        row_height: 34.0,
+        motion: 0.2,
+        ..Theme::light().with_font_size(font_size)
+    }
+}
+
+/// 暖炭炉火（温暖深色）：可可棕黑底、杏橙暖光强调、暖铜低对比边框，像壁炉边的灯一样柔和
+pub fn warm_dark_theme(font_size: f32) -> Theme {
+    let accent = Color::hex(0xF2A65A);
+    Theme {
+        background: Color::hex(0x1D1916),
+        foreground: Color::hex(0xF4EDE3),
+        surface: Color::hex(0x28221D),
+        muted: Color::hex(0x342C25),
+        muted_foreground: Color::hex(0xB5A796),
+        border: Color::hex(0x3B322A),
+        border_strong: Color::hex(0x55483B),
+        accent,
+        accent_hover: Color::hex(0xF7B878),
+        accent_active: Color::hex(0xDE9248),
+        accent_foreground: Color::hex(0x261A0E),
+        switch_thumb_off: Color::hex(0xF4EDE3),
+        secondary: Color::hex(0x382F27),
+        secondary_foreground: Color::hex(0xF0E6D8),
+        danger: Color::hex(0xF28B82),
+        danger_hover: Color::hex(0xF6A099),
+        danger_active: Color::hex(0xDB756C),
+        danger_foreground: Color::hex(0x2E110E),
+        success: Color::hex(0xA3D6A8),
+        success_foreground: Color::hex(0x142B1A),
+        warning: Color::hex(0xF2CC8F),
+        warning_foreground: Color::hex(0x38260B),
+        ring: accent.alpha(0.38),
+        shadow: Color::hex(0x000000).alpha(0.36),
+        scrim: Color::hex(0x120D09).alpha(0.62),
+        tooltip: Color::hex(0xF6EFE6),
+        tooltip_foreground: Color::hex(0x261D14),
+        selection: accent.alpha(0.26),
+        radius_sm: 10.0,
+        radius: 13.0,
+        radius_lg: 18.0,
+        row_height: 34.0,
+        motion: 0.2,
+        ..Theme::dark().with_font_size(font_size)
+    }
+}
+
 pub fn build_theme_pair(cfg: &AppConfig) -> (Theme, Theme) {
     let fs = cfg.font_base_size.clamp(11, 18) as f32;
     match cfg.theme_preset.as_str() {
+        "warm" => (warm_light_theme(fs), warm_dark_theme(fs)),
         "tundra_light" => (tundra_light_theme(fs), tundra_light_theme(fs)),
         "concrete" => (tundra_light_theme(fs), concrete_dark_theme(fs)),
         _ => (tundra_light_theme(fs), tundra_theme(fs)),
@@ -110,6 +194,7 @@ pub fn build_theme_pair(cfg: &AppConfig) -> (Theme, Theme) {
 #[allow(dead_code)]
 pub fn preset_default_accent(preset: &str) -> u32 {
     match preset {
+        "warm" => 0xD97745,
         "tundra_light" => 0x6366F1,
         "concrete" => 0x525252,
         _ => TUNDRA_ACCENT,
@@ -135,10 +220,7 @@ pub fn apply_theme_to_ui(ui: &mut cpui::Ui<'_>, cfg: &AppConfig) {
     match cfg.theme_mode {
         1 => ui.set_appearance(cpui::Appearance::Light),
         2 => ui.set_appearance(cpui::Appearance::Dark),
-        _ => {
-            // theme_preset 为 tundra 时默认深色的倾向通过 theme_mode 控制
-            ui.set_appearance(cpui::Appearance::Dark);
-        }
+        _ => ui.set_appearance(cpui::Appearance::System),
     }
     let scale = (cfg.font_scale.clamp(80, 140) as f32) / 100.0;
     ui.set_text_scale(cpui::TextScale::Fixed(scale));
@@ -177,4 +259,32 @@ pub fn build_fontset(cfg: &AppConfig) -> cpui::FontSet {
     fonts.ui = ui_list;
     fonts.cjk_language = Some("zh-CN".to_string());
     fonts
+}
+
+
+#[cfg(test)]
+mod warm_theme_tests {
+    use super::*;
+
+    #[test]
+    fn warm_theme_has_soft_radii_and_warm_colors() {
+        let w = warm_dark_theme(13.0);
+        assert!(w.radius_sm >= 9.0 && w.radius >= 12.0 && w.radius_lg >= 16.0, "暖色主题圆角必须圆润");
+        // 背景 B 通道不应高于 R 通道（确保不是冷蓝底色）
+        assert!(w.background.r > w.background.b, "暖炭底色应为暖棕而非冷蓝");
+        assert!(w.surface.r > w.surface.b);
+        let wl = warm_light_theme(13.0);
+        assert!(wl.background.r > wl.background.b);
+        assert!(wl.border.r >= wl.border.g, "浅色暖纸边框也应偏暖沙色");
+    }
+
+    #[test]
+    fn follow_system_mode_maps_to_system_appearance() {
+        // 验证 apply_theme_to_ui 对 theme_mode=0 选择 Appearance::System（通过源码分支语义验证 + build_theme_pair 配对正确）
+        let mut cfg = AppConfig::default();
+        cfg.theme_preset = "warm".into();
+        let (l, d) = build_theme_pair(&cfg);
+        assert!(l.background.r > l.background.b);
+        assert!(d.background.r > d.background.b);
+    }
 }

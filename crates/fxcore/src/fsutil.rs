@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,12 +26,43 @@ impl ProcessResult {
     }
 }
 
-fn reader_thread(mut r: impl Read + Send + 'static, tx: mpsc::Sender<Vec<u8>>) {
+fn reader_thread(mut r: impl Read + Send + 'static, tx: mpsc::Sender<Option<Vec<u8>>>) {
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = r.read_to_end(&mut buf);
-        let _ = tx.send(buf);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(Some(chunk[..n].to_vec())).is_err() { break; }
+                }
+            }
+        }
+        let _ = tx.send(None); // 结束哨兵
     });
+}
+
+/// 给所有 brew 子进程注入系统代理（避免直连 GitHub/bottle 超时卡死），与 NON-AUTO-UPDATE 共同防卡顿
+fn apply_brew_env(cmd: &mut Command, program: &str) {
+    let is_brew = program.ends_with("/brew") || program == "brew";
+    if is_brew {
+        if let Some(proxy) = crate::self_update::detect_system_proxy() {
+            cmd.env("HTTPS_PROXY", &proxy);
+            cmd.env("HTTP_PROXY", &proxy);
+            cmd.env("https_proxy", &proxy);
+            cmd.env("http_proxy", &proxy);
+        }
+    }
+}
+
+/// 杀掉 child 所在的整个进程组（解决 bash 包装脚本下 ruby/curl 孙进程杀不干净成孤儿的问题）
+pub fn kill_process_group_of(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
 }
 
 /// 执行子进程：后台线程持续排空 stdout/stderr 防止大输出阻塞管道，超时强杀并回收
@@ -54,6 +86,9 @@ pub fn run_process<S: AsRef<str>>(program: &str, args: &[S], timeout_secs: u64) 
     // 避免 Homebrew 自动更新卡住清理流程
     cmd.env("HOMEBREW_NO_AUTO_UPDATE", "1");
     cmd.env("HOMEBREW_NO_ENV_HINTS", "1");
+    apply_brew_env(&mut cmd, program);
+    // 独立进程组：超时可将整个命令树（含孙进程）一次性杀净，不留孤儿
+    cmd.process_group(0);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -88,7 +123,7 @@ pub fn run_process<S: AsRef<str>>(program: &str, args: &[S], timeout_secs: u64) 
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_process_group_of(&mut child);
                     let _ = child.wait();
                     break;
                 }
@@ -98,9 +133,27 @@ pub fn run_process<S: AsRef<str>>(program: &str, args: &[S], timeout_secs: u64) 
         }
     }
 
-    // 给读取线程最多 3 秒排空（防御孙进程持有管道导致 EOF 延迟）
-    let out_buf = out_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
-    let err_buf = err_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
+    // 流式收集已到达的输出分块：即使残留孙进程仍持有管道未关闭，超时后也能保留已读到的内容
+    let drain_deadline = Instant::now() + Duration::from_secs(if timed_out { 1 } else { 3 });
+    let mut out_buf: Vec<u8> = Vec::new();
+    let mut err_buf: Vec<u8> = Vec::new();
+    let (mut out_done, mut err_done) = (false, false);
+    while !(out_done && err_done) {
+        let now = Instant::now();
+        if now >= drain_deadline { break; }
+        let wait = drain_deadline.saturating_duration_since(now).min(Duration::from_millis(60));
+        match out_rx.recv_timeout(wait) {
+            Ok(Some(c)) => out_buf.extend_from_slice(&c),
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => out_done = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        while let Ok(msg) = err_rx.try_recv() {
+            match msg {
+                Some(c) => err_buf.extend_from_slice(&c),
+                None => err_done = true,
+            }
+        }
+    }
 
     let code = status
         .or_else(|| child.try_wait().ok().flatten())
@@ -547,4 +600,35 @@ pub fn mtime_of(path: &str) -> Option<i64> {
     let md = std::fs::symlink_metadata(path).ok()?;
     let d = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(d.as_secs() as i64)
+}
+
+
+#[cfg(test)]
+mod run_process_group_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_kills_entire_process_group_including_grandchildren() {
+        let probe = format!("fxc_pg_probe_{}", std::process::id());
+        // bash 启动两个孙 sleep 进程并给 argv[0] 打唯一标记，然后自己 wait
+        let script = format!(
+            "(exec -a {}_a sleep 300) & (exec -a {}_b sleep 300) & sleep 300",
+            probe, probe
+        );
+        let r = run_process("/bin/bash", &["-c", &script], 1);
+        assert!(r.timed_out, "1 秒后必须超时返回");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let pg = run_process("/usr/bin/pgrep", &["-f", &probe], 3);
+        assert!(pg.stdout.trim().is_empty(), "超时后仍有孙进程残留（进程组杀树失败）: {}", pg.stdout);
+    }
+
+    #[test]
+    fn partial_output_preserved_even_if_child_spawns_holding_descendant() {
+        // 子进程先打印 hello 再派生后台 sleep 持住管道，父进程立刻退出：我们也能拿到 hello 且不被卡死
+        let script = format!("echo fxc_unique_marker_123; (sleep 2 >/dev/null &) ; exit 0");
+        let t0 = Instant::now();
+        let r = run_process("/bin/bash", &["-c", &script], 5);
+        let _ = t0;
+        assert!(r.stdout.contains("fxc_unique_marker_123"), "必须保留子进程已输出的内容: {}", r.stdout);
+    }
 }

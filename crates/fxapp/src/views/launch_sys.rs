@@ -210,7 +210,7 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.scroll().w_fill().h_fill().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
             // ===== 1. 通知列表残留（无需特殊权限，直接读得到） =====
-            ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.text(format!("通知列表残留（系统设置 → 通知 里残留的名字）— 共 {} 条", app.notif_orphans.len())).font_semibold().text_size(14);
                     let all_n = app.notif_orphans.len();
@@ -248,7 +248,7 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             // ===== 2. TCC 隐私权限残留（完全磁盘访问/屏幕录制/辅助功能等） =====
-            ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
                 let fda_ok = app.priv_fda_ok;
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.text(if fda_ok { format!("隐私权限库残留记录 — 检出 {} 条", app.tcc_rows.len()) } else { "隐私权限库残留记录（完全磁盘访问 / 屏幕录制 / 辅助功能…）".to_string() }).font_semibold().text_size(14);
@@ -342,7 +342,7 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.scroll().w_fill().h_fill().children(|ui| {
         ui.column().w_fill().gap(14).children(|ui| {
             // 0. 系统隐私权限开关直达（使用苹果官方准确锚点，直接跳到对应开关列表）
-            ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
                 ui.text("系统隐私权限开关直达（macOS 系统级开关）").font_semibold().text_size(14);
                 ui.text("点击直接跳转到「系统设置 → 隐私与安全性」对应的具体开关列表页（不会停在总览页）：").text_sm().muted().w_fill();
                 ui.row().w_fill().gap(6).children(|ui| {
@@ -362,7 +362,7 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             // 1. 系统安全 Gatekeeper（根据 macOS 版本能力自适应）
-            ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
                 ui.text("应用安全（Gatekeeper 隔离保护）").font_semibold().text_size(14);
                 if app.tweaks_gk_anywhere {
                     ui.badge("当前：Gatekeeper 已被关闭（ assessments disabled ）").warning();
@@ -413,7 +413,7 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             // 2. 系统颜色（强调色 + 深色）
-            ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
                 ui.text("系统关键色与外观").font_semibold().text_size(14);
                 let mut dark = app.tweaks_dark;
                 ui.checkbox(&mut dark, "深色模式（系统全局深色外观）");
@@ -455,7 +455,7 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             // 3. 日常实用开关分组（原地更新 simple_toggles 中的 is_on 状态，修复拨动后回弹 bug）
             let cats = ["Finder 与桌面", "Dock 栏", "其他应用"];
             for cat in cats {
-                ui.column().w_fill().bordered().rounded(6).p(12).gap(6).children(|ui| {
+                ui.column().w_fill().bordered().rounded_md().p(12).gap(6).children(|ui| {
                     ui.text(cat).font_semibold().text_size(14);
                     for tg in app.simple_toggles.iter_mut().filter(|t| t.category == cat) {
                         let id = tg.id.clone();
@@ -486,6 +486,9 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         } else {
             app.start_set_gatekeeper(false);
         }
+    }
+    if app.confirm_gk_anywhere && !ui.is_dialog_open("gk_anywhere_confirm") {
+        ui.open_dialog("gk_anywhere_confirm");
     }
     if app.confirm_gk_anywhere {
         if ui.alert_dialog("gk_anywhere_confirm", "确认开启「允许任何来源」？")
@@ -582,7 +585,7 @@ fn draw_fda_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.request_repaint_after(std::time::Duration::from_millis(800));
 
     let eff = app.fda_effective;
-    ui.column().w_fill().bordered().rounded(6).p(12).gap(8).children(|ui| {
+    ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.row().gap(8).items_center().children(|ui| {
                 ui.text("完全磁盘访问权限（Full Disk Access）").font_bold().text_size(15);

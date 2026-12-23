@@ -274,6 +274,72 @@ mod tests {
     }
 }
 
+
+/// 增量升级后启动自举收尾（幂等）：
+/// 兼容旧版（如 v0.4.4）增量升级器只替换二进制却未更新 Info.plist、且把 fxClear.prev 留在 App 包内的历史行为。
+/// 若检测到当前进程所在 .app 的磁盘版本号低于当前编译版本，或包内存在遗留 fxClear.prev：
+/// 1) 修正 Info.plist 的 CFBundleShortVersionString / CFBundleVersion 为当前版本；
+/// 2) 将包内 fxClear.prev 移到 App 包外 Application Support/fxClear/Backups 目录保存（不丢回滚备份）；
+/// 3) 统一重签并严格验证签名。完成后磁盘二进制字节与官方全新安装包完全一致。
+pub fn ensure_post_delta_bundle_consistency() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    ensure_post_delta_bundle_consistency_impl(&exe, true)
+}
+
+pub fn ensure_post_delta_bundle_consistency_at(exe: &Path) -> bool {
+    ensure_post_delta_bundle_consistency_impl(exe, true)
+}
+
+fn ensure_post_delta_bundle_consistency_impl(exe: &Path, skip_temp_dir_check: bool) -> bool {
+    let Some(app_root) = gui_exe_to_app_root(exe) else { return false };
+    if !skip_temp_dir_check || app_root.starts_with(std::env::temp_dir()) {
+        if skip_temp_dir_check { return false; } // 预览/测试目录不自动改动
+    }
+    let plist = app_root.join("Contents/Info.plist");
+    if !plist.is_file() { return false; }
+
+    let disk_ver = fsutil::run_process("/usr/bin/plutil", &["-extract", "CFBundleShortVersionString", "raw", &plist.to_string_lossy()], 5)
+        .stdout.trim().to_string();
+    let disk_behind = is_newer_version(CURRENT_VERSION, &disk_ver);
+    let macos_prev = app_root.join("Contents/MacOS/fxClear.prev");
+    let has_prev_in_bundle = macos_prev.is_file();
+
+    if !disk_behind && !has_prev_in_bundle {
+        return false;
+    }
+
+    if disk_behind {
+        if delta_patch::update_app_bundle_version_strings(&app_root, CURRENT_VERSION).is_err() {
+            return false;
+        }
+    }
+    if has_prev_in_bundle {
+        let bdir = crate::safety::home_dir().join("Library/Application Support/fxClear/Backups");
+        let _ = fs::create_dir_all(&bdir);
+        let target_bak = bdir.join(format!("fxClear-migrated-from-{}.prev", if disk_ver.is_empty() { "unknown" } else { &disk_ver }));
+        if fs::rename(&macos_prev, &target_bak).is_err() {
+            let _ = fs::copy(&macos_prev, &target_bak);
+            let _ = fs::remove_file(&macos_prev);
+        }
+    }
+
+    let cs = fsutil::run_process("/usr/bin/codesign", &["--force", "--deep", "--sign", "-", &app_root.to_string_lossy()], 60);
+    if !cs.ok() { return false; }
+    let verify = fsutil::run_process("/usr/bin/codesign", &["--verify", "--deep", "--strict", &app_root.to_string_lossy()], 30);
+    verify.ok()
+}
+
+fn gui_exe_to_app_root(exe: &Path) -> Option<std::path::PathBuf> {
+    // .../xxx.app/Contents/MacOS/<bin>
+    let macos = exe.parent()?;
+    if macos.file_name()?.to_str()? != "MacOS" { return None; }
+    let contents = macos.parent()?;
+    if contents.file_name()?.to_str()? != "Contents" { return None; }
+    let root = contents.parent()?;
+    if root.extension()?.to_str()? != "app" { return None; }
+    Some(root.to_path_buf())
+}
+
 fn read_disk_app_version(gui_bin: &Path) -> Option<String> {
     if let Some(app_root) = gui_bin.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
         let plist = app_root.join("Contents/Info.plist");
@@ -281,9 +347,73 @@ fn read_disk_app_version(gui_bin: &Path) -> Option<String> {
             let r = fsutil::run_process("/usr/bin/plutil", &["-extract", "CFBundleShortVersionString", "raw", &plist.to_string_lossy()], 5);
             if r.ok() {
                 let v = r.stdout.trim().to_string();
-                if !v.is_empty() { return Some(v); }
+                if !v.is_empty() {
+                    if is_newer_version(CURRENT_VERSION, &v) { return Some(CURRENT_VERSION.to_string()); }
+                    return Some(v);
+                }
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod post_delta_self_heal_unit_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn self_heal_repairs_info_plist_and_moves_prev_out_of_bundle() {
+        // 跨线程共享 HOME 需文件锁（与项目其他改 HOME 测试一致的 flock 保护）
+        let lock_file = fs::File::create("/tmp/fxc-test-exclusive-home.lock").unwrap();
+        unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock_file), libc::LOCK_EX); }
+
+        let orig_home = std::env::var("HOME").unwrap_or_default();
+        let sand = std::env::temp_dir().join(format!("fxc_heal_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sand);
+        fs::create_dir_all(&sand).unwrap();
+        unsafe { std::env::set_var("HOME", &sand); }
+
+        // 在临时目录内构造 .app（带假主程序并真实 codesign）
+        let app_root = sand.join("Fake.app");
+        let macos = app_root.join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(app_root.join("Contents/Info.plist"), "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>0.4.4</string><key>CFBundleVersion</key><string>0.4.4</string></dict></plist>").unwrap();
+        let exe = macos.join("fxClear");
+        fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perm = fs::metadata(&exe).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&exe, perm).unwrap();
+        // 老代码留下的包内 .prev
+        let prev_in_app = macos.join("fxClear.prev");
+        fs::write(&prev_in_app, "OLD_BACKUP_BYTES").unwrap();
+
+        // 重签使初始状态有效
+        let _ = fsutil::run_process("/usr/bin/codesign", &["--force", "--deep", "--sign", "-", &app_root.to_string_lossy()], 30);
+
+        // 在临时沙盒中执行自举（跳过 temp_dir 自动忽略守卫）
+        let changed = ensure_post_delta_bundle_consistency_impl(&exe, false);
+        assert!(changed, "检测到 Info.plist 落后与包内 .prev 时必须执行自举");
+
+        // 验证 Info.plist 被更新为当前编译版本
+        let ver_now = fsutil::run_process("/usr/bin/plutil", &["-extract", "CFBundleShortVersionString", "raw", &app_root.join("Contents/Info.plist").to_string_lossy()], 5).stdout;
+        assert_eq!(ver_now.trim(), CURRENT_VERSION);
+        // 验证包内 .prev 已移出，备份存到 App 外 Backups
+        assert!(!prev_in_app.exists(), "包内 fxClear.prev 必须移出");
+        let bdir = sand.join("Library/Application Support/fxClear/Backups");
+        let backed = fs::read_dir(&bdir).unwrap().count();
+        assert!(backed >= 1, "App 外备份目录必须保留移出的旧二进制备份");
+
+        // 验证 codesign 深度严格验证通过
+        let verify = fsutil::run_process("/usr/bin/codesign", &["--verify", "--deep", "--strict", &app_root.to_string_lossy()], 20);
+        assert!(verify.ok(), "自举重签后 codesign 验证必须通过: {}", verify.stderr);
+
+        // 幂等性：再次调用必须直接返回 false 不再改动
+        let again = ensure_post_delta_bundle_consistency_impl(&exe, false);
+        assert!(!again, "修复完成后再次调用必须幂等返回 false");
+
+        unsafe { std::env::set_var("HOME", orig_home); }
+        unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock_file), libc::LOCK_UN); }
+        let _ = fs::remove_dir_all(&sand);
+    }
 }

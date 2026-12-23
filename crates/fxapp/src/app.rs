@@ -1,64 +1,111 @@
+use std::time::Instant;
 use cpui::{IconName, Ui};
 use fxcore::models::{format_bytes, RemovalMode};
 
 use crate::state::FxClearApp;
-use crate::views::{agents, apps, dev, docker, git_repo, history, launch_sys, orphans, ports, processes, settings, social, updates};
+use crate::views::{agents, apps, dev, docker, git_repo, history, launch_sys, orphans, ports, processes, settings, social, updates, upload, brew_market};
 use crate::theme;
 
 impl FxClearApp {
     fn draw_sidebar(&mut self, ui: &mut Ui<'_>) {
-        // Alma Tundra 柱网：侧栏与主区共享背景色，仅靠右侧 1px 结构缝分柱，无花哨色块卡片
-        ui.column().w_fill().h_fill().px(12).py(16).gap(4).children(|ui| {
-            ui.row().w_fill().gap(8).items_center().px(8).children(|ui| {
-                ui.canvas(26, 26).paint(|p| {
-                    let bg = p.theme().accent;
-                    p.rounded(cpui::Rect::new(0.0, 0.0, 26.0, 26.0), 6.0, bg);
-                    let fg = p.theme().accent_foreground;
-                    p.rounded(cpui::Rect::new(15.2, 4.8, 4.0, 10.0), 2.0, fg);
-                    p.rounded(cpui::Rect::new(5.2, 12.2, 12.2, 9.0), 2.6, fg);
+        ui.column().w_fill().h_fill().px(12).py(12).gap(2).children(|ui| {
+            // 固定顶部品牌区
+            ui.row().w_fill().gap(10).items_center().px(8).pt(2).pb(4).children(|ui| {
+                crate::warmth::draw_brand_logo(ui);
+                ui.column().w_fill().gap(1).children(|ui| {
+                    ui.text("澄净").font_bold().text_size(20);
+                    ui.text("Mac 的温柔小帮手").text_sm().muted();
                 });
-                ui.text("澄净").font_bold().text_size(20).w_fill();
+            });
+            ui.text(format!("fxClear v{}", fxcore::self_update::CURRENT_VERSION)).text_sm().muted().mx(8).mb(4);
+
+            // 中间菜单区：可弹性伸缩，窗口偏矮时内部平滑滚动，绝不再把底部菜单挤出屏幕
+            ui.column().w_fill().h_fill().children(|ui| {
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.sidebar_label("日常整理");
+                        ui.sidebar_item(&mut self.page, 0usize, "应用卸载").icon(IconName::Layers);
+                        let brew_up_n = self.updates.iter().filter(|u| u.upgradable_via_brew()).count();
+                        if brew_up_n > 0 && self.updates_loaded {
+                            ui.sidebar_item(&mut self.page, 1usize, "应用更新").icon(IconName::ArrowUp).badge(brew_up_n);
+                        } else {
+                            ui.sidebar_item(&mut self.page, 1usize, "应用更新").icon(IconName::ArrowUp);
+                        }
+                        ui.sidebar_item(&mut self.page, 15usize, "软件市场").icon(IconName::ShoppingBag);
+                        ui.sidebar_item(&mut self.page, 2usize, "开发清理").icon(IconName::Hammer);
+                        ui.sidebar_item(&mut self.page, 10usize, "助手缓存").icon(IconName::Terminal);
+                        ui.sidebar_item(&mut self.page, 13usize, "社交缓存").icon(IconName::MessageSquare);
+
+                        ui.sidebar_label("深入看看");
+                        ui.sidebar_item(&mut self.page, 9usize, "仓库瘦身").icon(IconName::GitBranch);
+                        ui.sidebar_item(&mut self.page, 3usize, "容器清理").icon(IconName::Containers);
+                        ui.sidebar_item(&mut self.page, 4usize, "进程查看").icon(IconName::Cpu);
+                        ui.sidebar_item(&mut self.page, 8usize, "端口查看").icon(IconName::Globe);
+                        ui.sidebar_item(&mut self.page, 14usize, "上传监控").icon(IconName::ArrowUp);
+                        ui.sidebar_item(&mut self.page, 11usize, "启动管理").icon(IconName::Play);
+                        ui.sidebar_item(&mut self.page, 12usize, "权限开关").icon(IconName::ShieldCheck);
+                        if self.orphan_items.iter().any(|i| i.verdict <= 1) {
+                            let n = self.orphan_items.iter().filter(|i| i.verdict <= 1).count();
+                            ui.sidebar_item(&mut self.page, 5usize, "孤儿残留").icon(IconName::Eraser).badge(n);
+                        } else {
+                            ui.sidebar_item(&mut self.page, 5usize, "孤儿残留").icon(IconName::Eraser);
+                        }
+                    });
+                });
             });
 
+            // 固定底部：暖心陪伴卡 + 偏好菜单（始终可见）
+            self.draw_sidebar_companion(ui);
 
-            ui.text(format!("fxClear v{}", fxcore::self_update::CURRENT_VERSION)).text_sm().muted().mx(8).mb(6);
-            ui.sidebar_label("清理与开发");
-            ui.sidebar_item(&mut self.page, 0usize, "应用卸载").icon(IconName::Layers);
-            let brew_up_n = self.updates.iter().filter(|u| u.upgradable_via_brew()).count();
-            if brew_up_n > 0 && self.updates_loaded {
-                ui.sidebar_item(&mut self.page, 1usize, "应用更新").icon(IconName::ArrowUp).badge(brew_up_n);
+            ui.sidebar_label("个性偏好");
+            ui.sidebar_item(&mut self.page, 6usize, "清理记录").icon(IconName::History);
+            if self.update_info.as_ref().map(|r| r.is_newer_than_current()).unwrap_or(false) {
+                ui.sidebar_item(&mut self.page, 7usize, "偏好设置").icon(IconName::Settings).badge(1);
             } else {
-                ui.sidebar_item(&mut self.page, 1usize, "应用更新").icon(IconName::ArrowUp);
+                ui.sidebar_item(&mut self.page, 7usize, "偏好设置").icon(IconName::Settings);
             }
-            ui.sidebar_item(&mut self.page, 2usize, "开发包清理").icon(IconName::Hammer);
-            ui.sidebar_item(&mut self.page, 10usize, "Agent 缓存").icon(IconName::Terminal);
-            ui.sidebar_item(&mut self.page, 13usize, "社交聊天缓存").icon(IconName::MessageSquare);
+        });
+    }
 
-            ui.sidebar_label("专项分析");
-            ui.sidebar_item(&mut self.page, 9usize, "Git 大文件").icon(IconName::GitBranch);
-            ui.sidebar_item(&mut self.page, 3usize, "Docker 清理").icon(IconName::Containers);
-            ui.sidebar_item(&mut self.page, 4usize, "进程查看").icon(IconName::Cpu);
-            ui.sidebar_item(&mut self.page, 8usize, "端口查看").icon(IconName::Globe);
-            ui.sidebar_item(&mut self.page, 11usize, "启动项管理").icon(IconName::Play);
-            ui.sidebar_item(&mut self.page, 12usize, "权限与开关").icon(IconName::ShieldCheck);
-            if self.orphan_items.iter().any(|i| i.verdict <= 1) {
-                let n = self.orphan_items.iter().filter(|i| i.verdict <= 1).count();
-                ui.sidebar_item(&mut self.page, 5usize, "孤儿残留").icon(IconName::Eraser).badge(n);
-            } else {
-                ui.sidebar_item(&mut self.page, 5usize, "孤儿残留").icon(IconName::Eraser);
-            }
+    fn draw_sidebar_companion(&mut self, ui: &mut Ui<'_>) {
+        let free_gb = self.disk_bytes as f64 / 1024.0 / 1024.0 / 1024.0;
+        let anim_on = self.config.warm_animations;
+        let t_now = ui_time_secs();
+        let disp_gb = if anim_on {
+            ui.animate_with("sidebar_disk_gb_warm", free_gb as f32, cpui::Motion::new(0.65)) as f64
+        } else {
+            free_gb
+        };
+        let hour = crate::warmth::local_hour_now();
+        let (greet_title, greet_sub) = crate::warmth::greeting_for_hour(hour);
+        let slot = if anim_on { (t_now / 11.0) as u64 } else { 0 };
+        let tip_text = if self.celebration.is_some() {
+            "刚刚帮你腾出一片清爽空间，开心".to_string()
+        } else {
+            crate::warmth::companion_tip(self.page, hour, self.history.len(), slot)
+        };
+        let greet_main = format!("{}", greet_title);
+        let clean_count = self.history.len();
 
-            ui.spacer();
-
-            // 基础参数区：纯文本行式（不用盒子），克制清爽
-            let free_gb = self.disk_bytes as f64 / 1024.0 / 1024.0 / 1024.0;
-            ui.column().w_fill().px(8).pb(8).gap(4).children(|ui| {
-                let bc = ui.theme().border; ui.row().w_fill().h(1).bg(bc).children(|_| {});
-                ui.row().w_fill().justify_between().children(|ui| {
-                    ui.text("可用磁盘").text_sm().muted();
-                    ui.text(format!("{free_gb:.1} GB")).text_sm().mono();
+        ui.column().w_fill().px(2).pt(6).pb(4).children(|ui| {
+            let surface = ui.theme().surface;
+            ui.column().w_fill().bg(surface).bordered().rounded_md().p(9).gap(5).children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    crate::warmth::draw_companion_orb(ui, t_now, anim_on);
+                    ui.column().w_fill().gap(1).children(|ui| {
+                        ui.text(&greet_main).text_sm().font_semibold().w_fill().truncate();
+                        ui.text(greet_sub).text_sm().muted().w_fill().truncate();
+                    });
                 });
-                ui.row().w_fill().gap(6).pt(4).children(|ui| {
+                ui.row().w_fill().bg_muted().rounded_md().px(6).py(4).children(|ui| {
+                    ui.text(&tip_text).text_sm().muted().line_clamp(1).w_fill().truncate().tooltip(&tip_text);
+                });
+                ui.text(if clean_count == 0 { "今天也想陪你清爽一下".to_string() } else { format!("已悄悄陪你清理 {} 次", clean_count) }).text_sm().muted().w_fill().truncate();
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.text("可用磁盘").text_sm().muted();
+                    ui.text(format!("{disp_gb:.1} GB")).text_sm().font_semibold();
+                });
+                ui.row().w_fill().gap(4).children(|ui| {
                     if ui.button("磁盘权限").small().ghost().tooltip("打开完全磁盘访问设置").clicked() {
                         fxcore::macos::open_full_disk_access_settings();
                     }
@@ -67,18 +114,19 @@ impl FxClearApp {
                     }
                 });
             });
-
-            ui.sidebar_label("配置");
-            ui.sidebar_item(&mut self.page, 6usize, "清理记录").icon(IconName::History);
-            if self.update_info.as_ref().map(|r| r.is_newer_than_current()).unwrap_or(false) {
-                ui.sidebar_item(&mut self.page, 7usize, "设置 · 有新版").icon(IconName::Settings);
-            } else {
-                ui.sidebar_item(&mut self.page, 7usize, "设置").icon(IconName::Settings);
-            }
         });
+        if anim_on {
+            ui.request_repaint_after(std::time::Duration::from_millis(90));
+        }
     }
 
     fn draw_top_banners(&mut self, ui: &mut Ui<'_>) {
+        if let Some(c) = &self.celebration {
+            let keep = crate::warmth::render_celebration_banner(ui, c, self.config.warm_animations);
+            if !keep {
+                self.celebration = None;
+            }
+        }
         if self.exec_running {
             ui.column().w_fill().px(14).pt(10).children(|ui| {
                 ui.card().w_fill().p(10).gap(6).children(|ui| {
@@ -97,10 +145,13 @@ impl FxClearApp {
                         self.exec_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                         self.exec_stage = "正在取消剩余未处理项目…".into();
                     }
-                    ui.text("提示：若长时间停在某一项，多半是系统弹了密码框或「App 管理」权限框（可按 Cmd+Tab 切换窗口查看）。超时未授权会自动跳过，不会永久卡死。").text_sm().muted();
+                    ui.text(if self.exec_mode_label_vault { "提示：重要文件会先稳稳放进保险箱，随时可一键放回原处。若遇到密码框弹窗，输入密码即可继续。" } else { "提示：若长时间停在某一项，多半是系统弹了密码框或「App 管理」权限框。超时未授权会自动跳过，不会卡死。" }).text_sm().muted().w_fill();
                     if self.exec_total > 0 {
                         let frac = (self.exec_done as f64 / self.exec_total as f64).clamp(0.0, 1.0);
-                        ui.progress(Some(frac));
+                        let smooth_frac = if self.config.warm_animations {
+                            ui.animate_with("exec_progress_warm_bar", frac as f32, cpui::Motion::new(0.35)) as f64
+                        } else { frac };
+                        ui.progress(Some(smooth_frac.clamp(0.0, 1.0)));
                     } else {
                         ui.progress(None::<f64>);
                     }
@@ -211,6 +262,12 @@ impl FxClearApp {
 
 impl cpui::App for FxClearApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        static SELF_HEAL_ONCE: std::sync::Once = std::sync::Once::new();
+        SELF_HEAL_ONCE.call_once(|| {
+            std::thread::spawn(|| {
+                let _ = fxcore::self_update::ensure_post_delta_bundle_consistency();
+            });
+        });
         self.waker = Some(ui.waker());
         self.periodic_refresh();
 
@@ -233,6 +290,9 @@ impl cpui::App for FxClearApp {
         }
         if self.page == 7 && !self.update_checking && self.update_info.is_none() && self.update_msg.is_empty() {
             self.start_check_self_update();
+        }
+        if self.page == 15 && !self.brew_market_loaded && !self.brew_market_loading {
+            self.start_brew_market_load();
         }
         if self.page == 1 && !self.updates_loaded && !self.updates_checking {
             // 首次进入更新页自动触发一次检查
@@ -304,8 +364,24 @@ impl cpui::App for FxClearApp {
                 self.draw_sidebar(ui);
             })
             .second(|ui| {
+                if self.page != self.last_rendered_page {
+                    self.last_rendered_page = self.page;
+                    if self.config.warm_animations {
+                        self.page_switch_started = Some(std::time::Instant::now());
+                    }
+                }
+                let page_alpha = if self.config.warm_animations {
+                    if let Some(t0) = self.page_switch_started {
+                        let el = t0.elapsed().as_secs_f32();
+                        if el < crate::warmth::PAGE_FADE_SECS {
+                            ui.request_repaint_after(std::time::Duration::from_millis(16));
+                            crate::warmth::page_fade_alpha(el)
+                        } else { 1.0 }
+                    } else { 1.0 }
+                } else { 1.0 };
                 ui.column().w_fill().h_fill().gap(0).children(|ui| {
                 self.draw_top_banners(ui);
+                ui.column().w_fill().h_fill().gap(0).opacity(page_alpha).children(|ui| {
                 match self.page {
                     9 => git_repo::render_git_repo_page(self, ui),
                     10 => agents::render_agents_page(self, ui),
@@ -318,10 +394,13 @@ impl cpui::App for FxClearApp {
                     3 => docker::render_docker_page(self, ui),
                     4 => processes::render_processes_page(self, ui),
                     8 => ports::render_ports_page(self, ui),
+                    14 => upload::render_upload_page(self, ui),
+                    15 => brew_market::render_brew_market_page(self, ui),
                     5 => orphans::render_orphans_page(self, ui),
                     6 => history::render_history_page(self, ui),
                     _ => settings::render_settings_page(self, ui),
                 }
+                });
                 });
             });
         if (side_w.round() as u32) != self.config.sidebar_width {
@@ -331,4 +410,9 @@ impl cpui::App for FxClearApp {
 
         self.draw_confirm_dialog(ui);
     }
+}
+
+fn ui_time_secs() -> f32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f32()
 }

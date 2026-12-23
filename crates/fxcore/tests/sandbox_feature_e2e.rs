@@ -217,12 +217,15 @@ fn sandbox_end_to_end_all_core_engines() {
         // 内存打补丁字节必须严格等于原始编译产物 bin_v2（100% 逐字节一致，未受重签影响）
         let (_, mem_gui, mem_cli) = fxcore::delta_patch::apply_delta_in_memory(&pkg_real, &bin_v1, Some(&bin_v1)).unwrap();
         assert_eq!(mem_gui, bin_v2, "内存增量补丁重建的 GUI 必须与原始 v2 编译产物逐字节 100% 相等！");
-        // 磁盘上经 codesign 重签后，文件 SHA 仍须等于打补丁并签名后的状态，且与 .prev 旧版不同
-        assert_ne!(fs::read(&gui_target).unwrap(), fs::read(app_root.join("Contents/MacOS/fxClear.prev")).unwrap(), "磁盘主程序必须已被替换为新版本");
+        let ext_backup = sh.dir.join("Library/Application Support/fxClear/Backups/fxClear-0.4.3.prev");
+        // 磁盘上经 codesign 重签后，文件 SHA 仍须等于打补丁并签名后的状态，且与备份的旧版不同
+        assert_ne!(fs::read(&gui_target).unwrap(), fs::read(&ext_backup).unwrap(), "磁盘主程序必须已被替换为新版本");
         let cs_v = std::process::Command::new("/usr/bin/codesign").arg("--verify").arg("--strict").arg(app_root.join("Contents/MacOS/fxClear")).output().unwrap();
         assert!(cs_v.status.success(), "重签后的主程序 codesign 验证必须通过");
         let _ = mem_cli;
-        assert!(app_root.join("Contents/MacOS/fxClear.prev").is_file(), "必须保留 .prev 旧版本备份");
+assert!(ext_backup.is_file(), "旧版本备份必须保存在 App 包外的 Backups 目录");
+        assert_eq!(fs::read(&ext_backup).unwrap(), bin_v1, "备份内容必须等于原始旧二进制");
+        assert!(!app_root.join("Contents/MacOS/fxClear.prev").exists(), "App 包内不应残留 .prev 以免污染签名封印");
 
         // 真正运行升级后的新二进制，验证它能执行且输出 v2 的内容！
         let run_out = std::process::Command::new(&gui_target).output().expect("运行升级后的新二进制");

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use fxcore::config::save_config;
 
 use fxcore::process_mgr::list_processes;
-use fxcore::updater::{brew_upgrade_command, check_updates, run_streaming_command};
+use fxcore::updater::{check_updates, run_streaming_command};
 
 use crate::state::FxClearApp;
 use crate::worker::WorkerMsg;
@@ -20,6 +20,7 @@ impl FxClearApp {
         if self.updates_checking || self.upgrading {
             return;
         }
+        self.start_check_system_update();
         let Some(waker) = self.waker.clone() else { return };
         self.updates_checking = true;
         self.updates_gen += 1;
@@ -37,6 +38,39 @@ impl FxClearApp {
         });
     }
 
+    /// 独立刷新「系统与自带应用更新（softwareupdate）」与 App Store mas 状态（与 Brew 检查互不阻塞）
+    pub fn start_check_system_update(&mut self) {
+        if self.sys_update_checking {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else { return };
+        self.sys_update_checking = true;
+        self.sys_update_loaded = false;
+        self.sys_update_stage = "正在向 Apple 服务器查询 macOS 与 Safari 更新…".into();
+        self.sys_update_error.clear();
+        self.sys_update_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.sys_update_cancel);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(WorkerMsg::SystemUpdateStage("正在查询 Apple 软件更新目录（约 5~20 秒）…".into()));
+            waker.wake();
+            let result = fxcore::system_update::scan_softwareupdate_network(&cancel);
+            let history = fxcore::system_update::read_update_history();
+            let mas = fxcore::system_update::check_mas_outdated();
+            let mut app_store_count = 0usize;
+            if let Ok(entries) = std::fs::read_dir("/Applications") {
+                for e in entries.flatten() {
+                    if e.path().extension().map(|x| x == "app").unwrap_or(false)
+                        && e.path().join("Contents/_MASReceipt/receipt").is_file() {
+                        app_store_count += 1;
+                    }
+                }
+            }
+            let _ = tx.send(WorkerMsg::SystemUpdateLoaded { result, history, mas, app_store_count });
+            waker.wake();
+        });
+    }
+
     pub fn start_upgrade_selected(&mut self) {
         self.start_upgrade_ids(self.update_checked.clone());
     }
@@ -49,7 +83,7 @@ impl FxClearApp {
         let selected: Vec<_> = self
             .updates
             .iter()
-            .filter(|c| c.upgradable_via_brew() && ids.contains(&c.id))
+            .filter(|c| c.can_one_click() && ids.contains(&c.id))
             .cloned()
             .collect();
         if selected.is_empty() {
@@ -64,12 +98,6 @@ impl FxClearApp {
         let tx = self.tx.clone();
 
         std::thread::spawn(move || {
-            let Some(brew_exe) = fxcore::fsutil::find_executable("brew") else {
-                let _ = tx.send(WorkerMsg::UpgradeLog("未找到 brew，无法执行升级".into()));
-                let _ = tx.send(WorkerMsg::UpgradeAllDone { ok: 0, fail: selected.len() });
-                waker.wake();
-                return;
-            };
             let mut ok_cnt = 0usize;
             let mut fail_cnt = 0usize;
             let total = selected.len();
@@ -78,7 +106,7 @@ impl FxClearApp {
                     let _ = tx.send(WorkerMsg::UpgradeLog("用户取消了剩余批量升级任务".into()));
                     break;
                 }
-                let cmd = c.brew_token.as_deref().map(|tok| brew_upgrade_command(c.kind, &brew_exe, tok)).unwrap_or_default();
+                let cmd = c.one_click_command().unwrap_or_default();
                 let header = format!("==> [{}/{}] {} ({} → {}) : $ {}", i + 1, total, c.name, c.current_version, c.latest_version, cmd.join(" "));
                 let _ = tx.send(WorkerMsg::UpgradeLog(header));
                 waker.wake();
@@ -169,7 +197,7 @@ impl FxClearApp {
         self.vault_batches = fxcore::vault::list_vault_batches();
     }
 
-    pub fn start_port_refresh(&mut self, force: bool) {
+    pub fn start_port_refresh(&mut self, force: bool, manual: bool) {
         if self.ports_loading {
             return;
         }
@@ -205,7 +233,7 @@ impl FxClearApp {
                 }
             }
             let list = fxcore::port_mgr::list_ports_with_rates(listen_only, &rates);
-            let _ = tx.send(WorkerMsg::PortsLoadedWithRates(list, rates));
+            let _ = tx.send(WorkerMsg::PortsLoadedWithRates(list, rates, manual));
             waker.wake();
         });
     }
@@ -681,5 +709,175 @@ impl FxClearApp {
             let _ = tx.send(WorkerMsg::DequarantineDone { ok, msg });
             waker.wake();
         });
+    }
+}
+
+impl FxClearApp {
+    pub fn refresh_lan_ips_now(&mut self) {
+        self.lan_ips = fxcore::net_info::get_lan_ips();
+    }
+
+    pub fn start_public_ip_refresh(&mut self, force: bool) {
+        if self.public_ip_loading { return; }
+        let due = self.public_ip_fetched_at.map(|t| t.elapsed() >= std::time::Duration::from_secs(300)).unwrap_or(true);
+        if !force && !due && self.public_ip_info.is_some() { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.public_ip_loading = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let routes = fxcore::net_info::fetch_network_routes_info();
+            let _ = tx.send(WorkerMsg::NetRoutesLoaded(routes));
+            waker.wake();
+        });
+    }
+
+    pub fn start_port_protocol_probe(&mut self, force: bool) {
+        if self.port_protocol_probing || self.ports.is_empty() { return; }
+        // 只对本页前 80 个可见端口做真实协议探测（防止超大端口表耗时过长）
+        let mut items: Vec<(String, u16, String, String, String, String)> = Vec::new();
+        for b in self.ports.iter().take(80) {
+            if !force && self.port_protocols.get(&b.id).map(|p| !p.badge_label.contains("推断")).unwrap_or(false) {
+                continue; // 已实测确认的端口不重复探测
+            }
+            let pnames = b.processes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(",");
+            items.push((b.id.clone(), b.port, b.proto.clone(), b.state.clone(), b.addr.clone(), pnames));
+        }
+        if items.is_empty() { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.port_protocol_probing = true;
+        let lan_ip = self.lan_ips.iter().find(|l| l.is_primary).or_else(|| self.lan_ips.first()).map(|l| l.ip.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let pairs = fxcore::net_info::probe_ports_batch(items, lan_ip);
+            let map: std::collections::HashMap<String, fxcore::net_info::ProtocolAnalysis> = pairs.into_iter().collect();
+            let _ = tx.send(WorkerMsg::PortProtocolsDone(map));
+            waker.wake();
+        });
+    }
+}
+
+
+impl FxClearApp {
+    /// 启动常驻上传监测后台线程（只启动一次；暂停时线程只睡眠零 nettop 开销）
+    pub fn start_upload_worker(&mut self) {
+        if self.upload_worker_started { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.upload_worker_started = true;
+        self.upload_running_flag.store(true, Ordering::Relaxed);
+        self.upload_paused_flag.store(self.upload_paused, Ordering::Relaxed);
+        let running = Arc::clone(&self.upload_running_flag);
+        let paused = Arc::clone(&self.upload_paused_flag);
+        let reset = Arc::clone(&self.upload_reset_flag);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut tracker = fxcore::upload_monitor::UploadTracker::new();
+            loop {
+                if !running.load(Ordering::Relaxed) { break; }
+                if paused.load(Ordering::Relaxed) {
+                    tracker.reset_baseline_keep_stats();
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                }
+                if reset.swap(false, Ordering::Relaxed) {
+                    tracker.reset_session();
+                }
+                let snap = fxcore::upload_monitor::sample_live_upload(&mut tracker);
+                if tx.send(WorkerMsg::UploadTick(snap)).is_err() { break; }
+                waker.wake();
+                std::thread::sleep(std::time::Duration::from_millis(1400));
+            }
+        });
+    }
+
+    pub fn toggle_upload_paused(&mut self) {
+        self.upload_paused = !self.upload_paused;
+        self.upload_paused_flag.store(self.upload_paused, Ordering::Relaxed);
+    }
+
+    pub fn request_upload_session_reset(&mut self) {
+        self.upload_reset_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+
+impl FxClearApp {
+    pub fn start_brew_market_load(&mut self) {
+        if self.brew_market_loading { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.brew_market_loading = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let items = fxcore::brew_market::load_curated_packages();
+            let _ = tx.send(WorkerMsg::BrewMarketLoaded(items));
+            waker.wake();
+        });
+    }
+
+    pub fn start_brew_search(&mut self, query: &str) {
+        let q = query.trim().to_string();
+        if q.is_empty() || self.brew_search_loading { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.brew_search_loading = true;
+        self.brew_tab_idx = 3;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = fxcore::brew_market::search_brew_market(&q);
+            let _ = tx.send(WorkerMsg::BrewSearchFinished { query: q, result });
+            waker.wake();
+        });
+    }
+
+    pub fn refresh_brew_installed_badges(&mut self) {
+        if self.brew_dry_run { return; }
+        let (f_inst, c_inst) = fxcore::brew_market::installed_brew_sets();
+        let update = |it: &mut fxcore::brew_market::BrewItem| {
+            it.is_installed = match it.kind {
+                fxcore::brew_market::BrewKind::Formula => f_inst.contains(&it.token),
+                fxcore::brew_market::BrewKind::Cask => c_inst.contains(&it.token),
+            };
+        };
+        for it in &mut self.brew_market_items { update(it); }
+        for it in &mut self.brew_search_results { update(it); }
+    }
+
+    /// 执行 brew 安装或卸载（后台流式输出 + 可取消杀净进程组；brew_dry_run 仅供无头 UI 测试记录意图）
+    pub fn start_brew_action(&mut self, action: &str, kind: fxcore::brew_market::BrewKind, token: &str, title: &str) {
+        if self.brew_action_running { return; }
+        if !fxcore::brew_market::validate_brew_token(token) {
+            self.toasts.push((format!("包名不合法：{}", token), 2));
+            return;
+        }
+        if self.brew_dry_run {
+            self.brew_dry_run_actions.push((action.to_string(), kind, token.to_string()));
+            self.toasts.push((format!("（测试模式）已记录 {} {}", action, token), 0));
+            return;
+        }
+        let Some(waker) = self.waker.clone() else { return };
+        self.brew_action_running = true;
+        self.brew_action_label = format!("{} {}（{}）", if action == "install" { "正在安装" } else { "正在卸载" }, title, token);
+        self.brew_action_logs.clear();
+        self.brew_log_expanded = true;
+        self.brew_cancel_flag.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.brew_cancel_flag);
+        let tx = self.tx.clone();
+        let action_s = action.to_string();
+        let tok_s = token.to_string();
+        std::thread::spawn(move || {
+            let tx_l = tx.clone();
+            let w_l = waker.clone();
+            let res = fxcore::brew_market::run_brew_action_stream(&action_s, kind, &tok_s, cancel, move |line| {
+                let _ = tx_l.send(WorkerMsg::BrewActionLog(line));
+                w_l.wake();
+            });
+            match res {
+                Ok(msg) => { let _ = tx.send(WorkerMsg::BrewActionDone { summary: msg, is_err: false }); }
+                Err(msg) => { let _ = tx.send(WorkerMsg::BrewActionDone { summary: msg, is_err: true }); }
+            }
+            waker.wake();
+        });
+    }
+
+    pub fn cancel_brew_action(&mut self) {
+        self.brew_cancel_flag.store(true, Ordering::Relaxed);
     }
 }

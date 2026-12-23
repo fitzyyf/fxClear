@@ -87,7 +87,7 @@ fn draw_list_col(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             RowVM { target: a, bmp, title, sub, size_str, is_formula, selected }
         }).collect();
 
-        ui.column().w_fill().h_fill().bordered().rounded(6).children(|ui| {
+        ui.column().w_fill().h_fill().bordered().rounded_md().children(|ui| {
             ui.column().w_fill().bg_muted().h(28).children(|ui| {
                 ui.row().w_fill().h(28).px(10).items_center().children(|ui| {
                     ui.text("应用").text_sm().muted().w_fill();

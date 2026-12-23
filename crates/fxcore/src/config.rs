@@ -5,11 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::safety::home_dir;
 
-fn d_theme_mode() -> u8 { 2 }
+fn d_warm_animations() -> bool { true }
+fn d_theme_mode() -> u8 { 0 }
 fn d_accent() -> u32 { 0x0d9488 }
 fn d_spotlight() -> bool { true }
 fn d_docker_hours() -> u32 { 24 }
-fn d_theme_preset() -> String { "tundra".to_string() }
+fn d_theme_preset() -> String { "warm".to_string() }
 fn d_font_preset() -> String { "source_han".to_string() }
 fn d_font_scale() -> u32 { 100 }
 fn d_font_base_size() -> u32 { 13 }
@@ -48,13 +49,15 @@ pub struct AppConfig {
     pub sidebar_width: u32,
     #[serde(default = "d_apps_list_width")]
     pub apps_list_width: u32,
+    #[serde(default = "d_warm_animations")]
+    pub warm_animations: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme_mode: 2,
-            accent_hex: 0xA5B4FC,
+            theme_mode: 0,
+            accent_hex: 0xD97745,
             default_permanent: false,
             default_mode: 0,
             scan_use_spotlight: true,
@@ -68,17 +71,15 @@ impl Default for AppConfig {
             font_base_size: d_font_base_size(),
             sidebar_width: d_sidebar_width(),
             apps_list_width: d_apps_list_width(),
+            warm_animations: true,
         }
     }
 }
 
 impl AppConfig {
+    /// 切换主题预设时不再覆盖用户选择的「跟随系统 / 浅色 / 深色」外观模式
     pub fn appearance_sync(&mut self) {
-        self.theme_mode = match self.theme_preset.as_str() {
-            "tundra_light" => 1,
-            "tundra" => 2,
-            _ => self.theme_mode,
-        };
+        // theme_mode 始终保留用户的自主选择（0 跟随系统、1 浅色、2 深色）
     }
 }
 
@@ -110,6 +111,8 @@ mod tests {
     fn config_defaults_and_partial_json_fallback() {
         let cfg: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.accent_hex, 0x0d9488);
+        assert_eq!(cfg.theme_preset, "warm", "新默认主题应为温暖的晨光暖纸/暖炭炉火主题");
+        assert_eq!(cfg.theme_mode, 0, "默认外观模式应为跟随系统");
         assert!(!cfg.default_permanent);
         assert!(cfg.scan_use_spotlight);
         assert_eq!(cfg.docker_until_hours, 24);

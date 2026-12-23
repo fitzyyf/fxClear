@@ -37,7 +37,7 @@ fn draw_bar_panel(
 ) {
     let rows_snapshot = rows.to_vec();
     let panel_rows = rows.to_vec();
-    ui.column().w_fill().bordered().rounded(6).p(12).gap(6).children(|ui| {
+    ui.column().w_fill().bordered().rounded_md().p(12).gap(6).children(|ui| {
         ui.text(title).font_semibold().text_size(13);
         let canvas_rows = panel_rows.clone();
         let resp = ui.canvas(Sizing::FILL, 176).track_pointer().paint(move |p| {
@@ -152,7 +152,7 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         let shown: Vec<ProcessInfo> = filtered.into_iter().take(300).collect();
 
 
-        ui.column().w_fill().h_fill().bordered().rounded(6).children(|ui| {
+        ui.column().w_fill().h_fill().bordered().rounded_md().children(|ui| {
             ui.row().w_fill().bg_muted().h(28).px(8).gap(8).items_center().children(|ui| {
                 ui.text("进程").text_sm().muted().w_fill();
                 ui.text("PID").text_sm().muted().w(48);

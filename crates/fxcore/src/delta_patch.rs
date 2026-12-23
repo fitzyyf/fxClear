@@ -520,6 +520,22 @@ pub fn apply_delta_in_memory(
     Ok((header, new_gui, new_cli_bytes))
 }
 
+/// 更新 .app 的 Info.plist 中 CFBundleShortVersionString 与 CFBundleVersion（在统一 codesign 之前调用）
+pub fn update_app_bundle_version_strings(app_root: &Path, version: &str) -> Result<(), String> {
+    let plist = app_root.join("Contents/Info.plist");
+    if !plist.is_file() {
+        return Err(format!("找不到 App 的 Info.plist：{}", plist.display()));
+    }
+    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+        let p = plist.to_string_lossy().to_string();
+        let r = fsutil::run_process("/usr/bin/plutil", &["-replace", key, "-string", version, &p], 10);
+        if !r.ok() {
+            return Err(format!("更新 Info.plist {} 失败：{}", key, r.stderr.trim()));
+        }
+    }
+    Ok(())
+}
+
 /// 在磁盘上对指定文件执行增量升级安装（原子写入临时文件 → SHA 校验 → 替换 inode → ad-hoc 重签并验证 → 保留 .prev 旧版备份）
 pub fn apply_delta_to_files(
     package_bytes: &[u8],
@@ -555,13 +571,25 @@ pub fn apply_delta_to_files(
         return Err("写入磁盘后的新二进制校验不一致，已自动删除临时文件，原文件未受影响".into());
     }
 
-    // 3. 备份旧二进制 .prev 并原子替换 inode
-    let prev_bak = parent.join("fxClear.prev");
+    // 3. 备份旧二进制到 App 包外（不污染 App 包内签名封印资源清单），并原子替换 inode
+    let app_root_for_bak = locate_app_root(gui_target);
+    let prev_bak = if app_root_for_bak.is_some() {
+        let bdir = crate::safety::home_dir().join("Library/Application Support/fxClear/Backups");
+        let _ = std::fs::create_dir_all(&bdir);
+        bdir.join(format!("fxClear-{}.prev", header.from_version))
+    } else {
+        parent.join("fxClear.prev")
+    };
     let _ = std::fs::copy(gui_target, &prev_bak);
     std::fs::rename(&tmp_gui, gui_target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_gui);
         format!("原子替换主程序文件失败：{e}")
     })?;
+
+    // 3b. 同步更新 .app/Contents/Info.plist 的版本号（否则升级器下次读 Info.plist 还会误判旧版本重复升级！）
+    if let Some(ref ar) = app_root_for_bak {
+        update_app_bundle_version_strings(ar, &header.to_version)?;
+    }
 
     // 4. 原子替换 CLI（必须在 codesign 之前完成所有文件替换）：App 包内 Resources/fxclear 与外部 cli_target 一并更新
     if let Some(ref cli_bytes) = final_cli {
@@ -788,5 +816,35 @@ mod tests {
         assert_eq!(cli_out2.unwrap(), cli_new, "传入相同旧 CLI 基线时必须成功还原差分后的 CLI！");
         let _ = h;
         assert_eq!(h.cli_new_size, cli_new.len() as u64);
+    }
+}
+
+#[cfg(test)]
+mod info_plist_update_tests {
+    use super::*;
+
+    #[test]
+    fn update_app_bundle_version_strings_writes_both_keys() {
+        let dir = std::env::temp_dir().join(format!("fxc_plist_test_{}", std::process::id()));
+        let contents = dir.join("Test.app/Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        let plist = contents.join("Info.plist");
+        std::fs::write(&plist, r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleShortVersionString</key>
+    <string>0.4.4</string>
+    <key>CFBundleVersion</key>
+    <string>0.4.4</string>
+</dict>
+</plist>
+"#).unwrap();
+        update_app_bundle_version_strings(&dir.join("Test.app"), "0.5.0").unwrap();
+        let r1 = fsutil::run_process("/usr/bin/plutil", &["-extract", "CFBundleShortVersionString", "raw", &plist.to_string_lossy()], 5);
+        let r2 = fsutil::run_process("/usr/bin/plutil", &["-extract", "CFBundleVersion", "raw", &plist.to_string_lossy()], 5);
+        assert_eq!(r1.stdout.trim(), "0.5.0");
+        assert_eq!(r2.stdout.trim(), "0.5.0");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

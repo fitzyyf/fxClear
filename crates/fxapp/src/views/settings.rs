@@ -23,18 +23,20 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
     bay_container(ui, |ui| {
         // ===== 主题结构梁 =====
-        ui.column().w_fill().bordered().rounded(6).p(16).gap(12).children(|ui| {
+        ui.column().w_fill().bordered().rounded_md().p(16).gap(12).children(|ui| {
             ui.text("主题配色").font_bold().text_size(15);
 
             ui.row().w_fill().items_center().gap(12).children(|ui| {
                 ui.text("基础主题预设").text_sm().muted().w(150);
                 let mut t_idx = match app.config.theme_preset.as_str() {
-                    "tundra_light" => 1usize,
-                    "concrete" => 2,
+                    "warm" => 0usize,
+                    "tundra" => 1,
+                    "tundra_light" => 2,
+                    "concrete" => 3,
                     _ => 0,
                 };
-                ui.tabs(&mut t_idx, &[(0usize, "深岩蓝灰"), (1, "浅岩灰"), (2, "石墨黑")]);
-                let new_p = ["tundra", "tundra_light", "concrete"][t_idx];
+                ui.tabs(&mut t_idx, &[(0usize, "暖光"), (1, "深岩蓝灰"), (2, "浅岩灰"), (3, "石墨黑")]);
+                let new_p = ["warm", "tundra", "tundra_light", "concrete"][t_idx];
                 if new_p != app.config.theme_preset {
                     app.config.theme_preset = new_p.to_string();
                     app.config.appearance_sync();
@@ -90,7 +92,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
 
         // ===== 字体排版梁 =====
-        ui.column().w_fill().bordered().rounded(6).p(16).gap(12).children(|ui| {
+        ui.column().w_fill().bordered().rounded_md().p(16).gap(12).children(|ui| {
             ui.text("字体排版").font_bold().text_size(15);
 
             // 延迟加载系统字体列表（仅在进入字体设置时后台扫描一次）
@@ -202,16 +204,35 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 }
             });
 
-            ui.column().w_fill().bg_muted().rounded(6).p(12).gap(4).children(|ui| {
+            ui.column().w_fill().bg_muted().rounded_md().p(12).gap(4).children(|ui| {
                 ui.text("字体实时预览：Mac 深度卸载与开发清理 · 历史大文件清理 49.0 MB · 版本 v0.2.0").text_sm().w_fill();
-                ui.text("A b c X Y Z 0 1 2 3 —— 钢筋混凝土结构 · 荷载传递 · Blob 对象树").text_sm().mono().muted().w_fill();
+                ui.text("晨光落在干净的桌面上，把杂乱收好，心情也亮堂堂的。").text_sm().muted().w_fill();
             });
         });
 
-        // ===== 版本与增量升级卡 =====
-        ui.column().w_fill().bordered().rounded(6).p(16).gap(10).children(|ui| {
+        // ===== 温馨动效开关卡 =====
+        ui.column().w_fill().bordered().rounded_md().p(16).gap(8).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
-                ui.text("版本与增量升级").font_bold().text_size(15);
+                ui.column().w_fill().gap(3).children(|ui| {
+                    ui.text("温馨动效").font_bold().text_size(15);
+                    ui.text("开启后，清理完成会有暖光祝福横幅、数字柔和滚动与侧栏呼吸灯；关闭则完全安静省电").text_sm().muted().w_fill();
+                });
+                let mut w_on = app.config.warm_animations;
+                ui.switch(&mut w_on, "");
+                if w_on != app.config.warm_animations {
+                    app.config.warm_animations = w_on;
+                    if !w_on {
+                        app.celebration = None;
+                    }
+                    app.save_cfg();
+                }
+            });
+        });
+
+        // ===== 升级卡 =====
+        ui.column().w_fill().bordered().rounded_md().p(16).gap(10).children(|ui| {
+            ui.row().w_fill().justify_between().items_center().children(|ui| {
+                ui.text("升级").font_bold().text_size(15);
                 ui.text(format!("当前版本：v{}", fxcore::self_update::CURRENT_VERSION)).font_semibold().text_sm().mono();
             });
 
@@ -227,13 +248,13 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
             if let Some(rel) = app.update_info.clone() {
                 if rel.is_newer_than_current() {
-                    ui.column().w_fill().bg_muted().rounded(6).p(10).gap(6).children(|ui| {
+                    ui.column().w_fill().bg_muted().rounded_md().p(10).gap(6).children(|ui| {
                         ui.text(format!("新版本 {} 可用 · 发布于 {}", rel.tag_name, rel.published_at.chars().take(10).collect::<String>())).font_semibold().text_sm();
                         let notes: String = rel.body.chars().take(360).collect();
                         if !notes.trim().is_empty() {
                             ui.text(notes).text_sm().muted().line_clamp(5).w_fill();
                         }
-                        ui.text("唯一升级渠道：下载增量补丁包（只拉取二进制差异，不用 Cargo 编译，不用下载全量安装包）").text_sm().font_medium().w_fill();
+                        ui.text("只下载新旧版本变化的部分，打补丁快速完成更新，无需本机编译。").text_sm().font_medium().w_fill();
                         let has_delta = rel.find_delta_asset_for().is_some();
                         if let Some(da) = rel.find_delta_asset_for() {
                             ui.text(format!("增量包：{} · 约 {:.1} KB", da.name, da.size as f64 / 1024.0)).text_sm().muted().mono();
@@ -250,7 +271,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
 
             if app.update_running || !app.update_logs.is_empty() {
-                ui.column().w_fill().bg_muted().rounded(6).p(8).gap(4).children(|ui| {
+                ui.column().w_fill().bg_muted().rounded_md().p(8).gap(4).children(|ui| {
                     if app.update_running {
                         ui.row().gap(6).items_center().children(|ui| {
                             ui.spinner();
@@ -273,7 +294,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
 
         // ===== 默认清理模式与其他配置 =====
-        ui.column().w_fill().bordered().rounded(6).p(16).gap(12).children(|ui| {
+        ui.column().w_fill().bordered().rounded_md().p(16).gap(12).children(|ui| {
             ui.text("默认行为与权限").font_bold().text_size(15);
             ui.row().w_fill().items_center().gap(12).children(|ui| {
                 ui.text("默认处理模式").text_sm().muted().w(150);

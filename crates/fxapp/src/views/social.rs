@@ -146,7 +146,7 @@ pub fn render_social_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
             ui.column().w_fill().gap(4).children(|ui| {
                 ui.text(format!("{}（可清理缓存与文件 {} 项）", ag_name, group.len())).font_bold().text_size(14);
-                ui.column().w_fill().bordered().rounded(6).children(|ui| {
+                ui.column().w_fill().bordered().rounded_md().children(|ui| {
                     for (idx, it) in group.iter().enumerate() {
                         draw_social_row(app, ui, it, idx + 1 < group.len());
                     }
@@ -173,7 +173,7 @@ pub fn render_social_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
         // 底部状态提示条（例如整组入保险箱后的说明）
         if !app.social_status_msg.is_empty() {
-            ui.column().w_fill().bordered().rounded(6).p(10).children(|ui| {
+            ui.column().w_fill().bordered().rounded_md().p(10).children(|ui| {
                 ui.text(&app.social_status_msg).text_sm().selectable().w_fill();
             });
         }
@@ -244,7 +244,7 @@ fn draw_app_official_entry_card(app: &mut FxClearApp, ui: &mut Ui<'_>, prof: &fx
     let mut open_official = false;
     let mut quit_app = false;
 
-    ui.row().w_fill().bg_muted().rounded(6).px(10).py(8).gap(8).items_center().children(|ui| {
+    ui.row().w_fill().bg_muted().rounded_md().px(10).py(8).gap(8).items_center().children(|ui| {
         ui.column().w_fill().gap(3).children(|ui| {
             ui.row().gap(6).items_center().children(|ui| {
                 ui.text(format!("{} 官方存储管理", &app_name)).text_sm().font_semibold();
@@ -341,7 +341,7 @@ fn draw_chatdb_card(app: &mut FxClearApp, ui: &mut Ui<'_>, d: &SocialItem) {
     let db_id = d.id.clone();
     let dpath = d.path.clone();
 
-    ui.column().w_fill().bordered().rounded(6).p(10).gap(6).children(|ui| {
+    ui.column().w_fill().bordered().rounded_md().p(10).gap(6).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.badge("文字聊天受保护").primary();
             ui.text(&d.title).text_sm().font_semibold().w_fill().truncate();
@@ -404,7 +404,7 @@ fn draw_reset_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>, app_id: &str, _dirs:
     ui.dialog("fxclear_social_db_reset").title(format!("确认整组重置{}本机聊天文字数据库？", prof.app_name)).children(|ui| {
         ui.column().w_fill().gap(10).children(|ui| {
             ui.text("这意味着清空这台电脑上的全部本机聊天文字记录（不会删除对方手机上的记录，也不会删除微信/企微服务器漫游期内保留的内容）。").text_sm().w_fill();
-            ui.column().w_fill().bg_muted().rounded(6).p(8).gap(4).children(|ui| {
+            ui.column().w_fill().bg_muted().rounded_md().p(8).gap(4).children(|ui| {
                 ui.text("安全保障机制：").text_sm().font_semibold();
                 ui.text("1. 绝不拆散单个文件：整个数据库目录连同所有 .db、.db-wal、.db-shm 文件一起原子移动，数据库内部配对 100% 完整。").text_sm().w_fill();
                 ui.text("2. 100% 放进保险箱（绝不直接永久删除）：清理后下次打开软件会重新建空白库；只要你没清空保险箱，随时去「清理记录 → 时光机保险箱」点「一键全部放回原处」就能完整恢复所有聊天文字！").text_sm().w_fill();

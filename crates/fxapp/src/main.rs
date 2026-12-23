@@ -5,6 +5,7 @@ mod jobs;
 mod state;
 mod theme;
 mod views;
+mod warmth;
 mod worker;
 #[cfg(test)]
 mod ui_smoke_tests;
@@ -31,12 +32,14 @@ fn main() -> Result<(), cpui::Error> {
                     "history" | "vault" => 6,
                     "settings" => 7,
                     "ports" => 8,
+                    "upload" => 14,
+                    "market" | "brew-market" => 15,
                     "git" => 9,
                     "agents" => 10,
                     "launch" => 11,
                     "privacy" => 12,
                     "social" => 13,
-                    n => n.parse::<usize>().unwrap_or(0).min(13),
+                    n => n.parse::<usize>().unwrap_or(0).min(15),
                 };
                 i += 1;
             }
@@ -62,12 +65,13 @@ fn main() -> Result<(), cpui::Error> {
     let (light, dark) = theme::build_theme_pair(&cfg);
     let appearance = match cfg.theme_mode {
         1 => cpui::Appearance::Light,
-        _ => cpui::Appearance::Dark,
+        2 => cpui::Appearance::Dark,
+        _ => cpui::Appearance::System,
     };
 
     let options = Options::new("澄净 — Mac 深度清理工具")
-        .size(1260, 800)
-        .min_size(1020, 660)
+        .size(1380, 880)
+        .min_size(1080, 700)
         .centered()
         .locale(cpui::Locale::zh_cn())
         .appearance(appearance)

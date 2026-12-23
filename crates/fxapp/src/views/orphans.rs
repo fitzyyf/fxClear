@@ -201,7 +201,7 @@ pub fn render_orphans_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                                 let p_reveal = it.path.clone();
                                 let mut do_peek = false;
                                 let mut do_reveal = false;
-                                ui.column().w_fill().bg_muted().rounded(6).p(8).gap(3).children(|ui| {
+                                ui.column().w_fill().bg_muted().rounded_md().p(8).gap(3).children(|ui| {
                                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                                         ui.checkbox(&mut c, "");
                                         ui.text(&it.name).font_medium().text_sm().w_fill().truncate();
