@@ -715,8 +715,16 @@ mod tests {
             let _ = done_tx.send(r);
         });
 
-        // 等假脚本把孙进程拉起来
-        std::thread::sleep(Duration::from_millis(450));
+        // 轮询等待假脚本确实输出日志且孙进程已启动（最多 8 秒），绝不依赖固定 sleep 猜机器负载
+        let log_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let has_log = logs.lock().map(|g| g.iter().any(|l| l.contains("Downloading fake package"))).unwrap_or(false);
+            let pg = fsutil::run_process("/usr/bin/pgrep", &["-f", &format!("{}_c1", marker)], 2);
+            let has_child = pg.status == 0 && !pg.stdout.trim().is_empty();
+            if has_log && has_child { break; }
+            assert!(Instant::now() < log_deadline, "8 秒内假 brew 脚本仍未输出日志并启动子进程");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         cancel.store(true, Ordering::Relaxed);
 
         let res = done_rx.recv_timeout(Duration::from_secs(3)).expect("取消后 3 秒内必须返回，不得挂起！");

@@ -294,3 +294,28 @@ stateDiagram-v2
 ---
 
 ⚠️ **使用提示**：删除操作不可逆（除非使用默认的「保险箱暂存」模式）。清理个人数据、Git 重写历史或修改系统开关前，请仔细核对勾选项与提示说明。
+
+
+## 开发者一键发布脚本
+
+本项目提供一键构建、增量打包与发布脚本 [`Scripts/release.sh`](Scripts/release.sh)：
+
+```bash
+# 一键发布指定版本（升版本号 → 全量测试 → Release 编译打包 → 生成 .cxdelta 增量包
+# → 老客户端打补丁字节一致性演练 → 推送 main/tag → 创建 GitHub Release → 安装本机）
+./Scripts/release.sh 0.5.1 "版本标题或更新摘要"
+
+# 版本号末位自动 +1（如 0.5.0 → 0.5.1），基线自动取线上最新 Release
+./Scripts/release.sh --bump-patch "修复若干细节"
+
+# 全流程预演：测试编译与打补丁字节一致性都真实执行，但不 push、不发 Release、不改 /Applications
+./Scripts/release.sh 0.5.1 --dry-run
+
+# 网络中断后续传上传（跳过编译与测试，复用现有 dist 与 release 产物）
+./Scripts/release.sh 0.5.1 --publish-only
+```
+
+脚本内置的安全机制：
+- **唯一升级渠道 `.cxdelta`**：自动从 GitHub 拉取上一版官方 zip 作为基线，生成 GUI 增量 + 内嵌完整 CLI 的一体化增量包；升级后自动同步 `Info.plist` 版本号、将旧版备份放到 App 包外，并在启动时幂等自举兼容旧客户端。
+- **发布前字节级对账**：发布前在隔离 `HOME` 的沙盒里真实执行打补丁与重签，校验生成的主程序与 CLI 的 SHA-256 与全新 Release 包完全一致，不一致拒绝发布。
+- **网络韧性**：git push / 资产下载直连超时会自动切换系统代理；若 HTTPS push 仍被阻断，自动创建一次性 SSH deploy key 经 `ssh.github.com:443` 推送并在完成后立即销毁。
