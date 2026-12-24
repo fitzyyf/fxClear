@@ -33,3 +33,6 @@ pub mod tcc_cleaner;
 pub mod system_update;
 pub mod updater;
 pub mod vault;
+pub mod thread_analyzer;
+pub mod zombie_projects;
+pub mod dedup_cleaner;

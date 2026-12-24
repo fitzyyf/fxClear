@@ -236,6 +236,11 @@ fn run_admin_move_batch(pairs: &[(String, String)], report: &mut crate::models::
 /// 彻底清空指定保险箱批次（不可恢复，进废纸篓则失败率高故直接删保险箱内文件）
 pub fn purge_vault_batch(batch_id: &str) -> crate::models::RemovalReport {
     let mut report = crate::models::RemovalReport::default();
+    if batch_id.is_empty() || batch_id.contains('/') || batch_id.contains("..") || batch_id == "." {
+        report.failures.push("非法批次编号已拦截".into());
+        report.failed_count = 1;
+        return report;
+    }
     let root = vault_root().join(batch_id);
     let std = lexical_standardize(&root.to_string_lossy()).to_string_lossy().into_owned();
     if !std.starts_with(&format!("{}/", vault_root().to_string_lossy())) {
@@ -371,4 +376,98 @@ pub fn store_into_batch(
 pub fn is_vault_eligible(path: &str) -> bool {
     let g = SafetyGuard::system_default();
     !g.is_path_protected(path)
+}
+
+
+/// 纯函数：从保险箱批次列表中筛出「距今已超过 days 天」且确有剩余文件的批次（days == 0 表示不限制时间）
+pub fn filter_expired_batches(batches: &[VaultBatch], now_ts: i64, days: u32) -> Vec<VaultBatch> {
+    batches.iter().filter(|b| {
+        if b.exists_count() == 0 { return false; }
+        if days == 0 { return true; }
+        let cutoff = (days as i64).saturating_mul(86400);
+        now_ts - b.timestamp >= cutoff
+    }).cloned().collect()
+}
+
+/// 后台清理超过指定天数的保险箱批次：逐批调用安全受路径校验的 purge_vault_batch
+pub fn purge_vault_batches_by_age(days: u32, cancel: &std::sync::atomic::AtomicBool) -> crate::models::RemovalReport {
+    let now = crate::fsutil::now_timestamp();
+    let batches = list_vault_batches();
+    let targets = filter_expired_batches(&batches, now, days);
+    let mut total = crate::models::RemovalReport { requested_count: targets.len(), ..Default::default() };
+    if days == 0 {
+        // 未开启自动清理（days=0）时不执行，防误调用清空全部！
+        total.failures.push("未指定有效过期天数（days=0 为保护关闭值），未清理任何批次".into());
+        total.failed_count = targets.len().max(1);
+        total.requested_count = targets.len();
+        return total;
+    }
+    for b in &targets {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+        let r = purge_vault_batch(&b.id);
+        total.deleted_count += r.deleted_count;
+        total.failed_count += r.failed_count;
+        total.freed_bytes = total.freed_bytes.saturating_add(r.freed_bytes);
+        total.failures.extend(r.failures);
+    }
+    total
+}
+
+#[cfg(test)]
+mod vault_expire_tests {
+    use super::*;
+
+    fn mk_batch(id: &str, days_old: i64) -> VaultBatch {
+        let now = crate::fsutil::now_timestamp();
+        VaultBatch {
+            id: id.into(),
+            timestamp: now - days_old * 86400,
+            date_text: "".into(),
+            title: "测试批次".into(),
+            entries: vec![VaultEntry { original_path: "/tmp/orig".into(), vault_path: "/tmp/nonexist_vault_test".into(), size_bytes: 1024 }],
+        }
+    }
+
+    #[test]
+    fn expired_filter_selects_old_batches_and_days_zero_never_deletes() {
+        // 注意 exists_count 检查真实磁盘路径，因此构造真实临时目录里的占位文件验证存在性
+        let root = vault_root();
+        let ts = crate::fsutil::now_timestamp();
+        let b1_dir = root.join(format!("test-expire-old-{}", ts));
+        let b2_dir = root.join(format!("test-expire-fresh-{}", ts));
+        std::fs::create_dir_all(&b1_dir).unwrap();
+        std::fs::create_dir_all(&b2_dir).unwrap();
+        let f1 = b1_dir.join("a.bin");
+        let f2 = b2_dir.join("b.bin");
+        std::fs::write(&f1, b"123").unwrap();
+        std::fs::write(&f2, b"456").unwrap();
+
+        let now = crate::fsutil::now_timestamp();
+        let mut b_old = mk_batch(&b1_dir.file_name().unwrap().to_string_lossy(), 45);
+        b_old.timestamp = now - 45 * 86400;
+        b_old.entries[0].vault_path = f1.to_string_lossy().into_owned();
+        let mut b_new = mk_batch(&b2_dir.file_name().unwrap().to_string_lossy(), 3);
+        b_new.timestamp = now - 3 * 86400;
+        b_new.entries[0].vault_path = f2.to_string_lossy().into_owned();
+
+        let list = vec![b_old.clone(), b_new.clone()];
+        let expired_30 = filter_expired_batches(&list, now, 30);
+        assert_eq!(expired_30.len(), 1);
+        assert_eq!(expired_30[0].id, b_old.id);
+
+        // days == 0 过滤函数返回全部（方便 UI 预览「全部释放」），但执行函数在 days == 0 时必须拒绝执行以保护数据！
+        assert_eq!(filter_expired_batches(&list, now, 0).len(), 2);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let r0 = purge_vault_batches_by_age(0, &cancel);
+        assert_eq!(r0.deleted_count, 0, "days=0 调用执行函数绝不允许删除任何保险箱文件");
+        assert!(std::path::Path::new(&f1).exists());
+        assert!(std::path::Path::new(&f2).exists());
+
+        // 非法 batch_id 注入必须被拦截
+        let bad = purge_vault_batch("../escape");
+        assert_eq!(bad.deleted_count, 0);
+
+        let _ = std::fs::remove_dir_all(&b1_dir);
+        let _ = std::fs::remove_dir_all(&b2_dir);
+    }
 }

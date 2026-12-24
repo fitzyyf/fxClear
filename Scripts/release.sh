@@ -50,9 +50,15 @@ while [[ $# -gt 0 ]]; do
     --publish-only) PUBLISH_ONLY=1; shift ;;
     --no-install) NO_INSTALL=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
+    --title) TITLE="${2:-}"; shift 2 ;;
     -*) echo "未知参数: $1" >&2; usage ;;
     *)
-      if [[ -z "${NEW_VER}" ]]; then NEW_VER="$1"; else TITLE="${TITLE:+${TITLE} }$1"; fi
+      # 仅 X.Y.Z 形式的位置参数视为版本号，其余拼入标题（避免 --bump-minor "中文标题" 把标题误当版本号）
+      if [[ "$1" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ -z "${NEW_VER}" ]]; then
+        NEW_VER="${1#v}"
+      else
+        TITLE="${TITLE:+${TITLE} }$1"
+      fi
       shift ;;
   esac
 done
@@ -481,12 +487,14 @@ if [[ "${NO_INSTALL}" == "0" ]]; then
   chmod +x "${HOME}/.local/bin/.fxclear.new.$$"
   mv -f "${HOME}/.local/bin/.fxclear.new.$$" "${HOME}/.local/bin/fxclear"
   ok "本机正式版已安装：$(plutil -extract CFBundleShortVersionString raw /Applications/澄净.app/Contents/Info.plist) / $(${HOME}/.local/bin/fxclear --version)"
+  # 自动拉起新版本正式版 App 给用户立即使用
+  open -a "/Applications/澄净.app" || true
 else
   log "7/8 按参数跳过本机安装（--no-install）"
 fi
 
 log "提交 Git commit 与标签 ${TAG_NAME}"
-git add -A -- Cargo.toml Cargo.lock README.md crates/ Scripts/ release/NOTES-*.md .gitignore 2>/dev/null || git add Cargo.toml Cargo.lock crates/ Scripts/
+git add -A -- Cargo.toml Cargo.lock README.md AGENTS.md crates/ Scripts/ release/NOTES-*.md .gitignore 2>/dev/null || git add Cargo.toml Cargo.lock crates/ Scripts/
 if ! git diff --cached --quiet; then
   git commit -m "chore(release): ${TAG_NAME} ${TITLE}" || git commit --no-gpg-sign -m "chore(release): ${TAG_NAME} ${TITLE}"
 fi

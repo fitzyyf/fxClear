@@ -77,7 +77,11 @@ where
     let mut admin_tasks: Vec<AdminTask> = Vec::new();
     let mut vault_queue: Vec<(String, String)> = Vec::new();
     let vault_ts = crate::fsutil::now_timestamp();
-    let vault_batch_id = format!("batch-{}-{}", vault_ts, std::process::id());
+    static BATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    // 加入纳秒与进程内单调序号：确保同一秒内连续执行多次清理也各自生成独立批次，不互相覆盖 title/时间戳
+    let vault_batch_id = format!("batch-{}-{}-{:09}{:03}", vault_ts, std::process::id(), nanos, seq % 1000);
     let total = items.len();
 
     // 2. 逐项处理（用户态先执行）
@@ -525,5 +529,47 @@ mod tests {
     fn brew_freed_parser_works() {
         assert_eq!(parse_brew_freed_bytes("==> This operation has freed approximately 12.5MB of disk space."), 13_107_200);
         assert_eq!(parse_brew_freed_bytes("no message"), 0);
+    }
+}
+
+#[cfg(test)]
+mod batch_uniqueness_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn two_consecutive_removals_in_same_second_create_independent_vault_batches() {
+        // 使用文件锁保护 HOME 修改（与其他改 HOME 测试一致）
+        let lock_file = std::fs::File::create("/tmp/fxc-test-exclusive-home.lock").unwrap();
+        unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock_file), libc::LOCK_EX); }
+        let orig_home = std::env::var("HOME").unwrap_or_default();
+        let sand = std::env::temp_dir().join(format!("fxc_batch_uniq_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sand);
+        std::fs::create_dir_all(&sand).unwrap();
+        unsafe { std::env::set_var("HOME", &sand); }
+
+        let f1 = sand.join("a_cache_file.txt");
+        let f2 = sand.join("b_cache_file.txt");
+        std::fs::write(&f1, b"111").unwrap();
+        std::fs::write(&f2, b"222").unwrap();
+
+        let mk = |p: &std::path::Path| vec![PlannedItem { label: "t".into(), action: RemovalAction::Path(p.to_string_lossy().into_owned()), size_bytes: 3 }];
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _r1 = execute_removal(&mk(&f1), RemovalMode::Vault, None, cancel.clone(), |_, _, _| {});
+        let _r2 = execute_removal(&mk(&f2), RemovalMode::Vault, None, cancel, |_, _, _| {});
+
+        let batches = crate::vault::list_vault_batches();
+        assert_eq!(batches.len(), 2, "同秒连续两次清理必须产生 2 个独立保险箱批次，实际 {}: {:?}", batches.len(), batches.iter().map(|b| &b.id).collect::<Vec<_>>());
+        assert_ne!(batches[0].id, batches[1].id);
+        // 每个批次各自只有自己的 1 个 entry，不会混账
+        assert!(batches.iter().all(|b| b.entries.len() == 1));
+        let mut all_orig: Vec<&String> = batches.iter().flat_map(|b| b.entries.iter().map(|e| &e.original_path)).collect();
+        all_orig.sort();
+        assert_eq!(all_orig, vec![&f1.to_string_lossy().into_owned(), &f2.to_string_lossy().into_owned()]);
+
+        unsafe { std::env::set_var("HOME", orig_home); }
+        unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock_file), libc::LOCK_UN); }
+        let _ = std::fs::remove_dir_all(&sand);
+        let _ = std::io::stdout().write_all(b"");
     }
 }

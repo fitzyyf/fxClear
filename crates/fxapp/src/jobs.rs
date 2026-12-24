@@ -881,3 +881,198 @@ impl FxClearApp {
         self.brew_cancel_flag.store(true, Ordering::Relaxed);
     }
 }
+
+
+impl FxClearApp {
+    pub fn start_zombie_scan(&mut self) {
+        if self.zombie_loading { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.zombie_loading = true;
+        self.zombie_stage = "正在扫描项目目录（同时检测正在占用的进程）…".into();
+        self.zombie_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel = Arc::clone(&self.zombie_cancel);
+        let tx = self.tx.clone();
+
+        // 解析自定义扫描根或默认项目根
+        let custom_roots: Vec<std::path::PathBuf> = self.zombie_roots_input.split(|c: char| c == ',' || c == '\n' || c == ';')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        let roots = if custom_roots.is_empty() {
+            fxcore::zombie_projects::default_project_roots()
+        } else {
+            custom_roots
+        };
+        std::thread::spawn(move || {
+            let tx_p = tx.clone();
+            let w_p = waker.clone();
+            let res = fxcore::zombie_projects::scan_zombie_builds(&roots, 30, 5, &cancel, move |s| {
+                let _ = tx_p.send(WorkerMsg::ZombieScanStage(s.to_string()));
+                w_p.wake();
+            });
+            let _ = tx.send(WorkerMsg::ZombieScanDone(res));
+            waker.wake();
+        });
+    }
+
+    pub fn start_dup_scan(&mut self) {
+        if self.dup_loading { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.dup_loading = true;
+        self.dup_stage = "正在准备重复文件扫描…".into();
+        self.dup_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel = Arc::clone(&self.dup_cancel);
+        let tx = self.tx.clone();
+
+        let custom_dirs: Vec<std::path::PathBuf> = self.dup_dirs_input.split(|c: char| c == ',' || c == '\n' || c == ';')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        let roots = if custom_dirs.is_empty() {
+            fxcore::dedup_cleaner::default_scan_dirs()
+        } else {
+            custom_dirs
+        };
+        let min_size: u64 = match self.dup_min_size_idx {
+            1 => 10 * 1024 * 1024,
+            2 => 50 * 1024 * 1024,
+            3 => 100 * 1024,
+            _ => 1024 * 1024,
+        };
+        let policy = fxcore::dedup_cleaner::KeepPolicy::from_index(self.dup_keep_idx);
+        std::thread::spawn(move || {
+            let tx_p = tx.clone();
+            let w_p = waker.clone();
+            let groups = fxcore::dedup_cleaner::scan_duplicates(&roots, min_size, policy, cancel, move |s| {
+                let _ = tx_p.send(WorkerMsg::DupScanStage(s.to_string()));
+                w_p.wake();
+            });
+            let _ = tx.send(WorkerMsg::DupScanDone(groups));
+            waker.wake();
+        });
+    }
+
+    /// 后台释放超过 days 天的保险箱批次（手动触发需先弹确认，days==0 需显式 allow_all）
+    pub fn run_purge_vault_older_than(&mut self, days: u32, batch_ids: Vec<String>, is_auto: bool) {
+        if self.vault_task_running { return; }
+        let Some(waker) = self.waker.clone() else { return };
+        self.vault_task_running = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut rep = fxcore::models::RemovalReport { requested_count: batch_ids.len(), ..Default::default() };
+            for bid in &batch_ids {
+                let r = fxcore::vault::purge_vault_batch(bid);
+                rep.deleted_count += r.deleted_count;
+                rep.failed_count += r.failed_count;
+                rep.freed_bytes = rep.freed_bytes.saturating_add(r.freed_bytes);
+                rep.failures.extend(r.failures);
+            }
+            if is_auto {
+                let _ = tx.send(WorkerMsg::VaultAutoPurged(rep));
+            } else {
+                let msg = if rep.freed_bytes > 0 {
+                    format!("保险箱自清完成：已彻底释放 {}（清理 {} 个超期批次）", fxcore::models::format_bytes(rep.freed_bytes), rep.deleted_count)
+                } else {
+                    "保险箱自清：未删除文件（可能已被清理）".into()
+                };
+                let _ = tx.send(WorkerMsg::VaultTaskDone {
+                    label: format!("保险箱自清释放超期批次（{} 天前）", days),
+                    mode: fxcore::models::RemovalMode::Permanent,
+                    toast_msg: msg,
+                    report: rep,
+                });
+            }
+            waker.wake();
+        });
+    }
+
+    /// 应用启动后至多尝试执行一次「保险箱自动过期清理」（仅当用户在偏好里主动设置了 >0 天且确有超期批次时才执行）
+    pub fn maybe_run_auto_purge_vault(&mut self) {
+        if self.vault_auto_purge_checked { return; }
+        self.vault_auto_purge_checked = true;
+        let days = self.config.vault_auto_purge_days;
+        if days == 0 { return; }
+        let now = fxcore::fsutil::now_timestamp();
+        let expired: Vec<String> = fxcore::vault::filter_expired_batches(&self.vault_batches, now, days)
+            .into_iter().map(|b| b.id).collect();
+        if expired.is_empty() { return; }
+        self.run_purge_vault_older_than(days, expired, true);
+    }
+}
+
+
+impl FxClearApp {
+    pub fn select_thread_target(&mut self, pid: i32, name: String) {
+        if self.thread_target_pid == Some(pid) { return; }
+        self.thread_target_pid = Some(pid);
+        self.thread_target_name = name;
+        self.thread_live_gen = self.thread_live_gen.wrapping_add(1);
+        self.thread_stacks_gen = self.thread_stacks_gen.wrapping_add(1);
+        self.thread_diag_gen = self.thread_diag_gen.wrapping_add(1);
+        self.thread_diag_loading = false;
+        self.thread_stacks_loading = false;
+        self.thread_live_list.clear();
+        self.thread_stacks.clear();
+        self.thread_stacks_at = None;
+        self.thread_diag = None;
+        self.thread_selected_tid = None;
+        self.thread_live_err.clear();
+        self.thread_last_live_at = None;
+    }
+
+    pub fn start_thread_live_refresh(&mut self) {
+        if self.thread_live_loading { return; }
+        let Some(pid) = self.thread_target_pid else { return };
+        let Some(waker) = self.waker.clone() else { return };
+        self.thread_live_loading = true;
+        self.thread_last_live_at = Some(std::time::Instant::now());
+        self.thread_live_gen = self.thread_live_gen.wrapping_add(1);
+        let job_gen = self.thread_live_gen;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            // proc_pidinfo 微秒级调用（N 个线程 N 次 syscall），<2ms 即完成
+            let list = fxcore::thread_analyzer::fetch_threads_proc_info(pid, None);
+            let _ = tx.send(WorkerMsg::ThreadsLiveLoaded { job_gen, pid, list });
+            waker.wake();
+        });
+    }
+
+    /// 抓一次调用栈快照（不做多轮停滞比对），更新所有线程的栈供点击查看
+    pub fn start_thread_stack_snapshot(&mut self) {
+        if self.thread_stacks_loading || self.thread_diag_loading { return; }
+        let Some(pid) = self.thread_target_pid else { return };
+        let Some(waker) = self.waker.clone() else { return };
+        self.thread_stacks_loading = true;
+        self.thread_stacks_gen = self.thread_stacks_gen.wrapping_add(1);
+        let job_gen = self.thread_stacks_gen;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = fxcore::thread_analyzer::capture_sample(pid, 15).map(|cap| cap.threads);
+            let _ = tx.send(WorkerMsg::ThreadStacksLoaded { job_gen, pid, result });
+            waker.wake();
+        });
+    }
+
+    pub fn start_thread_deadlock_scan(&mut self, window_ms: u64) {
+        if self.thread_diag_loading { return; }
+        let Some(pid) = self.thread_target_pid else { return };
+        let Some(waker) = self.waker.clone() else { return };
+        self.thread_diag_loading = true;
+        self.thread_diag_stage = "准备开始死锁侦探扫描…".into();
+        self.thread_diag_gen = self.thread_diag_gen.wrapping_add(1);
+        let job_gen = self.thread_diag_gen;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let tx_s = tx.clone();
+            let w_s = waker.clone();
+            let result = fxcore::thread_analyzer::run_deadlock_scan(pid, window_ms, move |s| {
+                let _ = tx_s.send(WorkerMsg::ThreadDiagStage { job_gen, stage: s.to_string() });
+                w_s.wake();
+            });
+            let _ = tx.send(WorkerMsg::ThreadDiagDone { job_gen, result });
+            waker.wake();
+        });
+    }
+}

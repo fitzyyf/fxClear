@@ -3,7 +3,7 @@ use cpui::{IconName, Ui};
 use fxcore::models::{format_bytes, RemovalMode};
 
 use crate::state::FxClearApp;
-use crate::views::{agents, apps, dev, docker, git_repo, history, launch_sys, orphans, ports, processes, settings, social, updates, upload, brew_market};
+use crate::views::{agents, apps, brew_market, dedup, dev, docker, git_repo, history, launch_sys, orphans, ports, processes, settings, social, updates, upload, zombie};
 use crate::theme;
 
 impl FxClearApp {
@@ -33,6 +33,8 @@ impl FxClearApp {
                         }
                         ui.sidebar_item(&mut self.page, 15usize, "软件市场").icon(IconName::ShoppingBag);
                         ui.sidebar_item(&mut self.page, 2usize, "开发清理").icon(IconName::Hammer);
+                        ui.sidebar_item(&mut self.page, 16usize, "闲置工程").icon(IconName::Folder);
+                        ui.sidebar_item(&mut self.page, 17usize, "重复文件").icon(IconName::Layers);
                         ui.sidebar_item(&mut self.page, 10usize, "助手缓存").icon(IconName::Terminal);
                         ui.sidebar_item(&mut self.page, 13usize, "社交缓存").icon(IconName::MessageSquare);
 
@@ -262,6 +264,7 @@ impl FxClearApp {
 
 impl cpui::App for FxClearApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.maybe_run_auto_purge_vault();
         static SELF_HEAL_ONCE: std::sync::Once = std::sync::Once::new();
         SELF_HEAL_ONCE.call_once(|| {
             std::thread::spawn(|| {
@@ -396,6 +399,8 @@ impl cpui::App for FxClearApp {
                     8 => ports::render_ports_page(self, ui),
                     14 => upload::render_upload_page(self, ui),
                     15 => brew_market::render_brew_market_page(self, ui),
+                    16 => zombie::render_zombie_page(self, ui),
+                    17 => dedup::render_dedup_page(self, ui),
                     5 => orphans::render_orphans_page(self, ui),
                     6 => history::render_history_page(self, ui),
                     _ => settings::render_settings_page(self, ui),

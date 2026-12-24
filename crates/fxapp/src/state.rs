@@ -283,6 +283,52 @@ pub struct FxClearApp {
     pub upload_paused_flag: Arc<AtomicBool>,
     pub upload_reset_flag: Arc<AtomicBool>,
     pub upload_tick_count: u64,
+    pub zombie_items: Vec<fxcore::zombie_projects::ZombieBuildDir>,
+    pub zombie_checked: HashSet<String>,
+    pub zombie_loading: bool,
+    pub zombie_started: bool,
+    pub zombie_stage: String,
+    pub zombie_search: String,
+    pub zombie_min_idle_days: u32, // 30/60/90/180 默认 60
+    pub zombie_only_recommended: bool,
+    pub zombie_roots_input: String, // 自定义扫描目录（逗号分隔），空则自动检测常见项目根目录
+    pub zombie_mode_idx: usize,
+    pub zombie_cancel: Arc<AtomicBool>,
+    pub dup_groups: Vec<fxcore::dedup_cleaner::DuplicateGroup>,
+    pub dup_checked: HashSet<String>, // 勾选的待清理副本文件绝对路径（每组的保留原件绝不放入）
+    pub dup_loading: bool,
+    pub dup_started: bool,
+    pub dup_stage: String,
+    pub dup_search: String,
+    pub dup_min_size_idx: usize, // 0: 1MB, 1: 10MB, 2: 50MB, 3: 100KB
+    pub dup_keep_idx: usize,      // 0: 原版命名优先 1: 最新优先 2: 最早优先
+    pub dup_keep_policy_applied: usize,
+    pub dup_dirs_input: String,   // 自定义扫描目录（多行或逗号分隔）
+    pub dup_mode_idx: usize,      // 默认 0=保险箱暂存（安全可还原）
+    pub dup_cancel: Arc<AtomicBool>,
+    pub vault_purge_days_idx: usize, // 0: 7天 1: 30天 2: 90天 3: 180天
+    pub vault_confirm_purge_ids: Option<Vec<String>>, // 批量释放超期批次确认（存批次ID列表快照）
+    pub vault_auto_purge_checked: bool,
+    pub proc_view_tab: usize,             // 进程页视图切换：0=资源占用 1=线程与死锁
+    pub thread_target_pid: Option<i32>,
+    pub thread_target_name: String,
+    pub thread_live_list: Vec<fxcore::thread_analyzer::ThreadInfo>,
+    pub thread_live_loading: bool,
+    pub thread_live_auto: bool,
+    pub thread_live_gen: u64,
+    pub thread_stacks_gen: u64,
+    pub thread_diag_gen: u64,
+    pub thread_last_live_at: Option<std::time::Instant>,
+    pub thread_live_err: String,
+    pub thread_search: String,
+    pub thread_only_active: bool,
+    pub thread_stacks: std::collections::HashMap<u64, fxcore::thread_analyzer::SampledThread>,
+    pub thread_stacks_at: Option<std::time::Instant>,
+    pub thread_stacks_loading: bool,
+    pub thread_diag_loading: bool,
+    pub thread_diag_stage: String,
+    pub thread_diag: Option<fxcore::thread_analyzer::DeadlockDiagnosis>,
+    pub thread_selected_tid: Option<u64>,
     pub brew_market_items: Vec<fxcore::brew_market::BrewItem>,
     pub brew_search_results: Vec<fxcore::brew_market::BrewItem>,
     pub brew_market_loaded: bool,
@@ -576,6 +622,52 @@ impl FxClearApp {
             upload_paused_flag: Arc::new(AtomicBool::new(false)),
             upload_reset_flag: Arc::new(AtomicBool::new(false)),
             upload_tick_count: 0,
+            zombie_items: Vec::new(),
+            zombie_checked: HashSet::new(),
+            zombie_loading: false,
+            zombie_started: false,
+            zombie_stage: String::new(),
+            zombie_search: String::new(),
+            zombie_min_idle_days: 60,
+            zombie_only_recommended: false,
+            zombie_roots_input: String::new(),
+            zombie_mode_idx: 0,
+            zombie_cancel: Arc::new(AtomicBool::new(false)),
+            dup_groups: Vec::new(),
+            dup_checked: HashSet::new(),
+            dup_loading: false,
+            dup_started: false,
+            dup_stage: String::new(),
+            dup_search: String::new(),
+            dup_min_size_idx: 0,
+            dup_keep_idx: 0,
+            dup_keep_policy_applied: 0,
+            dup_dirs_input: String::new(),
+            dup_mode_idx: 0,
+            dup_cancel: Arc::new(AtomicBool::new(false)),
+            vault_purge_days_idx: 1,
+            vault_confirm_purge_ids: None,
+            vault_auto_purge_checked: false,
+            proc_view_tab: 0,
+            thread_target_pid: None,
+            thread_target_name: String::new(),
+            thread_live_list: Vec::new(),
+            thread_live_loading: false,
+            thread_live_auto: true,
+            thread_live_gen: 0,
+            thread_stacks_gen: 0,
+            thread_diag_gen: 0,
+            thread_last_live_at: None,
+            thread_live_err: String::new(),
+            thread_search: String::new(),
+            thread_only_active: false,
+            thread_stacks: std::collections::HashMap::new(),
+            thread_stacks_at: None,
+            thread_stacks_loading: false,
+            thread_diag_loading: false,
+            thread_diag_stage: String::new(),
+            thread_diag: None,
+            thread_selected_tid: None,
             brew_market_items: Vec::new(),
             brew_search_results: Vec::new(),
             brew_market_loaded: false,
@@ -1349,6 +1441,91 @@ impl FxClearApp {
                     }
                 }
             }
+            WorkerMsg::ThreadsLiveLoaded { job_gen, pid, list } => {
+                if job_gen == self.thread_live_gen && self.thread_target_pid == Some(pid) {
+                    self.thread_live_list = list;
+                    self.thread_live_loading = false;
+                    self.thread_live_err.clear();
+                }
+            }
+            WorkerMsg::ThreadStacksLoaded { job_gen, pid, result } => {
+                if job_gen == self.thread_stacks_gen && self.thread_target_pid == Some(pid) {
+                    self.thread_stacks_loading = false;
+                    match result {
+                        Ok(stacks) => {
+                            self.thread_stacks = stacks.into_iter().map(|s| (s.tid, s)).collect();
+                            self.thread_stacks_at = Some(std::time::Instant::now());
+                            self.thread_live_err.clear();
+                        }
+                        Err(e) => {
+                            self.thread_live_err = e;
+                        }
+                    }
+                }
+            }
+            WorkerMsg::ThreadDiagStage { job_gen, stage } => {
+                if job_gen == self.thread_diag_gen { self.thread_diag_stage = stage; }
+            }
+            WorkerMsg::ThreadDiagDone { job_gen, result } => {
+                if job_gen == self.thread_diag_gen {
+                    self.thread_diag_loading = false;
+                    match result {
+                        Ok(diag) => {
+                            // 把最新一轮抓栈同步进快照供点击查看
+                            let last_tid_pick = diag.ring_tids.first().copied().or_else(|| diag.rows.iter().find(|r| r.is_lock_stalled).map(|r| r.tid)).or_else(|| diag.rows.first().map(|r| r.tid));
+                            self.thread_stacks = diag.rows.iter().map(|r| (r.tid, fxcore::thread_analyzer::SampledThread {
+                                tid: r.tid, label: r.name.clone(), queue_label: r.queue_label.clone(), frames: r.frames.clone(),
+                            })).collect();
+                            self.thread_stacks_at = Some(std::time::Instant::now());
+                            self.thread_selected_tid = last_tid_pick;
+                            self.toasts.push((if diag.verdict == fxcore::thread_analyzer::DeadlockVerdict::NoDeadlock {
+                                "死锁侦探扫描完成：未发现死锁".to_string()
+                            } else {
+                                format!("死锁侦探：{}", diag.verdict.label())
+                            }, if diag.verdict == fxcore::thread_analyzer::DeadlockVerdict::NoDeadlock { 0 } else { 1 }));
+                            self.thread_diag = Some(diag);
+                        }
+                        Err(e) => {
+                            self.thread_live_err = e.clone();
+                            self.toasts.push((format!("线程分析未完成：{}", e), 2));
+                        }
+                    }
+                }
+            }
+            WorkerMsg::ZombieScanStage(s) => {
+                self.zombie_stage = s;
+            }
+            WorkerMsg::ZombieScanDone(res) => {
+                self.zombie_loading = false;
+                self.zombie_started = true;
+                let old_checked = self.zombie_checked.clone();
+                self.zombie_checked = res.items.iter()
+                    .filter(|i| !i.protected_busy && (i.default_selected || old_checked.contains(&i.id)))
+                    .map(|i| i.id.clone())
+                    .collect();
+                self.zombie_items = res.items;
+                self.zombie_stage = format!("扫描完成：共 {} 个构建目录", self.zombie_items.len());
+            }
+            WorkerMsg::DupScanStage(s) => {
+                self.dup_stage = s;
+            }
+            WorkerMsg::DupScanDone(groups) => {
+                self.dup_loading = false;
+                self.dup_started = true;
+                self.dup_checked = fxcore::dedup_cleaner::default_selected_dup_paths(&groups);
+                self.dup_groups = groups;
+                self.dup_keep_policy_applied = self.dup_keep_idx;
+                let reclaim: u64 = self.dup_groups.iter().map(|g| g.reclaimable_bytes()).sum();
+                self.dup_stage = format!("共 {} 组重复，预计可省 {}", self.dup_groups.len(), fxcore::models::format_bytes(reclaim));
+            }
+            WorkerMsg::VaultAutoPurged(rep) => {
+                self.vault_task_running = false;
+                self.refresh_vault_batches();
+                self.history = load_history();
+                if rep.freed_bytes > 0 {
+                    self.toasts.push((format!("保险箱自动过期清理：已释放 {}（可在记录中查看）", fxcore::models::format_bytes(rep.freed_bytes)), 0));
+                }
+            }
             WorkerMsg::UploadTick(snap) => {
                 if !self.upload_paused {
                     self.upload_snapshot = Some(snap);
@@ -1498,6 +1675,20 @@ impl FxClearApp {
                     ExecKind::CleanDocker => {
                         self.docker_img_checked.clear();
                         self.start_docker_refresh();
+                    }
+                    ExecKind::CleanZombie => {
+                        self.zombie_items.retain(|it| fxcore::models::path_exists(&it.build_path));
+                        self.zombie_checked.retain(|id| fxcore::models::path_exists(id));
+                    }
+                    ExecKind::CleanDedup => {
+                        for g in &mut self.dup_groups {
+                            g.files.retain(|f| fxcore::models::path_exists(&f.path));
+                        }
+                        self.dup_groups.retain(|g| g.files.len() >= 2);
+                        for g in &mut self.dup_groups {
+                            if g.keep_index >= g.files.len() { g.keep_index = g.files.len() - 1; }
+                        }
+                        self.dup_checked.retain(|p| fxcore::models::path_exists(p));
                     }
                     ExecKind::CleanOrphans => {
                         self.orphan_items.retain(|it| {

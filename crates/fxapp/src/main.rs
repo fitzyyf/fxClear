@@ -34,12 +34,14 @@ fn main() -> Result<(), cpui::Error> {
                     "ports" => 8,
                     "upload" => 14,
                     "market" | "brew-market" => 15,
+                    "zombie" | "idle" => 16,
+                    "dedup" | "dup" => 17,
                     "git" => 9,
                     "agents" => 10,
                     "launch" => 11,
                     "privacy" => 12,
                     "social" => 13,
-                    n => n.parse::<usize>().unwrap_or(0).min(15),
+                    n => n.parse::<usize>().unwrap_or(0).min(17),
                 };
                 i += 1;
             }

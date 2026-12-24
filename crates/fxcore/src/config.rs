@@ -51,6 +51,9 @@ pub struct AppConfig {
     pub apps_list_width: u32,
     #[serde(default = "d_warm_animations")]
     pub warm_animations: bool,
+    /// 保险箱自动过期清理天数：0 = 不自动清理（默认），否则 30/90/180 天自动彻底释放过期批次
+    #[serde(default)]
+    pub vault_auto_purge_days: u32,
 }
 
 impl Default for AppConfig {
@@ -72,6 +75,7 @@ impl Default for AppConfig {
             sidebar_width: d_sidebar_width(),
             apps_list_width: d_apps_list_width(),
             warm_animations: true,
+            vault_auto_purge_days: 0,
         }
     }
 }

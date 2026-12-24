@@ -16,3 +16,6 @@ pub mod shell;
 pub mod updates;
 pub mod upload;
 pub mod brew_market;
+pub mod zombie;
+pub mod threads;
+pub mod dedup;

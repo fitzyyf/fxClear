@@ -86,7 +86,11 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
     ui.column().w_fill().h_fill().px(20).py(14).gap(10).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.text("进程占用与后台管理").font_bold().text_size(18);
+            ui.row().gap(16).items_center().children(|ui| {
+                ui.text("进程查看").font_bold().text_size(21);
+                ui.tabs(&mut app.proc_view_tab, &[(0usize, "资源占用"), (1, "线程与死锁")]);
+            });
+            if app.proc_view_tab == 0 {
             ui.row().gap(10).items_center().children(|ui| {
                 let before = app.proc_auto;
                 ui.switch(&mut app.proc_auto, "自动刷新（3 秒）");
@@ -98,7 +102,37 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     app.start_proc_refresh();
                 }
             });
+            }
+            if app.proc_view_tab == 1 {
+                ui.text("线程透视与死锁侦探 · 实时抓取与锁停滞分析").text_sm().muted();
+            }
         });
+
+        if app.proc_view_tab == 1 {
+            ui.column().w_fill().h_fill().children(|ui| {
+                crate::views::threads::render_threads_analysis(app, ui);
+            });
+            // 若从线程页点击了「结束这个卡死进程」，复用本页根级强杀确认弹窗
+            if app.confirm_kill.is_some() && !ui.is_dialog_open("fxclear_kill_proc") {
+                ui.open_dialog("fxclear_kill_proc");
+            }
+            if let Some((pid, _, name)) = app.confirm_kill.clone() {
+                if ui.alert_dialog("fxclear_kill_proc", format!("强制结束进程 {name}？"))
+                    .description(format!("将向 PID {pid} 发送 SIGKILL 立即终止进程，未保存的数据可能丢失。确认继续？"))
+                    .cancel("取消")
+                    .confirm("强制结束")
+                    .danger()
+                    .confirmed()
+                {
+                    app.exec_signal_process(pid, true);
+                    app.confirm_kill = None;
+                }
+            }
+            if ui.dialog_dismissed("fxclear_kill_proc") {
+                app.confirm_kill = None;
+            }
+            return;
+        }
 
         // ===== 1. 顶部双排行条形图（CPU 与 内存） =====
         let ram_total = total_ram_bytes();
@@ -158,7 +192,7 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 ui.text("PID").text_sm().muted().w(48);
                 ui.text("CPU").text_sm().muted().w(112);
                 ui.text("内存").text_sm().muted().w(132);
-                ui.text("操作").text_sm().muted().w(180);
+                ui.text("操作").text_sm().muted().w(260);
             });
             let bc = ui.theme().border;
             ui.row().w_fill().h(1).bg(bc).children(|_| {});
@@ -166,12 +200,14 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             let mut term_pid: Option<i32> = None;
             let mut kill_target: Option<(i32, String)> = None;
             let mut jump_bundle: Option<String> = None;
+            let mut jump_threads_pid: Option<(i32, String)> = None;
 
             ui.scroll().w_fill().h_fill().children(|ui| {
                 for p in &shown {
                     let mut do_term = false;
                     let mut do_kill = false;
                     let mut do_jump = false;
+                    let mut do_threads = false;
                     let cpu_frac = (p.cpu_percent / max_cpu as f32).clamp(0.0, 1.0);
                     let mem_frac = ((p.mem_bytes as f32) / max_mem).clamp(0.0, 1.0);
                     let cpu_txt = format!("{:.1}%", p.cpu_percent);
@@ -212,7 +248,8 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                                 });
                                 ui.text(mem_txt).text_sm().mono().muted();
                             });
-                            ui.row().w(180).gap(4).items_center().children(|ui| {
+                            ui.row().w(260).gap(4).items_center().children(|ui| {
+                                if ui.button("线程").small().outline().tooltip("查看该进程的线程实时状态、调用栈并检测死锁").clicked() { do_threads = true; }
                                 if protected {
                                     ui.text("系统保护").text_sm().muted().tooltip(&prot_reason);
                                 } else {
@@ -225,6 +262,7 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     });
                     hairline(ui);
 
+                    if do_threads { jump_threads_pid = Some((pid, name.clone())); }
                     if do_term { term_pid = Some(pid); }
                     if do_kill { kill_target = Some((pid, name.clone())); }
                     if do_jump { if let Some(b) = &bundle_opt { jump_bundle = Some(b.clone()); } }
@@ -239,6 +277,11 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
             if let Some(b) = jump_bundle {
                 app.open_app_uninstall_by_path(&b);
+            }
+            if let Some((pid, name)) = jump_threads_pid {
+                app.select_thread_target(pid, name);
+                app.proc_view_tab = 1;
+                app.start_thread_live_refresh();
             }
         });
     });

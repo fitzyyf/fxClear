@@ -232,7 +232,7 @@ fn all_pages_render_and_safe_buttons_click_without_panic() {
             ("应用卸载", 0usize), ("应用更新", 1), ("开发清理", 2), ("助手缓存", 10),
             ("仓库瘦身", 9), ("容器清理", 3), ("进程查看", 4), ("端口查看", 8),
             ("启动管理", 11), ("权限开关", 12), ("孤儿残留", 5), ("社交缓存", 13),
-            ("上传监控", 14), ("软件市场", 15), ("清理记录", 6), ("偏好设置", 7),
+            ("上传监控", 14), ("软件市场", 15), ("闲置工程", 16), ("重复文件", 17), ("清理记录", 6), ("偏好设置", 7),
         ];
         for (label, expected_page) in nav_items {
             let ok = h.click_label(&mut app, label);
@@ -612,7 +612,7 @@ fn sweep_all_safe_buttons_across_all_pages_no_panic() {
             "仅可一键升级 (Brew)", "全部应用更新渠道", "保险箱暂存", "移废纸篓", "彻底删除",
         ];
 
-        for page_num in 0..=13usize {
+        for page_num in 0..=17usize {
             app.page = page_num;
             app.exec_running = false;
             // 锁定后台自动扫描开关避免真实后台请求干扰纯 UI 测试
@@ -625,6 +625,10 @@ fn sweep_all_safe_buttons_across_all_pages_no_panic() {
             app.social_started = true;
             app.toggles_loading = false;
             app.updates_loaded = true;
+            app.zombie_started = true;
+            app.dup_started = true;
+            app.brew_market_loaded = true;
+            app.brew_market_loading = true;
             h.step(&mut app, 2);
 
             let tree = h.ctx.accessibility();
@@ -1495,7 +1499,7 @@ fn brew_market_separate_page_install_uninstall_confirm_and_4char_menus_verified(
         let expected_4char_menus = [
             "应用卸载", "应用更新", "软件市场", "开发清理", "助手缓存", "社交缓存",
             "仓库瘦身", "容器清理", "进程查看", "端口查看", "上传监控", "启动管理",
-            "权限开关", "孤儿残留", "清理记录", "偏好设置",
+            "权限开关", "孤儿残留", "清理记录", "偏好设置", "闲置工程", "重复文件",
         ];
         for m in expected_4char_menus {
             assert_eq!(m.chars().count(), 4, "菜单 '{}' 不是 4 个字！", m);
@@ -1682,4 +1686,578 @@ fn export_market_and_sysupdate_previews_with_real_data() {
     h2.step(&mut app2, 6);
     save_ppm("/tmp/preview-updates-dark.ppm", &h2.target.snapshot());
     println!("LIVE MARKET & UPDATE PREVIEW PPM SAVED");
+}
+
+#[test]
+fn zombie_dedup_and_vault_self_clean_full_pipeline_on_real_files() {
+    // 保险箱与删除操作涉及真实目录搬移，必须全程在带排他文件锁的沙盒 HOME 中执行
+    with_sandbox_home(|| {
+        use fxcore::vault::{list_vault_batches, vault_root};
+
+        // 准备真实测试文件目录（位于沙盒 HOME 内）
+        let home = std::env::var("HOME").unwrap();
+        let base = std::path::PathBuf::from(&home).join("test-workspace");
+        let old_web = base.join("proj_root/old-web");
+        let active_rust = base.join("proj_root/active-rust");
+        std::fs::create_dir_all(old_web.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(active_rust.join("target/debug")).unwrap();
+        std::fs::write(old_web.join("package.json"), "{\"name\":\"old-web\"}").unwrap();
+        std::fs::write(old_web.join("src.js"), "console.log('hi')").unwrap();
+        std::fs::write(old_web.join("node_modules/pkg/index.js"), "module.exports = 1;\n".repeat(200)).unwrap();
+        std::fs::write(active_rust.join("Cargo.toml"), "[package]\nname='x'\nversion='0.1.0'\n").unwrap();
+        std::fs::write(active_rust.join("src.rs"), "fn main() {}").unwrap();
+        std::fs::write(active_rust.join("target/debug/app.o"), vec![3u8; 4096]).unwrap();
+
+        // 把 old-web 的时间戳拨回 220 天前，active-rust 保持最新
+        let now = fxcore::fsutil::now_timestamp() - 220 * 86400;
+        let times = [
+            libc::timespec { tv_sec: now as libc::time_t, tv_nsec: 0 },
+            libc::timespec { tv_sec: now as libc::time_t, tv_nsec: 0 },
+        ];
+        for p in [&old_web, &old_web.join("package.json"), &old_web.join("src.js"), &old_web.join("node_modules"), &old_web.join("node_modules/pkg"), &old_web.join("node_modules/pkg/index.js")] {
+            let cs = std::ffi::CString::new(p.to_string_lossy().as_bytes()).unwrap();
+            unsafe { libc::utimensat(libc::AT_FDCWD, cs.as_ptr(), times.as_ptr(), 0); }
+        }
+
+        // 准备重复文件目录（两份内容完全一致 120KB，一份内容不同）
+        let dup_dir = base.join("dup-files");
+        std::fs::create_dir_all(&dup_dir).unwrap();
+        let content_a: Vec<u8> = (0..120_000).map(|i| (i % 251) as u8).collect();
+        let mut content_b = content_a.clone();
+        content_b[60_000] = 255; // 保证中间不同且与 content_a 不同（若 60000%251 恰为 255 概率极低，下面断言前确保）
+        if content_b == content_a { content_b[60_000] = 254; }
+        std::fs::write(dup_dir.join("项目资料包.zip"), &content_a).unwrap();
+        std::fs::write(dup_dir.join("项目资料包(1).zip"), &content_a).unwrap();
+        std::fs::write(dup_dir.join("内容不同的同名压缩包(2).zip"), &content_b).unwrap();
+
+        let mut app = FxClearApp::new_with_args(16, None);
+        app.updates_loaded = true;
+        app.zombie_roots_input = base.join("proj_root").to_string_lossy().to_string();
+        app.zombie_min_idle_days = 60;
+        app.zombie_only_recommended = false;
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 3);
+        assert!(app.zombie_loading || app.zombie_started, "进入闲置工程页应自动发起后台扫描");
+
+        // 等待真实后台扫描线程完成
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.zombie_loading && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            h.step(&mut app, 3);
+        }
+        assert!(!app.zombie_loading, "闲置工程扫描必须在 20 秒内完成");
+
+        let nm_path = old_web.join("node_modules").to_string_lossy().to_string();
+        let tgt_path = active_rust.join("target").to_string_lossy().to_string();
+        assert!(app.zombie_items.iter().any(|i| i.id == nm_path), "必须扫出 220 天前的 node_modules");
+        assert!(app.zombie_items.iter().any(|i| i.id == tgt_path), "活跃工程 target 也应列出展示");
+        assert!(app.zombie_checked.contains(&nm_path), "220 天未动的构建目录应被推荐勾选");
+        assert!(!app.zombie_checked.contains(&tgt_path), "今天刚动的 target 绝不能被默认勾选");
+
+        // 点击清理所选 -> 弹全局确认框 -> 先取消验证文件原封不动
+        assert!(h.click_label(&mut app, "清理所选"), "闲置工程清理所选按钮应可点击");
+        assert!(app.pending_exec.is_some(), "点击后应生成待执行计划并弹确认框");
+        h.step(&mut app, 3);
+        assert!(h.click_label_exact(&mut app, "取消"), "确认弹窗「取消」按钮必须可点击");
+        assert!(app.pending_exec.is_none());
+        assert!(std::path::Path::new(&nm_path).exists(), "取消清理后 node_modules 绝不能被删！");
+
+        // 再次点清理并确认执行（默认保险箱模式）-> 等待执行结束验证文件搬进保险箱
+        assert!(h.click_label(&mut app, "清理所选"));
+        h.step(&mut app, 3);
+        assert!(h.click_label_exact(&mut app, "确认执行"), "确认执行按钮必须可点击");
+        let d2 = Instant::now() + Duration::from_secs(20);
+        while app.exec_running && Instant::now() < d2 {
+            std::thread::sleep(Duration::from_millis(100));
+            h.step(&mut app, 3);
+        }
+        assert!(!app.exec_running, "闲置工程保险箱搬移必须在 20 秒内结束");
+        assert!(!std::path::Path::new(&nm_path).exists(), "执行后 node_modules 应已被搬入保险箱");
+        assert!(std::path::Path::new(&tgt_path).exists(), "活跃工程 target 必须原封不动保留！");
+        assert!(!app.vault_batches.is_empty(), "保险箱中应出现该批次");
+
+        // ===== 测试重复文件页真实扫描与清理 =====
+        app.page = 17;
+        app.dup_dirs_input = dup_dir.to_string_lossy().to_string();
+        app.dup_min_size_idx = 3; // ≥100KB
+        app.dup_mode_idx = 0;     // 保险箱暂存
+        app.dup_started = false;
+        app.dup_loading = false;
+        app.start_dup_scan();
+        let d3 = Instant::now() + Duration::from_secs(20);
+        while app.dup_loading && Instant::now() < d3 {
+            std::thread::sleep(Duration::from_millis(100));
+            h.step(&mut app, 3);
+        }
+        assert!(!app.dup_loading, "重复文件扫描必须完成");
+        h.step(&mut app, 3);
+        assert_eq!(app.dup_groups.len(), 1, "沙盒内恰好只有 1 组内容完全相同文件，实际 {:?}", app.dup_groups.iter().map(|g| &g.files).collect::<Vec<_>>());
+        let orig_p = dup_dir.join("项目资料包.zip").to_string_lossy().to_string();
+        let copy_p = dup_dir.join("项目资料包(1).zip").to_string_lossy().to_string();
+        assert_eq!(app.dup_checked.len(), 1);
+        assert!(app.dup_checked.contains(&copy_p) && !app.dup_checked.contains(&orig_p), "默认应只勾选 (1) 副本而保留原版");
+
+        assert!(h.click_label(&mut app, "清理所选副本"), "清理所选副本按钮应可点击");
+        h.step(&mut app, 3);
+        assert!(h.click_label_exact(&mut app, "确认执行"), "重复文件确认执行按钮必须可点击");
+        let d4 = Instant::now() + Duration::from_secs(20);
+        while app.exec_running && Instant::now() < d4 {
+            std::thread::sleep(Duration::from_millis(100));
+            h.step(&mut app, 3);
+        }
+        assert!(!app.exec_running);
+        assert!(std::path::Path::new(&orig_p).exists(), "原版资料包.zip 必须依然完好保留");
+        assert!(!std::path::Path::new(&copy_p).exists(), "副本已被移入保险箱");
+        assert_eq!(std::fs::read(&orig_p).unwrap(), content_a, "保留原件字节内容必须一字未变");
+
+        // ===== 测试「清理记录」页的保险箱自清（按超期天数彻底释放） =====
+        // 把刚才生成的若干保险箱批次中挑一个把 manifest 时间拨到 60 天前，其他保持今天
+        let batches = list_vault_batches();
+        assert!(batches.len() >= 2, "目前保险箱中应有来自闲置工程和重复文件的至少 2 个批次");
+        let oldest_target = batches.last().unwrap().clone();
+        let fresh_keep = batches.first().unwrap().clone();
+
+        let m_path = vault_root().join(&oldest_target.id).join("manifest.json");
+        let mut m_batch = oldest_target.clone();
+        m_batch.timestamp = fxcore::fsutil::now_timestamp() - 60 * 86400;
+        std::fs::write(&m_path, serde_json::to_string_pretty(&m_batch).unwrap()).unwrap();
+        app.refresh_vault_batches();
+
+        app.page = 6; // 清理记录
+        app.vault_purge_days_idx = 1; // 超过 30 天
+        h.step(&mut app, 5);
+        assert!(h.find_text_or_label("保险箱自清", false), "清理记录页必须显示保险箱自清卡");
+
+        // 先验证「自动过期释放」开关持久化
+        assert!(h.click_label(&mut app, "满 30 天自动"), "自动过期开关标签可点击");
+        assert_eq!(app.config.vault_auto_purge_days, 30, "选择满 30 天自动后 config 应立即更新");
+        assert!(h.click_label(&mut app, "关闭自动"), "关闭自动按钮可点击");
+        assert_eq!(app.config.vault_auto_purge_days, 0);
+
+        // 点击彻底释放超期项 -> 确认弹窗取消 -> 超期批次文件还在！
+        assert!(h.click_label(&mut app, "彻底释放超期项 (1)"), "应显示恰好 1 个超 30 天批次可释放");
+        h.step(&mut app, 3);
+        assert!(app.vault_confirm_purge_ids.is_some(), "点击后应进入待确认弹窗");
+        assert!(h.click_label_exact(&mut app, "取消"), "自清确认弹窗取消按钮必须可点");
+        assert!(app.vault_confirm_purge_ids.is_none());
+        let old_vault_file = m_batch.entries[0].vault_path.clone();
+        assert!(std::path::Path::new(&old_vault_file).exists(), "取消自清后超期批次内文件绝不能被删！");
+
+        // 再次触发 -> 点「永久释放」-> 超期批次彻底消失，而新批次完好无损
+        assert!(h.click_label(&mut app, "彻底释放超期项 (1)"));
+        h.step(&mut app, 3);
+        assert!(h.click_label_exact(&mut app, "永久释放"), "自清弹窗「永久释放」按钮必须可点击");
+        let d5 = Instant::now() + Duration::from_secs(20);
+        while app.vault_task_running && Instant::now() < d5 {
+            std::thread::sleep(Duration::from_millis(100));
+            h.step(&mut app, 3);
+        }
+        assert!(!app.vault_task_running, "自清任务必须结束");
+        assert!(!std::path::Path::new(&old_vault_file).exists(), "确认永久释放后超期批次文件必须真正从磁盘删除！");
+        for e in &fresh_keep.entries {
+            assert!(std::path::Path::new(&e.vault_path).exists(), "未过期批次的文件绝不能被自清误删！");
+        }
+
+        // 最后验证保险箱还原功能与前面清理联动闭环（把未过期批次里的副本文件还原回原来位置）
+        let restored = fxcore::vault::restore_vault_batch(&fresh_keep.id);
+        assert_eq!(restored.failed_count, 0, "还原未过期批次必须全部成功: {:?}", restored.failures);
+        // 检查它原本对应的那个源文件已经回到磁盘原处
+        let any_restored_path = fresh_keep.entries[0].original_path.clone();
+        assert!(std::path::Path::new(&any_restored_path).exists(), "还原后文件必须精确回到原路径 {}", any_restored_path);
+
+        println!("ZOMBIE + DEDUP + VAULT SELF-CLEAN + RESTORE END-TO-END PIPELINE VERIFIED!");
+    });
+}
+
+#[test]
+fn export_zombie_dedup_vaultselfclean_previews() {
+    if std::env::var("FXC_EXPORT_ZD_PREVIEW").ok().as_deref() != Some("1") {
+        return;
+    }
+    // 1) 闲置工程页（暖炭深色）
+    let mut h = HeadlessUi::new();
+    let mut app = FxClearApp::new_with_args(16, None);
+    app.updates_loaded = true;
+    app.config.theme_preset = "warm".into();
+    app.config.use_custom_accent = false;
+    app.config.theme_mode = 2;
+    app.zombie_started = true; app.zombie_loading = false;
+    let mkz = |name: &str, kind: fxcore::zombie_projects::BuildKind, mb: u64, idle: u64, busy: bool, bp: &str, pr: &str| fxcore::zombie_projects::ZombieBuildDir {
+        id: bp.into(), kind, build_path: bp.into(), project_root: pr.into(), project_name: name.into(),
+        size_bytes: mb*1024*1024, last_modified_unix: fxcore::fsutil::now_timestamp() - (idle as i64)*86400, idle_days: idle,
+        has_git_repo: true, protected_busy: busy, busy_reason: if busy { "该项目正在被当前终端/IDE/构建进程使用，已自动保护".into() } else { String::new() },
+        default_selected: !busy && idle >= 60,
+    };
+    app.zombie_items = vec![
+        mkz("aspose-cracked", fxcore::zombie_projects::BuildKind::JavaMavenTarget, 834, 1113, false, "/Users/fitz.yyf/f-project/teras/java/aspose-cracked/target", "/Users/fitz.yyf/f-project/teras/java/aspose-cracked"),
+        mkz("ctop-h5", fxcore::zombie_projects::BuildKind::NodeModules, 787, 777, false, "/Users/fitz.yyf/f-project/wuyou/51pulp/ctop-h5/node_modules", "/Users/fitz.yyf/f-project/wuyou/51pulp/ctop-h5"),
+        mkz("yolov5", fxcore::zombie_projects::BuildKind::PythonVenv, 683, 984, false, "/Users/fitz.yyf/f-project/teras/video/yolov5/.venv", "/Users/fitz.yyf/f-project/teras/video/yolov5"),
+        mkz("fxClear", fxcore::zombie_projects::BuildKind::CargoTarget, 7177, 0, true, "/Users/fitz.yyf/f-project/yf23dot/fxClear/target", "/Users/fitz.yyf/f-project/yf23dot/fxClear"),
+    ];
+    app.zombie_checked = app.zombie_items.iter().filter(|i| i.default_selected).map(|i| i.id.clone()).collect();
+    h.step(&mut app, 5);
+    save_ppm("/tmp/zd-zombie.ppm", &h.target.snapshot());
+
+    // 2) 重复文件页（晨光暖纸浅色）
+    let mut h2 = HeadlessUi::new();
+    let mut app2 = FxClearApp::new_with_args(17, None);
+    app2.updates_loaded = true;
+    app2.config.theme_preset = "warm".into();
+    app2.config.use_custom_accent = false;
+    app2.config.theme_mode = 1;
+    app2.dup_started = true; app2.dup_loading = false;
+    app2.dup_stage = "共 3 组重复，预计可省 7.8 GB".into();
+    app2.dup_groups = vec![
+        fxcore::dedup_cleaner::DuplicateGroup {
+            id: "g1".into(), sha256: "abc123".into(), size_bytes: 2_581 * 1024 * 1024, keep_index: 0,
+            files: vec![
+                fxcore::dedup_cleaner::DupFileInfo { path: "/Users/fitz.yyf/Downloads/51CTRM.7z".into(), size_bytes: 2_581*1024*1024, modified_unix: 1760000000, name: "51CTRM.7z".into(), parent_dir: "/Users/fitz.yyf/Downloads".into() },
+                fxcore::dedup_cleaner::DupFileInfo { path: "/Users/fitz.yyf/Documents/backups/51CTRM(1).7z".into(), size_bytes: 2_581*1024*1024, modified_unix: 1760100000, name: "51CTRM(1).7z".into(), parent_dir: "/Users/fitz.yyf/Documents/backups".into() },
+            ],
+        },
+        fxcore::dedup_cleaner::DuplicateGroup {
+            id: "g2".into(), sha256: "def456".into(), size_bytes: 441 * 1024 * 1024, keep_index: 1,
+            files: vec![
+                fxcore::dedup_cleaner::DupFileInfo { path: "/Users/fitz.yyf/Downloads/企业微信/企业微信.apk".into(), size_bytes: 441*1024*1024, modified_unix: 1760000000, name: "企业微信.apk".into(), parent_dir: "/Users/fitz.yyf/Downloads/企业微信".into() },
+                fxcore::dedup_cleaner::DupFileInfo { path: "/Users/fitz.yyf/Downloads/企业微信 4.1.28.apk".into(), size_bytes: 441*1024*1024, modified_unix: 1750000000, name: "企业微信 4.1.28.apk".into(), parent_dir: "/Users/fitz.yyf/Downloads".into() },
+            ],
+        },
+    ];
+    app2.dup_checked = fxcore::dedup_cleaner::default_selected_dup_paths(&app2.dup_groups);
+    h2.step(&mut app2, 5);
+    save_ppm("/tmp/zd-dedup.ppm", &h2.target.snapshot());
+
+    // 3) 清理记录页保险箱自清卡（暖炭深色）
+    let mut h3 = HeadlessUi::new();
+    let mut app3 = FxClearApp::new_with_args(6, None);
+    app3.updates_loaded = true;
+    app3.config.theme_preset = "warm".into();
+    app3.config.use_custom_accent = false;
+    app3.config.theme_mode = 2;
+    app3.vault_purge_days_idx = 1;
+    app3.vault_batches = vec![
+        fxcore::vault::VaultBatch {
+            id: "b1".into(), timestamp: fxcore::fsutil::now_timestamp() - 2*86400, date_text: "2026-12-22 14:10".into(), title: "卸载软件残留保险箱暂存".into(),
+            entries: vec![fxcore::vault::VaultEntry { original_path: "/Users/x/Library/a".into(), vault_path: "/nonexist".into(), size_bytes: 800*1024*1024 }],
+        },
+    ];
+    // 用真实临时文件让 exists_count() > 0
+    let tmpf = std::env::temp_dir().join(format!("fxc_prev_vault_file_{}", std::process::id()));
+    std::fs::write(&tmpf, b"1").unwrap();
+    for b in &mut app3.vault_batches { b.entries[0].vault_path = tmpf.to_string_lossy().into_owned(); }
+    app3.vault_batches.push(fxcore::vault::VaultBatch {
+        id: "b2".into(), timestamp: fxcore::fsutil::now_timestamp() - 45*86400, date_text: "2026-11-09 09:30".into(), title: "旧软件缓存清理保险箱批次".into(),
+        entries: vec![fxcore::vault::VaultEntry { original_path: "/Users/x/Library/old".into(), vault_path: tmpf.to_string_lossy().into_owned(), size_bytes: 5_200*1024*1024 }],
+    });
+    h3.step(&mut app3, 5);
+    save_ppm("/tmp/zd-history.ppm", &h3.target.snapshot());
+    let _ = std::fs::remove_file(&tmpf);
+    println!("ZD PREVIEWS EXPORTED");
+}
+
+fn compile_c_fixture(name: &str, code: &str) -> Option<(std::process::Child, std::path::PathBuf)> {
+    let dir = std::env::temp_dir().join(format!("fxc_ui_c_{}_{}", name, std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let src = dir.join(format!("{}.c", name));
+    let bin = dir.join(name);
+    std::fs::write(&src, code).ok()?;
+    let src_s = src.to_string_lossy().into_owned();
+    let bin_s = bin.to_string_lossy().into_owned();
+    let ok = std::process::Command::new("/usr/bin/clang")
+        .args([src_s.as_str(), "-g", "-o", bin_s.as_str(), "-lpthread"])
+        .output().map(|o| o.status.success()).unwrap_or(false);
+    if !ok { return None; }
+    let child = std::process::Command::new(&bin).spawn().ok()?;
+    Some((child, bin))
+}
+
+#[test]
+fn process_threads_and_deadlock_hunter_ui_real_processes_verified() {
+    let orig_clip = std::process::Command::new("/usr/bin/pbpaste").output().ok().map(|o| o.stdout).unwrap_or_default();
+    struct ClipRest(Vec<u8>);
+    impl Drop for ClipRest {
+        fn drop(&mut self) {
+            use std::io::Write;
+            if let Ok(mut ch) = std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+                if let Some(mut s) = ch.stdin.take() { let _ = s.write_all(&self.0); }
+                let _ = ch.wait();
+            }
+        }
+    }
+    let _cr = ClipRest(orig_clip);
+
+    with_sandbox_home(|| {
+        let dl_code = r#"
+#include <pthread.h>
+#include <unistd.h>
+pthread_mutex_t L1 = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t L2 = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t CM = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t CV = PTHREAD_COND_INITIALIZER;
+
+void* cross_a(void* x) {
+    pthread_setname_np("uix-dl-a");
+    usleep(100000);
+    pthread_mutex_lock(&L1);
+    usleep(250000);
+    pthread_mutex_lock(&L2);
+    return 0;
+}
+void* cross_b(void* x) {
+    pthread_setname_np("uix-dl-b");
+    usleep(120000);
+    pthread_mutex_lock(&L2);
+    usleep(230000);
+    pthread_mutex_lock(&L1);
+    return 0;
+}
+void* normal_cv(void* x) {
+    pthread_setname_np("uix-normal-cv");
+    pthread_mutex_lock(&CM);
+    pthread_cond_wait(&CV, &CM);
+    pthread_mutex_unlock(&CM);
+    return 0;
+}
+int main() {
+    pthread_t a,b,c1,c2,c3;
+    pthread_create(&a,0,cross_a,0);
+    pthread_create(&b,0,cross_b,0);
+    pthread_create(&c1,0,normal_cv,0);
+    pthread_create(&c2,0,normal_cv,0);
+    pthread_create(&c3,0,normal_cv,0);
+    pthread_join(a, NULL);
+    pthread_join(b, NULL);
+    return 0;
+}
+"#;
+        let Some((child_dl, bin_dl)) = compile_c_fixture("dl_ui", dl_code) else {
+            eprintln!("无 clang，跳过真实死锁 UI 测试");
+            return;
+        };
+        struct Guard(std::process::Child);
+        impl Drop for Guard {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let guard_dl = Guard(child_dl);
+        let pid_dl = guard_dl.0.id() as i32;
+        std::thread::sleep(Duration::from_millis(700));
+
+        let app_rc = std::rc::Rc::new(std::cell::RefCell::new(FxClearApp::new_with_args(4, None)));
+        {
+            let mut app = app_rc.borrow_mut();
+            app.updates_loaded = true;
+            app.proc_auto = false;
+            app.procs = vec![fxcore::process_mgr::ProcessInfo {
+                pid: pid_dl, name: "dl_ui".into(), path: bin_dl.to_string_lossy().into_owned(),
+                cpu_percent: 0.0, mem_bytes: 1024*1024, protected: false, protect_reason: "".into(), app_bundle: None,
+            }];
+        }
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app_rc.borrow_mut(), 3);
+        // 点击进程列表里的「线程」按钮（精确匹配标签 "线程"，不会误点 Tab "线程与死锁"）
+        assert!(h.click_label_exact(&mut app_rc.borrow_mut(), "线程"), "进程行「线程」按钮必须可精确点击");
+        assert_eq!(app_rc.borrow().proc_view_tab, 1, "点击「线程」按钮后应切到「线程与死锁」视图");
+        assert_eq!(app_rc.borrow().thread_target_pid, Some(pid_dl), "应自动选中刚点击的测试进程 PID");
+
+        h.step(&mut app_rc.borrow_mut(), 4);
+        // 点击「死锁侦探扫描」真实跑后台两轮抓栈分析
+        assert!(h.click_label(&mut app_rc.borrow_mut(), "死锁侦探扫描"), "「死锁侦探扫描」按钮必须存在且可点击");
+        assert!(app_rc.borrow().thread_diag_loading, "点击后应立即进入扫描中状态");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app_rc.borrow().thread_diag_loading && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(120));
+            h.step(&mut app_rc.borrow_mut(), 3);
+        }
+        assert!(!app_rc.borrow().thread_diag_loading, "死锁扫描必须在 30 秒内完成");
+        h.step(&mut app_rc.borrow_mut(), 4);
+
+        let diag = app_rc.borrow().thread_diag.clone().expect("扫描完成后 thread_diag 必须有结果");
+        assert_eq!(diag.verdict, fxcore::thread_analyzer::DeadlockVerdict::ConfirmedDeadlock, "真实死锁进程必须被判为 ConfirmedDeadlock，摘要={}", diag.summary_text);
+
+        assert!(h.find_text_or_label("死锁警报", false), "UI 应显示「死锁警报」徽标");
+        assert!(h.find_text_or_label("uix-dl-a", false), "死锁线程名 uix-dl-a 应出现在页面上");
+        assert!(h.find_text_or_label("dl_ui.c:", false), "右侧调用栈详情必须展示源文件名与行号 dl_ui.c:行号！");
+
+        // 点击「复制 Mermaid 死锁图」验证剪贴板内容
+        let capture_clip_click = |h: &mut HeadlessUi, label: &str| -> Option<String> {
+            let tree = h.ctx.accessibility();
+            let nid = tree.nodes.iter().find_map(|(nid, n)| {
+                if n.role() == cpui::accesskit::Role::Button && n.label().map(|l| l == label).unwrap_or(false) {
+                    Some(*nid)
+                } else { None }
+            })?;
+            h.ctx.accessibility_action(cpui::accesskit::ActionRequest {
+                target_tree: cpui::accesskit::TreeId::ROOT, target_node: nid,
+                action: cpui::accesskit::Action::Click, data: None,
+            });
+            let cap = std::rc::Rc::new(std::cell::RefCell::new(None));
+            {
+                let mut probe = ClipProbe { inner: app_rc.clone(), captured: cap.clone() };
+                for _ in 0..4 {
+                    h.time += Duration::from_millis(16);
+                    h.ctx.input.time = Some(h.time);
+                    h.ctx.frame(&mut h.target, &mut probe);
+                    h.clear_input_edges();
+                }
+            }
+            cap.borrow().clone()
+        };
+
+        let mtext = capture_clip_click(&mut h, "复制 Mermaid 死锁图").expect("点击复制 Mermaid 后剪贴板应捕获到文本");
+        assert!(mtext.starts_with("flowchart LR") && mtext.contains("uix-dl-a") && mtext.contains("uix-dl-b"), "Mermaid 图内容不正确: {}", mtext);
+
+        let rtext = capture_clip_click(&mut h, "复制完整诊断报告").expect("点击复制报告后剪贴板应捕获到文本");
+        assert!(rtext.contains("澄净死锁侦探报告") && rtext.contains("dl_ui.c:") && rtext.contains("uix-dl-a"), "诊断报告文本不完整: {}", &rtext[..rtext.len().min(400)]);
+
+        println!("PROCESS DEADLOCK UI + CLIPBOARD MERMAID & REPORT VERIFIED!");
+    });
+}
+
+#[test]
+fn process_threads_deadlock_hunter_no_false_positive_on_healthy_app() {
+    with_sandbox_home(|| {
+        // 正常无死锁程序：2 个 pthread_cond_wait 睡眠 + 2 个 sleep(30) 定时休眠
+        let ok_code = r#"
+#include <pthread.h>
+#include <unistd.h>
+pthread_mutex_t CM = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t CV = PTHREAD_COND_INITIALIZER;
+void* cv_sleep(void* x) {
+    pthread_setname_np("healthy-cv");
+    pthread_mutex_lock(&CM);
+    pthread_cond_wait(&CV, &CM);
+    pthread_mutex_unlock(&CM);
+    return 0;
+}
+void* sl(void* x) {
+    pthread_setname_np("healthy-sleep");
+    sleep(30);
+    return 0;
+}
+int main() {
+    pthread_t a,b,c,d;
+    pthread_create(&a,0,cv_sleep,0);
+    pthread_create(&b,0,cv_sleep,0);
+    pthread_create(&c,0,sl,0);
+    pthread_create(&d,0,sl,0);
+    sleep(30);
+    return 0;
+}
+"#;
+        let Some((child, bin)) = compile_c_fixture("ok_ui", ok_code) else { return; };
+        struct Guard(std::process::Child);
+        impl Drop for Guard { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+        let guard = Guard(child);
+        let pid = guard.0.id() as i32;
+        std::thread::sleep(Duration::from_millis(600));
+
+        let mut app = FxClearApp::new_with_args(4, None);
+        app.updates_loaded = true;
+        app.proc_auto = false;
+        app.procs = vec![fxcore::process_mgr::ProcessInfo {
+            pid, name: "ok_ui".into(), path: bin.to_string_lossy().into_owned(),
+            cpu_percent: 0.0, mem_bytes: 1024*1024, protected: false, protect_reason: "".into(), app_bundle: None,
+        }];
+        app.select_thread_target(pid, "ok_ui".into());
+        app.proc_view_tab = 1;
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 3);
+        assert!(h.click_label(&mut app, "死锁侦探扫描"), "健康进程也应能点击死锁扫描");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app.thread_diag_loading && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(120));
+            h.step(&mut app, 3);
+        }
+        assert!(!app.thread_diag_loading);
+        h.step(&mut app, 4);
+        let diag = app.thread_diag.clone().expect("应有诊断结果");
+        assert_eq!(diag.verdict, fxcore::thread_analyzer::DeadlockVerdict::NoDeadlock, "正常 cvwait/sleep 进程绝不能报死锁！实际: {}", diag.summary_text);
+        assert!(diag.ring_tids.is_empty(), "正常进程死锁环必须为空");
+        assert!(h.find_text_or_label("未发现死锁", false) || h.find_text_or_label("运行健康", false), "页面应显示未发现死锁的健康提示");
+
+        // 顺便测「抓栈看调用栈」按钮单独点击可用
+        assert!(h.click_label(&mut app, "抓栈看调用栈"), "抓栈看调用栈按钮必须可点击");
+        let d2 = Instant::now() + Duration::from_secs(10);
+        while app.thread_stacks_loading && Instant::now() < d2 {
+            std::thread::sleep(Duration::from_millis(60));
+            h.step(&mut app, 3);
+        }
+        assert!(app.thread_stacks_at.is_some(), "抓栈后快照时间戳应更新");
+
+        println!("HEALTHY PROCESS ZERO FALSE POSITIVE & STACK SNAPSHOT VERIFIED!");
+    });
+}
+
+#[test]
+fn export_threads_deadlock_alert_preview_image() {
+    if std::env::var("FXC_EXPORT_THREAD_PREVIEW").ok().as_deref() != Some("1") { return; }
+    // 用真实编译并抓栈得到的真实死锁程序数据渲染界面，保证视觉所见即所得！
+    let c_code = r#"
+#include <pthread.h>
+#include <unistd.h>
+pthread_mutex_t lock_order_A = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t lock_order_B = PTHREAD_MUTEX_INITIALIZER;
+void* order_worker_a(void* x) {
+    pthread_setname_np("OrderWorker-A");
+    usleep(100000);
+    pthread_mutex_lock(&lock_order_A);
+    usleep(300000);
+    pthread_mutex_lock(&lock_order_B);
+    return 0;
+}
+void* order_worker_b(void* x) {
+    pthread_setname_np("OrderWorker-B");
+    usleep(120000);
+    pthread_mutex_lock(&lock_order_B);
+    usleep(280000);
+    pthread_mutex_lock(&lock_order_A);
+    return 0;
+}
+int main() {
+    pthread_t a,b;
+    pthread_create(&a,0,order_worker_a,0);
+    pthread_create(&b,0,order_worker_b,0);
+    pthread_join(a, 0);
+    pthread_join(b, 0);
+    return 0;
+}
+"#;
+    let Some((child, bin)) = compile_c_fixture("preview_deadlock_demo", c_code) else { return; };
+    struct G(std::process::Child);
+    impl Drop for G { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+    let guard = G(child);
+    let pid = guard.0.id() as i32;
+    std::thread::sleep(Duration::from_millis(900));
+
+    let mut h = HeadlessUi::new();
+    let mut app = FxClearApp::new_with_args(4, None);
+    app.updates_loaded = true;
+    app.proc_auto = false;
+    app.config.theme_preset = "warm".into();
+    app.config.use_custom_accent = false;
+    app.config.theme_mode = 2;
+    app.procs = vec![fxcore::process_mgr::ProcessInfo {
+        pid, name: "订单调度服务-demo".into(), path: bin.to_string_lossy().into_owned(),
+        cpu_percent: 0.2, mem_bytes: 2*1024*1024, protected: false, protect_reason: "".into(), app_bundle: None,
+    }];
+    app.select_thread_target(pid, "订单调度服务-demo".into());
+    app.proc_view_tab = 1;
+
+    let diag = fxcore::thread_analyzer::run_deadlock_scan(pid, 1800, |_| {}).expect("抓死锁成功");
+    app.thread_live_list = fxcore::thread_analyzer::fetch_threads_proc_info(pid, None);
+    app.thread_stacks = diag.rows.iter().map(|r| (r.tid, fxcore::thread_analyzer::SampledThread {
+        tid: r.tid, label: r.name.clone(), queue_label: r.queue_label.clone(), frames: r.frames.clone(),
+    })).collect();
+    app.thread_stacks_at = Some(Instant::now());
+    app.thread_selected_tid = diag.ring_tids.first().copied();
+    app.thread_diag = Some(diag);
+    app.thread_live_auto = false;
+
+    h.step(&mut app, 5);
+    save_ppm("/tmp/thread-deadlock-alert.ppm", &h.target.snapshot());
+    println!("DEADLOCK ALERT PREVIEW EXPORTED");
 }

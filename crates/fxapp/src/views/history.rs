@@ -22,6 +22,9 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
 
         ui.scroll().w_fill().h_fill().gap(10).children(|ui| {
+            // ===== 保险箱自清控制卡（防保险箱只进不出变成硬盘负担） =====
+            render_vault_self_clean_card(app, ui);
+
             // ===== 保险箱还原专区 =====
             ui.card().w_fill().p(12).gap(10).children(|ui| {
                 let stored_total: u64 = app.vault_batches.iter().map(|b| b.total_bytes()).sum();
@@ -182,4 +185,108 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
         });
     });
+
+    draw_vault_self_clean_dialog(app, ui);
+}
+
+const VAULT_AGE_PRESETS: &[(u32, &str)] = &[(7, "超过 7 天"), (30, "超过 30 天"), (90, "超过 90 天"), (180, "超过 180 天")];
+
+pub fn expired_preview(batches: &[fxcore::vault::VaultBatch], now_ts: i64, days: u32) -> (Vec<String>, u64) {
+    let matched = fxcore::vault::filter_expired_batches(batches, now_ts, days);
+    let bytes: u64 = matched.iter().map(|b| b.total_bytes()).sum();
+    let ids = matched.into_iter().map(|b| b.id).collect();
+    (ids, bytes)
+}
+
+fn render_vault_self_clean_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
+    let now_ts = fxcore::fsutil::now_timestamp();
+    let idx = app.vault_purge_days_idx.min(VAULT_AGE_PRESETS.len() - 1);
+    let (preset_days, preset_label) = VAULT_AGE_PRESETS[idx];
+    let (ids, exp_bytes) = expired_preview(&app.vault_batches, now_ts, preset_days);
+    let exp_count = ids.len();
+    let stored_total: u64 = app.vault_batches.iter().map(|b| b.total_bytes()).sum();
+
+    let mut new_idx = idx;
+    let mut do_release_expired = false;
+    let mut cur_auto_days = app.config.vault_auto_purge_days;
+
+    ui.card().w_fill().px(12).py(11).gap(8).children(|ui| {
+        ui.row().w_fill().justify_between().items_center().children(|ui| {
+            ui.row().gap(8).items_center().children(|ui| {
+                ui.text("保险箱自清").font_bold().text_size(15);
+                ui.badge("防只进不出");
+            });
+            ui.text(format!("当前保险箱总占用 {} · {} 个批次", format_bytes(stored_total), app.vault_batches.len())).text_sm().muted();
+        });
+        ui.text("保险箱里的物品不会自己消失。确认很久以前清进去的东西不再需要还原时，按存放时长一键彻底释放，真正腾出磁盘。").text_sm().muted().w_fill();
+
+        ui.row().w_fill().gap(10).items_center().children(|ui| {
+            ui.tabs(&mut new_idx, &[(0usize, "超过 7 天"), (1, "超过 30 天"), (2, "超过 90 天"), (3, "超过 180 天")]);
+            if exp_count == 0 {
+                ui.text(format!("{}未还原的批次：暂无（无需释放）", preset_label)).text_sm().muted();
+            } else {
+                ui.badge(format!("{}：{} 批 · 可释放 {}", preset_label, exp_count, format_bytes(exp_bytes))).warning();
+            }
+            ui.spacer();
+            if ui.button(format!("彻底释放超期项 ({})", exp_count)).small().danger().disabled(exp_count == 0 || app.vault_task_running).clicked() {
+                do_release_expired = true;
+            }
+        });
+
+        // 自动过期清理开关（持久化到 config.json）
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("自动过期释放").text_sm().font_semibold().muted();
+            ui.text("默认关闭；开启后，每次打开澄净时会自动彻底释放超过设定天数未还原的保险箱批次").text_sm().muted().w_fill();
+        });
+        let auto_idx_init: usize = match cur_auto_days {
+            0 => 0, 1..=30 => 1, 31..=90 => 2, _ => 3,
+        };
+        let mut a_idx = auto_idx_init;
+        ui.row().w_fill().children(|ui| {
+            ui.tabs(&mut a_idx, &[(0usize, "关闭自动"), (1, "满 30 天自动"), (2, "满 90 天自动"), (3, "满 180 天自动")]);
+        });
+        if a_idx != auto_idx_init {
+            cur_auto_days = match a_idx { 0 => 0, 1 => 30, 2 => 90, _ => 180 };
+        }
+    });
+
+    app.vault_purge_days_idx = new_idx;
+    if cur_auto_days != app.config.vault_auto_purge_days {
+        app.config.vault_auto_purge_days = cur_auto_days;
+        app.save_cfg();
+        if cur_auto_days > 0 {
+            app.toasts.push((format!("已开启保险箱满 {} 天自动释放（下次进入生效）", cur_auto_days), 0));
+        } else {
+            app.toasts.push(("已关闭保险箱自动过期释放".into(), 0));
+        }
+    }
+    if do_release_expired {
+        if exp_count > 0 {
+            app.vault_confirm_purge_ids = Some(ids);
+        }
+    }
+}
+
+fn draw_vault_self_clean_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>) {
+    if let Some(ids) = app.vault_confirm_purge_ids.clone() {
+        if !ui.is_dialog_open("fxclear_purge_vault_aged") {
+            ui.open_dialog("fxclear_purge_vault_aged");
+        }
+        let est_bytes: u64 = app.vault_batches.iter().filter(|b| ids.contains(&b.id)).map(|b| b.total_bytes()).sum();
+        let n = ids.len();
+        if ui.alert_dialog("fxclear_purge_vault_aged", format!("彻底释放 {} 个超期保险箱批次？", n))
+            .description(format!("这 {} 个批次中存放的物品（约 {}）将被永久删除，无法再一键放回原处！请确认其中文件已经不再需要还原。确认释放空间？", n, format_bytes(est_bytes)))
+            .cancel("取消")
+            .confirm("永久释放")
+            .danger()
+            .confirmed()
+        {
+            app.vault_confirm_purge_ids = None;
+            let days = VAULT_AGE_PRESETS[app.vault_purge_days_idx.min(VAULT_AGE_PRESETS.len() - 1)].0;
+            app.run_purge_vault_older_than(days, ids, false);
+        }
+        if ui.dialog_dismissed("fxclear_purge_vault_aged") {
+            app.vault_confirm_purge_ids = None;
+        }
+    }
 }
