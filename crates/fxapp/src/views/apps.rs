@@ -134,7 +134,7 @@ fn draw_detail_col(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let Some(target) = app.selected_app.clone() else {
         ui.column().w_fill().fill().p(32).justify_center().items_center().gap(10).children(|ui| {
             ui.empty("选择左侧任意应用，深度挖出它的全部残留").icon(IconName::Search).description("覆盖隐藏配置、UUID 沙盒容器、后台守护进程、特权助手、指向应用内的软链接与 pkg 安装回执");
-            ui.text("也可以把任意 .app 拖进窗口，或点「选择 .app…」").text_sm().muted();
+            ui.text("也可以拖入任意 .app 文件").text_sm().muted();
         });
         return;
     };

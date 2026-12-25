@@ -1,3 +1,5 @@
+pub mod dep_slim;
+pub mod modern_ui;
 pub mod agents;
 pub mod apps;
 pub mod common;

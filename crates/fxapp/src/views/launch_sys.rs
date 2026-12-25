@@ -225,7 +225,7 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         }
                     });
                 });
-                ui.text("已卸载软件仍会占在通知设置列表里。点击「清理」会先备份原配置，再通过系统默认设置接口移除这些已卸载条目，不影响任何已安装软件的通知。").text_sm().muted().w_fill();
+                ui.text("已卸载软件留在通知设置里的残留项，清理前会先自动备份，不影响其他软件通知").text_sm().muted().w_fill();
 
                 if app.notif_orphans.is_empty() {
                     ui.text(if app.priv_loading { "正在扫描通知记录…" } else { "通知列表很干净，没有发现已卸载软件残留条目。" }).text_sm().muted();
@@ -261,7 +261,7 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 });
 
                 if fda_ok {
-                    ui.text("你已开启完全磁盘访问，可以直接读取隐私权限数据库并精确比对已卸载软件（清理时会弹出 1 次密码框并先备份数据库）。").text_sm().muted();
+                    ui.text("已获完全磁盘访问权限；清理时会先备份数据库，再请求一次密码授权").text_sm().muted();
                     if app.tcc_rows.is_empty() && !app.priv_loading {
                         ui.text("未发现已卸载软件遗留的隐私权限授权记录。").text_sm().muted();
                     }
@@ -279,7 +279,7 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         if c { app.tcc_checked.insert(k_clone); } else { app.tcc_checked.remove(&k_clone); }
                     }
                 } else {
-                    ui.text("未获得完全磁盘访问权限——请按上方「完全磁盘访问权限」卡片中的步骤开启后点击「授权后立即生效」，这里会自动列出残留授权。").text_sm().muted().w_fill();
+                    ui.text("按上方步骤开启完全磁盘访问后点「授权后立即生效」，即可查看残留权限").text_sm().muted().w_fill();
                 }
 
                 hairline(ui);
@@ -344,7 +344,7 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             // 0. 系统隐私权限开关直达（使用苹果官方准确锚点，直接跳到对应开关列表）
             ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
                 ui.text("系统隐私权限开关直达（macOS 系统级开关）").font_semibold().text_size(14);
-                ui.text("点击直接跳转到「系统设置 → 隐私与安全性」对应的具体开关列表页（不会停在总览页）：").text_sm().muted().w_fill();
+                ui.text("点击直达系统设置对应开关页：").text_sm().muted().w_fill();
                 ui.row().w_fill().gap(6).children(|ui| {
                     for (label, anchor, _desc) in fxcore::macos::privacy_quick_links().into_iter().take(5) {
                         if ui.button(label).small().outline().clicked() {
@@ -380,7 +380,7 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     });
                 } else {
                     // macOS 15+：全局开关已被 Apple 官方移除，提供按 App 解除隔离放行
-                    ui.text("说明：macOS 15（Sequoia）起，Apple 已正式移除全局「任何来源」总开关（spctl --master-disable 已被废弃），任何工具都无法再全局关闭它。现在官方放行未签名软件的方式是「按单个 App 解除隔离」（等效于右键点「打开」或系统设置里的「仍要打开」）。").text_sm().muted().w_fill();
+                    ui.text("新版 macOS 已取消全局「任何来源」开关，可改为按单个 App 放行（效果等同右键「打开」）").text_sm().muted().w_fill();
 
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text("扫描下载目录中带隔离标记的 App：").text_sm().font_medium();
@@ -598,7 +598,7 @@ fn draw_fda_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             ui.text("自动检测中").text_sm().muted();
         });
 
-        ui.text("开启后可深度扫描：系统隐私权限数据库残留授权（TCC）、受保护的隐藏沙盒容器与深层 Library 目录，清理更彻底、更少权限跳过。").text_sm().muted().w_fill();
+        ui.text("开启后可深度扫描系统隐私权限库与受保护的沙盒目录，清理更彻底").text_sm().muted().w_fill();
 
         if eff {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
@@ -624,7 +624,7 @@ fn draw_fda_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 }
             });
 
-            ui.text("操作说明：点①打开列表 → 点②把 Finder 中选中的「澄净.app」拖进列表（或点列表左下「+」找到它）并确保开关已勾选 → 回到这里点③立即生效。若已在列表勾选但卡片仍显示未生效，点「修复假授权/旧项」清理旧签名残留后重加一次。").text_sm().muted().w_fill();
+            ui.text("三步授权：① 打开列表 ② 把「澄净.app」拖进列表并勾选 ③ 回来点「立即生效」（若勾了仍无效，先点「修复假授权」再重加一次）").text_sm().muted().w_fill();
         }
     });
 

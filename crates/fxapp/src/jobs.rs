@@ -11,6 +11,100 @@ use crate::state::FxClearApp;
 use crate::worker::WorkerMsg;
 
 impl FxClearApp {
+
+    pub fn start_orphan_scan(&mut self) {
+        let Some(waker) = self.waker.clone() else { return };
+        self.orphan_view.cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.orphan_view.cancel = Arc::clone(&cancel);
+        self.orphan_view.job_gen += 1;
+        let job_gen = self.orphan_view.job_gen;
+        self.orphan_view.started = true;
+        self.orphan_view.scanning = true;
+        self.orphan_view.stage = "准备扫描无主残留…".into();
+        self.orphan_view.items.clear();
+        self.orphan_view.checked.clear();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let tx_p = tx.clone();
+            let w_p = waker.clone();
+            let items = fxcore::orphan_scanner::scan_orphans(Arc::clone(&cancel), move |stage, count| {
+                let _ = tx_p.send(WorkerMsg::OrphanProgress { job_gen, stage: stage.to_string(), count });
+                w_p.wake();
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut items_with_eng = items.clone();
+            for m in fxcore::engine_residue::scan_orphaned_engine_residues() {
+                let li = m.leftover;
+                if items_with_eng.iter().any(|x| !li.path.is_empty() && x.path == li.path) {
+                    continue;
+                }
+                let plain_what = if li.path.starts_with("/private/etc/resolver") {
+                    format!("{} 留下的本地域名解析配置（.local 域名指向已失效，删除不影响你正常上网和现有引擎）", m.engine_name)
+                } else if li.name.contains("Context") {
+                    format!("{} 卸载后留在 Docker 配置里的无效条目（删掉后 docker context ls 不再冒出失效条目）", m.engine_name)
+                } else {
+                    format!("{} 软件已经不在了，这是它留在主目录隐藏处的配置和日志残留", m.engine_name)
+                };
+                let mtime = fxcore::fsutil::mtime_of(&li.path).unwrap_or(0);
+                items_with_eng.push(fxcore::models::OrphanItem {
+                    id: li.id.clone(),
+                    path: li.path.clone(),
+                    name: li.name.clone(),
+                    inferred_identifier: li.path.clone(),
+                    size_bytes: li.size_bytes,
+                    size_known: true,
+                    reason: li.reason.clone(),
+                    confidence: li.confidence,
+                    needs_admin: li.needs_admin,
+                    kind_label: "引擎卸载残留".to_string(),
+                    verdict: 0,
+                    plain_source: format!("{}（已卸载）", m.engine_name),
+                    plain_what,
+                    last_modified_ts: mtime,
+                    action: fxcore::models::RemovalAction::Path(li.path.clone()),
+                });
+            }
+            // 把 Dock 失效问号图标也统一并入 OrphanItem（action = DockRemove(本地路径)）
+            if !cancel.load(Ordering::Relaxed) {
+                for e in fxcore::dock_cleaner::scan_orphan_icons() {
+                    if items_with_eng.iter().any(|x| x.id == format!("dock:{}", e.local_path)) { continue; }
+                    items_with_eng.push(fxcore::models::OrphanItem {
+                        id: format!("dock:{}", e.local_path),
+                        name: format!("{} 的失效图标", e.label),
+                        path: String::new(),
+                        inferred_identifier: e.local_path.clone(),
+                        size_bytes: 0,
+                        size_known: true,
+                        reason: format!("Dock 磁贴指向 {} 但该 App 已不存在", e.local_path),
+                        confidence: 0.98,
+                        needs_admin: false,
+                        kind_label: "Dock 图标".into(),
+                        verdict: 0,
+                        plain_source: e.label.clone(),
+                        plain_what: format!("程序坞上还留着「{}」的图标，但应用本体已经不存在了（会显示成问号）。清理后自动从 Dock 移除，不影响其他图标。", e.label),
+                        last_modified_ts: 0,
+                        action: fxcore::models::RemovalAction::DockRemove(e.local_path),
+                    });
+                }
+            }
+            let _ = tx.send(WorkerMsg::OrphansLoaded { job_gen, items: items_with_eng.clone() });
+            waker.wake();
+            for it in &items_with_eng {
+                if cancel.load(Ordering::Relaxed) { break; }
+                if !matches!(&it.action, fxcore::models::RemovalAction::Path(_)) || it.size_known { continue; }
+                let s = fxcore::fsutil::total_size(&it.path, &cancel);
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(WorkerMsg::OrphanItemSize { job_gen, id: it.id.clone(), size: s });
+                    waker.wake();
+                }
+            }
+            waker.wake();
+        });
+    }
+
     pub fn save_cfg(&mut self) {
         self.proc_auto = self.config.proc_auto_refresh;
         let _ = save_config(&self.config);
@@ -181,6 +275,7 @@ impl FxClearApp {
 
     pub fn open_app_uninstall_by_path(&mut self, app_path: &str) {
         self.page = 0;
+        self.apps_sub_tab = 0;
         self.app_search.clear();
         self.app_filter = 0;
         if let Some(existing) = self.apps.iter().find(|a| a.path == app_path).cloned() {
@@ -201,14 +296,14 @@ impl FxClearApp {
         if self.ports_loading {
             return;
         }
-        if !force && !self.port_auto {
+        if !force && !self.port.auto {
             // 允许手动调用但保持时间戳更新一致
         }
         let Some(waker) = self.waker.clone() else { return };
         self.ports_loading = true;
         self.ports_started = true;
         self.last_port_refresh = Some(std::time::Instant::now());
-        let listen_only = self.port_only_listen;
+        let listen_only = self.port.only_listen;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             // 用轻量 nettop -n（无 DNS 反查）获取两次采样差分算出每个进程的实时流量速率
@@ -239,19 +334,19 @@ impl FxClearApp {
     }
 
     pub fn start_excavate(&mut self) {
-        if self.excavating {
+        if self.orphan_view.excavating {
             return;
         }
-        let kw = self.excavate_kw.trim().to_string();
+        let kw = self.orphan_view.excavate_kw.trim().to_string();
         if kw.chars().count() < 2 {
             self.toasts.push(("请输入至少 2 个字的软件名称或关键词（如 Sketch、钉钉、Postman）".into(), 1));
             return;
         }
         let Some(waker) = self.waker.clone() else { return };
-        self.excavate_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-        let cancel = self.excavate_cancel.clone();
-        self.excavating = true;
-        self.excavate_stage = format!("开始考古挖掘「{kw}」的遗留痕迹…");
+        self.orphan_view.excavate_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel = self.orphan_view.excavate_cancel.clone();
+        self.orphan_view.excavating = true;
+        self.orphan_view.excavate_stage = format!("开始考古挖掘「{kw}」的遗留痕迹…");
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let tx_s = tx.clone();
@@ -365,18 +460,18 @@ impl FxClearApp {
     }
 
     pub fn start_git_scan(&mut self, path: &str, min_mb: u32) {
-        if self.git_scanning || path.trim().is_empty() {
+        if self.git.scanning || path.trim().is_empty() {
             return;
         }
         let Some(waker) = self.waker.clone() else { return };
-        self.git_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.git.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.git_cancel = Arc::clone(&cancel);
-        self.git_scanning = true;
-        self.git_error.clear();
-        self.git_last_result = None;
-        self.git_last_summary.clear();
-        self.git_scan_stage = "正在检查 Git 仓库状态…".into();
+        self.git.cancel = Arc::clone(&cancel);
+        self.git.scanning = true;
+        self.git.error.clear();
+        self.git.last_result = None;
+        self.git.last_summary.clear();
+        self.git.scan_stage = "正在检查 Git 仓库状态…".into();
         let p = path.trim().to_string();
         let min_bytes = (min_mb.max(1) as u64) * 1024 * 1024;
         let tx = self.tx.clone();
@@ -394,35 +489,35 @@ impl FxClearApp {
 
     pub fn start_git_scan_only_blobs(&mut self) {
         // GitCleanDone 后复用扫描刷新大文件与 .git 大小
-        if let Some(repo) = self.git_repo.clone() {
+        if let Some(repo) = self.git.repo.clone() {
             let p = repo.path.clone();
-            self.git_backups = fxcore::git_cleaner::list_git_backups(Some(&p));
-            let min_mb = self.git_min_mb;
+            self.git.backups = fxcore::git_cleaner::list_git_backups(Some(&p));
+            let min_mb = self.git.min_mb;
             self.start_git_scan(&p, min_mb);
         }
     }
 
     pub fn start_git_execute_plan(&mut self) {
-        if self.git_cleaning {
+        if self.git.cleaning {
             return;
         }
         let Some(waker) = self.waker.clone() else { return };
-        let Some(repo) = self.git_repo.clone() else { return };
-        let chosen: Vec<fxcore::git_cleaner::GitLargeBlob> = self.git_blobs.iter().filter(|b| self.git_checked.contains(&b.sha)).cloned().collect();
+        let Some(repo) = self.git.repo.clone() else { return };
+        let chosen: Vec<fxcore::git_cleaner::GitLargeBlob> = self.git.blobs.iter().filter(|b| self.git.checked.contains(&b.sha)).cloned().collect();
         if chosen.is_empty() {
             return;
         }
-        self.git_cleaning = true;
-        self.git_clean_stage = "开始执行 Git 大文件清理…".into();
-        self.git_clean_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-        let cancel = self.git_clean_cancel.clone();
+        self.git.cleaning = true;
+        self.git.clean_stage = "开始执行 Git 大文件清理…".into();
+        self.git.clean_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel = self.git.clean_cancel.clone();
         let tx = self.tx.clone();
 
-        let del_disk = self.git_del_disk;
-        let add_ig = self.git_add_ignore;
+        let del_disk = self.git.del_disk;
+        let add_ig = self.git.add_ignore;
 
-        let mode_idx = self.git_mode_idx;
-        let app_auto_stash = self.git_auto_stash;
+        let mode_idx = self.git.mode_idx;
+        let app_auto_stash = self.git.auto_stash;
         std::thread::spawn(move || {
             let result = if mode_idx == 1 {
                 fxcore::git_cleaner::execute_head_removal(&repo.path, &chosen, del_disk, add_ig, cancel)
@@ -446,11 +541,11 @@ impl FxClearApp {
     }
 
     pub fn start_git_rollback(&mut self, backup_id: &str) {
-        if self.git_action_running {
+        if self.git.action_running {
             return;
         }
         let Some(waker) = self.waker.clone() else { return };
-        self.git_action_running = true;
+        self.git.action_running = true;
         let bid = backup_id.to_string();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -465,11 +560,11 @@ impl FxClearApp {
     }
 
     pub fn start_git_finalize_gc(&mut self, backup_id: &str) {
-        if self.git_action_running {
+        if self.git.action_running {
             return;
         }
         let Some(waker) = self.waker.clone() else { return };
-        self.git_action_running = true;
+        self.git.action_running = true;
         let bid = backup_id.to_string();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -560,10 +655,10 @@ impl FxClearApp {
 
 impl FxClearApp {
     pub fn start_purge_old_git_backups(&mut self) {
-        if self.git_action_running { return; }
+        if self.git.action_running { return; }
         let Some(waker) = self.waker.clone() else { return };
-        let Some(repo) = self.git_repo.clone() else { return };
-        self.git_action_running = true;
+        let Some(repo) = self.git.repo.clone() else { return };
+        self.git.action_running = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             match fxcore::git_cleaner::purge_all_backups_and_gc(&repo.path) {
@@ -732,11 +827,11 @@ impl FxClearApp {
     }
 
     pub fn start_port_protocol_probe(&mut self, force: bool) {
-        if self.port_protocol_probing || self.ports.is_empty() { return; }
+        if self.port.protocol_probing || self.port.list.is_empty() { return; }
         // 只对本页前 80 个可见端口做真实协议探测（防止超大端口表耗时过长）
         let mut items: Vec<(String, u16, String, String, String, String)> = Vec::new();
-        for b in self.ports.iter().take(80) {
-            if !force && self.port_protocols.get(&b.id).map(|p| !p.badge_label.contains("推断")).unwrap_or(false) {
+        for b in self.port.list.iter().take(80) {
+            if !force && self.port.protocols.get(&b.id).map(|p| !p.badge_label.contains("推断")).unwrap_or(false) {
                 continue; // 已实测确认的端口不重复探测
             }
             let pnames = b.processes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(",");
@@ -744,7 +839,7 @@ impl FxClearApp {
         }
         if items.is_empty() { return; }
         let Some(waker) = self.waker.clone() else { return };
-        self.port_protocol_probing = true;
+        self.port.protocol_probing = true;
         let lan_ip = self.lan_ips.iter().find(|l| l.is_primary).or_else(|| self.lan_ips.first()).map(|l| l.ip.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -802,9 +897,9 @@ impl FxClearApp {
 
 impl FxClearApp {
     pub fn start_brew_market_load(&mut self) {
-        if self.brew_market_loading { return; }
+        if self.brew.market_loading { return; }
         let Some(waker) = self.waker.clone() else { return };
-        self.brew_market_loading = true;
+        self.brew.market_loading = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let items = fxcore::brew_market::load_curated_packages();
@@ -815,10 +910,10 @@ impl FxClearApp {
 
     pub fn start_brew_search(&mut self, query: &str) {
         let q = query.trim().to_string();
-        if q.is_empty() || self.brew_search_loading { return; }
+        if q.is_empty() || self.brew.search_loading { return; }
         let Some(waker) = self.waker.clone() else { return };
-        self.brew_search_loading = true;
-        self.brew_tab_idx = 3;
+        self.brew.search_loading = true;
+        self.brew.tab_idx = 3;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = fxcore::brew_market::search_brew_market(&q);
@@ -828,7 +923,7 @@ impl FxClearApp {
     }
 
     pub fn refresh_brew_installed_badges(&mut self) {
-        if self.brew_dry_run { return; }
+        if self.brew.dry_run { return; }
         let (f_inst, c_inst) = fxcore::brew_market::installed_brew_sets();
         let update = |it: &mut fxcore::brew_market::BrewItem| {
             it.is_installed = match it.kind {
@@ -836,29 +931,29 @@ impl FxClearApp {
                 fxcore::brew_market::BrewKind::Cask => c_inst.contains(&it.token),
             };
         };
-        for it in &mut self.brew_market_items { update(it); }
-        for it in &mut self.brew_search_results { update(it); }
+        for it in &mut self.brew.market_items { update(it); }
+        for it in &mut self.brew.search_results { update(it); }
     }
 
     /// 执行 brew 安装或卸载（后台流式输出 + 可取消杀净进程组；brew_dry_run 仅供无头 UI 测试记录意图）
     pub fn start_brew_action(&mut self, action: &str, kind: fxcore::brew_market::BrewKind, token: &str, title: &str) {
-        if self.brew_action_running { return; }
+        if self.brew.action_running { return; }
         if !fxcore::brew_market::validate_brew_token(token) {
             self.toasts.push((format!("包名不合法：{}", token), 2));
             return;
         }
-        if self.brew_dry_run {
-            self.brew_dry_run_actions.push((action.to_string(), kind, token.to_string()));
+        if self.brew.dry_run {
+            self.brew.dry_run_actions.push((action.to_string(), kind, token.to_string()));
             self.toasts.push((format!("（测试模式）已记录 {} {}", action, token), 0));
             return;
         }
         let Some(waker) = self.waker.clone() else { return };
-        self.brew_action_running = true;
-        self.brew_action_label = format!("{} {}（{}）", if action == "install" { "正在安装" } else { "正在卸载" }, title, token);
-        self.brew_action_logs.clear();
-        self.brew_log_expanded = true;
-        self.brew_cancel_flag.store(false, Ordering::Relaxed);
-        let cancel = Arc::clone(&self.brew_cancel_flag);
+        self.brew.action_running = true;
+        self.brew.action_label = format!("{} {}（{}）", if action == "install" { "正在安装" } else { "正在卸载" }, title, token);
+        self.brew.action_logs.clear();
+        self.brew.log_expanded = true;
+        self.brew.cancel_flag.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.brew.cancel_flag);
         let tx = self.tx.clone();
         let action_s = action.to_string();
         let tok_s = token.to_string();
@@ -878,7 +973,7 @@ impl FxClearApp {
     }
 
     pub fn cancel_brew_action(&mut self) {
-        self.brew_cancel_flag.store(true, Ordering::Relaxed);
+        self.brew.cancel_flag.store(true, Ordering::Relaxed);
     }
 }
 
@@ -917,15 +1012,15 @@ impl FxClearApp {
     }
 
     pub fn start_dup_scan(&mut self) {
-        if self.dup_loading { return; }
+        if self.dedup.loading { return; }
         let Some(waker) = self.waker.clone() else { return };
-        self.dup_loading = true;
-        self.dup_stage = "正在准备重复文件扫描…".into();
-        self.dup_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-        let cancel = Arc::clone(&self.dup_cancel);
+        self.dedup.loading = true;
+        self.dedup.stage = "正在准备重复文件扫描…".into();
+        self.dedup.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let cancel = Arc::clone(&self.dedup.cancel);
         let tx = self.tx.clone();
 
-        let custom_dirs: Vec<std::path::PathBuf> = self.dup_dirs_input.split(|c: char| c == ',' || c == '\n' || c == ';')
+        let custom_dirs: Vec<std::path::PathBuf> = self.dedup.dirs_input.split(|c: char| c == ',' || c == '\n' || c == ';')
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from)
@@ -935,13 +1030,13 @@ impl FxClearApp {
         } else {
             custom_dirs
         };
-        let min_size: u64 = match self.dup_min_size_idx {
+        let min_size: u64 = match self.dedup.min_size_idx {
             1 => 10 * 1024 * 1024,
             2 => 50 * 1024 * 1024,
             3 => 100 * 1024,
             _ => 1024 * 1024,
         };
-        let policy = fxcore::dedup_cleaner::KeepPolicy::from_index(self.dup_keep_idx);
+        let policy = fxcore::dedup_cleaner::KeepPolicy::from_index(self.dedup.keep_idx);
         std::thread::spawn(move || {
             let tx_p = tx.clone();
             let w_p = waker.clone();
@@ -1005,31 +1100,31 @@ impl FxClearApp {
 
 impl FxClearApp {
     pub fn select_thread_target(&mut self, pid: i32, name: String) {
-        if self.thread_target_pid == Some(pid) { return; }
-        self.thread_target_pid = Some(pid);
-        self.thread_target_name = name;
-        self.thread_live_gen = self.thread_live_gen.wrapping_add(1);
-        self.thread_stacks_gen = self.thread_stacks_gen.wrapping_add(1);
-        self.thread_diag_gen = self.thread_diag_gen.wrapping_add(1);
-        self.thread_diag_loading = false;
-        self.thread_stacks_loading = false;
-        self.thread_live_list.clear();
-        self.thread_stacks.clear();
-        self.thread_stacks_at = None;
-        self.thread_diag = None;
-        self.thread_selected_tid = None;
-        self.thread_live_err.clear();
-        self.thread_last_live_at = None;
+        if self.threads.target_pid == Some(pid) { return; }
+        self.threads.target_pid = Some(pid);
+        self.threads.target_name = name;
+        self.threads.live_gen = self.threads.live_gen.wrapping_add(1);
+        self.threads.stacks_gen = self.threads.stacks_gen.wrapping_add(1);
+        self.threads.diag_gen = self.threads.diag_gen.wrapping_add(1);
+        self.threads.diag_loading = false;
+        self.threads.stacks_loading = false;
+        self.threads.live_list.clear();
+        self.threads.stacks.clear();
+        self.threads.stacks_at = None;
+        self.threads.diag = None;
+        self.threads.selected_tid = None;
+        self.threads.live_err.clear();
+        self.threads.last_live_at = None;
     }
 
     pub fn start_thread_live_refresh(&mut self) {
-        if self.thread_live_loading { return; }
-        let Some(pid) = self.thread_target_pid else { return };
+        if self.threads.live_loading { return; }
+        let Some(pid) = self.threads.target_pid else { return };
         let Some(waker) = self.waker.clone() else { return };
-        self.thread_live_loading = true;
-        self.thread_last_live_at = Some(std::time::Instant::now());
-        self.thread_live_gen = self.thread_live_gen.wrapping_add(1);
-        let job_gen = self.thread_live_gen;
+        self.threads.live_loading = true;
+        self.threads.last_live_at = Some(std::time::Instant::now());
+        self.threads.live_gen = self.threads.live_gen.wrapping_add(1);
+        let job_gen = self.threads.live_gen;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             // proc_pidinfo 微秒级调用（N 个线程 N 次 syscall），<2ms 即完成
@@ -1041,12 +1136,12 @@ impl FxClearApp {
 
     /// 抓一次调用栈快照（不做多轮停滞比对），更新所有线程的栈供点击查看
     pub fn start_thread_stack_snapshot(&mut self) {
-        if self.thread_stacks_loading || self.thread_diag_loading { return; }
-        let Some(pid) = self.thread_target_pid else { return };
+        if self.threads.stacks_loading || self.threads.diag_loading { return; }
+        let Some(pid) = self.threads.target_pid else { return };
         let Some(waker) = self.waker.clone() else { return };
-        self.thread_stacks_loading = true;
-        self.thread_stacks_gen = self.thread_stacks_gen.wrapping_add(1);
-        let job_gen = self.thread_stacks_gen;
+        self.threads.stacks_loading = true;
+        self.threads.stacks_gen = self.threads.stacks_gen.wrapping_add(1);
+        let job_gen = self.threads.stacks_gen;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = fxcore::thread_analyzer::capture_sample(pid, 15).map(|cap| cap.threads);
@@ -1056,13 +1151,13 @@ impl FxClearApp {
     }
 
     pub fn start_thread_deadlock_scan(&mut self, window_ms: u64) {
-        if self.thread_diag_loading { return; }
-        let Some(pid) = self.thread_target_pid else { return };
+        if self.threads.diag_loading { return; }
+        let Some(pid) = self.threads.target_pid else { return };
         let Some(waker) = self.waker.clone() else { return };
-        self.thread_diag_loading = true;
-        self.thread_diag_stage = "准备开始死锁侦探扫描…".into();
-        self.thread_diag_gen = self.thread_diag_gen.wrapping_add(1);
-        let job_gen = self.thread_diag_gen;
+        self.threads.diag_loading = true;
+        self.threads.diag_stage = "准备开始死锁侦探扫描…".into();
+        self.threads.diag_gen = self.threads.diag_gen.wrapping_add(1);
+        let job_gen = self.threads.diag_gen;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let tx_s = tx.clone();

@@ -12,11 +12,8 @@ use fxcore::fsutil;
 use fxcore::history::{append_history, load_history, make_record};
 use fxcore::leftover_scanner::scan_leftovers;
 use fxcore::models::{
-    AgentCacheItem, AppTarget, DevCleanItem, HistoryRecord, LeftoverItem, OrphanItem, ScanOptions,
+    AgentCacheItem, AppTarget, DevCleanItem, HistoryRecord, LeftoverItem, ScanOptions,
 };
-use fxcore::orphan_scanner::scan_orphans;
-use fxcore::port_mgr::PortBinding;
-use fxcore::git_cleaner::{GitBackupRecord, GitCleanResult, GitLargeBlob, GitRepoInfo};
 use fxcore::launch_tweaks::{LaunchItem, SimpleToggle};
 use fxcore::network_flow::NetworkFlowMonitor;
 use fxcore::tcc_cleaner::{NotificationOrphan, TccOrphanRow};
@@ -31,6 +28,13 @@ use crate::icons::IconCache;
 use crate::worker::{ExecKind, PendingExec, WorkerMsg};
 
 pub struct FxClearApp {
+    pub git: crate::view_states::GitViewState,
+    pub threads: crate::view_states::ThreadViewState,
+    pub brew: crate::view_states::BrewMarketViewState,
+    pub port: crate::view_states::PortViewState,
+    pub dedup: crate::view_states::DedupViewState,
+    pub orphan_view: crate::view_states::OrphanViewState,
+    pub dev: crate::view_states::DevViewState,
     pub tx: Sender<WorkerMsg>,
     pub rx: Receiver<WorkerMsg>,
     pub waker: Option<Waker>,
@@ -61,27 +65,7 @@ pub struct FxClearApp {
     pub group_open: HashMap<u32, bool>,
     pub app_mode_idx: usize,
 
-    pub dev_items: Vec<DevCleanItem>,
-    pub dev_checked: HashSet<String>,
-    pub dev_gen: u64,
-    pub dev_cancel: Arc<AtomicBool>,
-    pub dev_loading: bool,
-    pub dev_started: bool,
-    pub dev_search: String,
-    pub dev_group_filter: usize, // 0 全部，1..=6 对应 DevGroup::all()[i-1]
-    pub dev_only_recommended: bool,
-    pub dev_mode_idx: usize,
 
-    pub orphan_items: Vec<OrphanItem>,
-    pub orphan_checked: HashSet<String>,
-    pub orphan_gen: u64,
-    pub orphan_cancel: Arc<AtomicBool>,
-    pub orphan_scanning: bool,
-    pub orphan_stage: String,
-    pub orphan_search: String,
-    pub orphan_mode_idx: usize,
-    pub peek_orphan_target: Option<(OrphanItem, Vec<String>)>,
-    pub orphan_started: bool,
 
     pub exec_running: bool,
     pub exec_cancel: Arc<AtomicBool>,
@@ -134,22 +118,9 @@ pub struct FxClearApp {
     pub proc_sort: usize,
     pub proc_only_apps: bool,
     pub confirm_kill: Option<(i32, bool, String)>,
-    pub ports: Vec<PortBinding>,
     pub ports_loading: bool,
     pub ports_started: bool,
-    pub port_auto: bool,
     pub last_port_refresh: Option<Instant>,
-    pub port_search: String,
-    pub port_only_listen: bool,
-    pub port_listen_tab: usize,
-    pub port_only_lan: bool,
-    pub excavate_kw: String,
-    pub excavating: bool,
-    pub excavate_stage: String,
-    pub excavate_cancel: Arc<AtomicBool>,
-    pub excavate_active: bool,
-    pub excavate_items: Vec<OrphanItem>,
-    pub family_open: HashSet<String>,
     pub vault_batches: Vec<VaultBatch>,
     pub vault_task_running: bool,
     pub confirm_purge_vault: Option<String>,
@@ -162,31 +133,8 @@ pub struct FxClearApp {
     pub agent_retention_days: u32,
     pub agent_mode_idx: usize,
 
-    pub git_path_input: String,
-    pub git_repo: Option<GitRepoInfo>,
-    pub git_blobs: Vec<GitLargeBlob>,
-    pub git_checked: HashSet<String>,
-    pub git_min_mb: u32,
-    pub git_scanning: bool,
-    pub git_scan_stage: String,
-    pub git_cancel: Arc<AtomicBool>,
-    pub git_error: String,
-    pub git_cleaning: bool,
-    pub git_clean_stage: String,
-    pub git_clean_cancel: Arc<AtomicBool>,
-    pub git_last_result: Option<GitCleanResult>,
-    pub git_last_summary: String,
-    pub git_backups: Vec<GitBackupRecord>,
-    pub git_action_running: bool,
-    pub git_mode_idx: usize, // 0 重写历史移除对象（默认） 1 仅当前版本提交
-    pub git_del_disk: bool,
-    pub git_add_ignore: bool,
     pub restart_requested: bool,
-    pub git_pending_auto_scan: Option<String>,
-    pub git_show_confirm: bool,
-    pub git_pending_confirm_shas: HashSet<String>,
     pub theme_applied_key: String,
-    pub port_map_selected: String,
     pub launch_items: Vec<LaunchItem>,
     pub launch_loading: bool,
     pub launch_started: bool,
@@ -236,10 +184,6 @@ pub struct FxClearApp {
     pub fda_poll_last: Option<std::time::Instant>,
     pub confirm_reset_fda: bool,
     pub confirm_clear_history: bool,
-    pub git_auto_stash: bool,
-    pub git_legacy_backup_refs: usize,
-    pub port_only_external: bool,
-    pub port_flow_only: bool,
     pub last_port_rates: std::collections::HashMap<i32, (f64, f64)>,
     pub update_checking: bool,
     pub update_info: Option<fxcore::self_update::RemoteRelease>,
@@ -256,11 +200,12 @@ pub struct FxClearApp {
     pub social_mode_idx: usize,
     pub social_quitting: bool,
     pub social_db_busy: bool,
+    /// 暂停外部真实进程状态对 social_running_cache 的覆盖（测试隔离用，正式使用默认 false）
+    pub social_running_auto_paused: bool,
     pub social_reset_target: Option<(String, Vec<String>)>,
     pub social_reset_confirm_text: String,
     pub social_status_msg: String,
     pub social_cancel: Arc<AtomicBool>,
-    pub port_pending_kill: Option<(i32, u16)>,
     pub social_running_cache: std::collections::HashMap<String, bool>,
     pub social_running_last_poll: Option<std::time::Instant>,
     pub celebration: Option<crate::warmth::CelebrationState>,
@@ -269,9 +214,6 @@ pub struct FxClearApp {
     pub exec_mode_label_vault: bool,
     pub public_ip_info: Option<fxcore::net_info::PublicIpInfo>,
     pub net_routes: Option<fxcore::net_info::NetworkRoutesInfo>,
-    pub port_map_screen_nodes: Vec<(String, f32, f32)>,
-    pub port_map_hovered: Option<String>,
-    pub port_auto_refresh_paused: bool,
     pub upload_snapshot: Option<fxcore::upload_monitor::UploadSnapshot>,
     pub upload_worker_started: bool,
     pub upload_paused: bool,
@@ -294,59 +236,16 @@ pub struct FxClearApp {
     pub zombie_roots_input: String, // 自定义扫描目录（逗号分隔），空则自动检测常见项目根目录
     pub zombie_mode_idx: usize,
     pub zombie_cancel: Arc<AtomicBool>,
-    pub dup_groups: Vec<fxcore::dedup_cleaner::DuplicateGroup>,
-    pub dup_checked: HashSet<String>, // 勾选的待清理副本文件绝对路径（每组的保留原件绝不放入）
-    pub dup_loading: bool,
-    pub dup_started: bool,
-    pub dup_stage: String,
-    pub dup_search: String,
-    pub dup_min_size_idx: usize, // 0: 1MB, 1: 10MB, 2: 50MB, 3: 100KB
-    pub dup_keep_idx: usize,      // 0: 原版命名优先 1: 最新优先 2: 最早优先
-    pub dup_keep_policy_applied: usize,
-    pub dup_dirs_input: String,   // 自定义扫描目录（多行或逗号分隔）
-    pub dup_mode_idx: usize,      // 默认 0=保险箱暂存（安全可还原）
-    pub dup_cancel: Arc<AtomicBool>,
     pub vault_purge_days_idx: usize, // 0: 7天 1: 30天 2: 90天 3: 180天
     pub vault_confirm_purge_ids: Option<Vec<String>>, // 批量释放超期批次确认（存批次ID列表快照）
     pub vault_auto_purge_checked: bool,
-    pub proc_view_tab: usize,             // 进程页视图切换：0=资源占用 1=线程与死锁
-    pub thread_target_pid: Option<i32>,
-    pub thread_target_name: String,
-    pub thread_live_list: Vec<fxcore::thread_analyzer::ThreadInfo>,
-    pub thread_live_loading: bool,
-    pub thread_live_auto: bool,
-    pub thread_live_gen: u64,
-    pub thread_stacks_gen: u64,
-    pub thread_diag_gen: u64,
-    pub thread_last_live_at: Option<std::time::Instant>,
-    pub thread_live_err: String,
-    pub thread_search: String,
-    pub thread_only_active: bool,
-    pub thread_stacks: std::collections::HashMap<u64, fxcore::thread_analyzer::SampledThread>,
-    pub thread_stacks_at: Option<std::time::Instant>,
-    pub thread_stacks_loading: bool,
-    pub thread_diag_loading: bool,
-    pub thread_diag_stage: String,
-    pub thread_diag: Option<fxcore::thread_analyzer::DeadlockDiagnosis>,
-    pub thread_selected_tid: Option<u64>,
-    pub brew_market_items: Vec<fxcore::brew_market::BrewItem>,
-    pub brew_search_results: Vec<fxcore::brew_market::BrewItem>,
-    pub brew_market_loaded: bool,
-    pub brew_market_loading: bool,
-    pub brew_search_loading: bool,
-    pub brew_search_query: String,
-    pub brew_last_searched_query: String,
-    pub brew_tab_idx: usize,
-    pub brew_category_filter: String,
-    pub brew_only_uninstalled: bool,
-    pub brew_action_running: bool,
-    pub brew_action_label: String,
-    pub brew_action_logs: Vec<String>,
-    pub brew_log_expanded: bool,
-    pub brew_pending_uninstall: Option<(fxcore::brew_market::BrewKind, String, String)>,
-    pub brew_cancel_flag: Arc<AtomicBool>,
-    pub brew_dry_run: bool,
-    pub brew_dry_run_actions: Vec<(String, fxcore::brew_market::BrewKind, String)>,
+    pub proc_view_tab: usize,
+    pub guard: crate::feature_state::GuardHubState,
+    pub sentinel: crate::feature_state::SentinelViewState,
+    pub ledger: crate::feature_state::LedgerViewState,
+    pub dep_slim: crate::feature_state::DepSlimViewState,
+    pub apps_sub_tab: usize, // 应用管理子模块：0=应用卸载 1=应用更新 2=软件市场
+    // 进程页视图切换：0=资源占用 1=线程与死锁
     pub sys_update_items: Vec<fxcore::system_update::SystemUpdateItem>,
     pub sys_update_history: Vec<(String, String, String)>,
     pub sys_update_checking: bool,
@@ -363,10 +262,6 @@ pub struct FxClearApp {
     pub public_ip_error: String,
     pub public_ip_fetched_at: Option<std::time::Instant>,
     pub lan_ips: Vec<fxcore::net_info::LanIpInfo>,
-    pub port_protocols: std::collections::HashMap<String, fxcore::net_info::ProtocolAnalysis>,
-    pub port_protocol_probing: bool,
-    pub port_proto_next_try: Option<std::time::Instant>,
-    pub port_star_collapsed: bool,
 }
 
 impl FxClearApp {
@@ -375,13 +270,20 @@ impl FxClearApp {
         let config = load_config();
         let mode_idx = (config.default_mode).min(2) as usize;
         let proc_auto = config.proc_auto_refresh;
-        Self {
-            tx,
-            rx,
+let mut app = Self {
+            git: crate::view_states::GitViewState::default(),
+            threads: crate::view_states::ThreadViewState::default(),
+            brew: crate::view_states::BrewMarketViewState::default(),
+            port: crate::view_states::PortViewState::default(),
+            dedup: crate::view_states::DedupViewState::default(),
+            orphan_view: crate::view_states::OrphanViewState::default(),
+            dev: crate::view_states::DevViewState::default(),
+            tx: tx,
+            rx: rx,
             waker: None,
             icons: IconCache::new(),
             page: initial_page,
-            config,
+            config: config,
             apps: Vec::new(),
             apps_loading: false,
             pending_select_query: select_query,
@@ -402,26 +304,6 @@ impl FxClearApp {
             checked_initialized: false,
             group_open: HashMap::new(),
             app_mode_idx: mode_idx,
-            dev_items: Vec::new(),
-            dev_checked: HashSet::new(),
-            dev_gen: 0,
-            dev_cancel: Arc::new(AtomicBool::new(false)),
-            dev_loading: false,
-            dev_started: false,
-            dev_search: String::new(),
-            dev_group_filter: 0,
-            dev_only_recommended: false,
-            dev_mode_idx: mode_idx,
-            orphan_items: Vec::new(),
-            orphan_checked: HashSet::new(),
-            orphan_gen: 0,
-            orphan_cancel: Arc::new(AtomicBool::new(false)),
-            orphan_scanning: false,
-            orphan_stage: String::new(),
-            orphan_search: String::new(),
-            orphan_mode_idx: mode_idx,
-            peek_orphan_target: None,
-            orphan_started: false,
             exec_running: false,
             exec_cancel: Arc::new(AtomicBool::new(false)),
             exec_started_at: None,
@@ -457,12 +339,7 @@ impl FxClearApp {
             docker_images: Vec::new(),
             docker_loading: false,
             docker_started: false,
-            docker_prune_checked: {
-                let mut s = HashSet::new();
-                s.insert("builder".to_string());
-                s.insert("dangling".to_string());
-                s
-            },
+            docker_prune_checked: { let mut s = HashSet::new(); s.insert("builder".to_string()); s.insert("dangling".to_string()); s },
             docker_img_checked: HashSet::new(),
             docker_contexts: Vec::new(),
             docker_selected_context: String::new(),
@@ -470,28 +347,15 @@ impl FxClearApp {
             docker_search: String::new(),
             procs: Vec::new(),
             procs_loading: false,
-            proc_auto,
+            proc_auto: proc_auto,
             last_proc_refresh: None,
             proc_search: String::new(),
             proc_sort: 0,
             proc_only_apps: false,
             confirm_kill: None,
-            ports: Vec::new(),
             ports_loading: false,
             ports_started: false,
-            port_auto: false,
             last_port_refresh: None,
-            port_search: String::new(),
-            port_only_listen: true,
-            port_listen_tab: 1,
-            port_only_lan: false,
-            excavate_kw: String::new(),
-            excavating: false,
-            excavate_stage: String::new(),
-            excavate_cancel: Arc::new(AtomicBool::new(false)),
-            excavate_active: false,
-            excavate_items: Vec::new(),
-            family_open: HashSet::new(),
             vault_batches: fxcore::vault::list_vault_batches(),
             vault_task_running: false,
             confirm_purge_vault: None,
@@ -503,31 +367,8 @@ impl FxClearApp {
             agent_cancel: Arc::new(AtomicBool::new(false)),
             agent_retention_days: 30,
             agent_mode_idx: mode_idx,
-            git_path_input: String::new(),
-            git_repo: None,
-            git_blobs: Vec::new(),
-            git_checked: HashSet::new(),
-            git_min_mb: 10,
-            git_scanning: false,
-            git_scan_stage: String::new(),
-            git_cancel: Arc::new(AtomicBool::new(false)),
-            git_error: String::new(),
-            git_cleaning: false,
-            git_clean_stage: String::new(),
-            git_clean_cancel: Arc::new(AtomicBool::new(false)),
-            git_last_result: None,
-            git_last_summary: String::new(),
-            git_backups: Vec::new(),
-            git_action_running: false,
-            git_mode_idx: 0,
-            git_del_disk: false,
-            git_add_ignore: true,
             restart_requested: false,
-            git_pending_auto_scan: None,
-            git_show_confirm: false,
-            git_pending_confirm_shas: HashSet::new(),
             theme_applied_key: String::new(),
-            port_map_selected: String::new(),
             launch_items: Vec::new(),
             launch_loading: false,
             launch_started: false,
@@ -575,10 +416,6 @@ impl FxClearApp {
             fda_poll_last: None,
             confirm_reset_fda: false,
             confirm_clear_history: false,
-            git_auto_stash: true,
-            git_legacy_backup_refs: 0,
-            port_only_external: false,
-            port_flow_only: false,
             last_port_rates: std::collections::HashMap::new(),
             update_checking: false,
             update_info: None,
@@ -595,11 +432,11 @@ impl FxClearApp {
             social_mode_idx: 0,
             social_quitting: false,
             social_db_busy: false,
+            social_running_auto_paused: false,
             social_reset_target: None,
             social_reset_confirm_text: String::new(),
             social_status_msg: String::new(),
             social_cancel: Arc::new(AtomicBool::new(false)),
-            port_pending_kill: None,
             social_running_cache: std::collections::HashMap::new(),
             social_running_last_poll: None,
             celebration: None,
@@ -608,9 +445,6 @@ impl FxClearApp {
             exec_mode_label_vault: false,
             public_ip_info: None,
             net_routes: None,
-            port_map_screen_nodes: Vec::new(),
-            port_map_hovered: None,
-            port_auto_refresh_paused: false,
             upload_snapshot: None,
             upload_worker_started: false,
             upload_paused: false,
@@ -633,59 +467,15 @@ impl FxClearApp {
             zombie_roots_input: String::new(),
             zombie_mode_idx: 0,
             zombie_cancel: Arc::new(AtomicBool::new(false)),
-            dup_groups: Vec::new(),
-            dup_checked: HashSet::new(),
-            dup_loading: false,
-            dup_started: false,
-            dup_stage: String::new(),
-            dup_search: String::new(),
-            dup_min_size_idx: 0,
-            dup_keep_idx: 0,
-            dup_keep_policy_applied: 0,
-            dup_dirs_input: String::new(),
-            dup_mode_idx: 0,
-            dup_cancel: Arc::new(AtomicBool::new(false)),
             vault_purge_days_idx: 1,
             vault_confirm_purge_ids: None,
             vault_auto_purge_checked: false,
             proc_view_tab: 0,
-            thread_target_pid: None,
-            thread_target_name: String::new(),
-            thread_live_list: Vec::new(),
-            thread_live_loading: false,
-            thread_live_auto: true,
-            thread_live_gen: 0,
-            thread_stacks_gen: 0,
-            thread_diag_gen: 0,
-            thread_last_live_at: None,
-            thread_live_err: String::new(),
-            thread_search: String::new(),
-            thread_only_active: false,
-            thread_stacks: std::collections::HashMap::new(),
-            thread_stacks_at: None,
-            thread_stacks_loading: false,
-            thread_diag_loading: false,
-            thread_diag_stage: String::new(),
-            thread_diag: None,
-            thread_selected_tid: None,
-            brew_market_items: Vec::new(),
-            brew_search_results: Vec::new(),
-            brew_market_loaded: false,
-            brew_market_loading: false,
-            brew_search_loading: false,
-            brew_search_query: String::new(),
-            brew_last_searched_query: String::new(),
-            brew_tab_idx: 0,
-            brew_category_filter: String::new(),
-            brew_only_uninstalled: false,
-            brew_action_running: false,
-            brew_action_label: String::new(),
-            brew_action_logs: Vec::new(),
-            brew_log_expanded: true,
-            brew_pending_uninstall: None,
-            brew_cancel_flag: Arc::new(AtomicBool::new(false)),
-            brew_dry_run: false,
-            brew_dry_run_actions: Vec::new(),
+            guard: crate::feature_state::GuardHubState::default(),
+            sentinel: crate::feature_state::SentinelViewState::default(),
+            ledger: crate::feature_state::LedgerViewState::default(),
+            dep_slim: crate::feature_state::DepSlimViewState::default(),
+            apps_sub_tab: 0,
             sys_update_items: Vec::new(),
             sys_update_history: Vec::new(),
             sys_update_checking: false,
@@ -702,11 +492,10 @@ impl FxClearApp {
             public_ip_error: String::new(),
             public_ip_fetched_at: None,
             lan_ips: Vec::new(),
-            port_protocols: std::collections::HashMap::new(),
-            port_protocol_probing: false,
-            port_proto_next_try: None,
-            port_star_collapsed: false,
-        }
+        };
+        app.dev.mode_idx = mode_idx;
+        app.orphan_view.mode_idx = mode_idx;
+        app
     }
 
     pub fn start_inventory(&mut self, waker: Waker) {
@@ -743,6 +532,7 @@ impl FxClearApp {
     pub fn select_app(&mut self, target: AppTarget) {
         self.selected_app = Some(target.clone());
         self.page = 0;
+        self.apps_sub_tab = 0;
         if let Some(w) = self.waker.clone() {
             self.start_leftover_scan(target, w);
         }
@@ -808,13 +598,13 @@ impl FxClearApp {
 
     pub fn start_dev_load(&mut self) {
         let Some(waker) = self.waker.clone() else { return };
-        self.dev_cancel.store(true, Ordering::Relaxed);
+        self.dev.cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.dev_cancel = Arc::clone(&cancel);
-        self.dev_gen += 1;
-        let job_gen = self.dev_gen;
-        self.dev_loading = true;
-        self.dev_started = true;
+        self.dev.cancel = Arc::clone(&cancel);
+        self.dev.job_gen += 1;
+        let job_gen = self.dev.job_gen;
+        self.dev.loading = true;
+        self.dev.started = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let items: Vec<DevCleanItem> = list_dev_items();
@@ -836,76 +626,6 @@ impl FxClearApp {
                         let _ = tx.send(WorkerMsg::DevItemSize { job_gen, id: it.id.clone(), size: sum });
                         waker.wake();
                     }
-                }
-            }
-            waker.wake();
-        });
-    }
-
-    pub fn start_orphan_scan(&mut self) {
-        let Some(waker) = self.waker.clone() else { return };
-        self.orphan_cancel.store(true, Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.orphan_cancel = Arc::clone(&cancel);
-        self.orphan_gen += 1;
-        let job_gen = self.orphan_gen;
-        self.orphan_started = true;
-        self.orphan_scanning = true;
-        self.orphan_stage = "准备扫描无主残留…".into();
-        self.orphan_items.clear();
-        self.orphan_checked.clear();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let tx_p = tx.clone();
-            let w_p = waker.clone();
-            let items = scan_orphans(Arc::clone(&cancel), move |stage, count| {
-                let _ = tx_p.send(WorkerMsg::OrphanProgress { job_gen, stage: stage.to_string(), count });
-                w_p.wake();
-            });
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut items_with_eng = items.clone();
-            for m in fxcore::engine_residue::scan_orphaned_engine_residues() {
-                let li = m.leftover;
-                if items_with_eng.iter().any(|x| !li.path.is_empty() && x.path == li.path) {
-                    continue;
-                }
-                let plain_what = if li.path.starts_with("/private/etc/resolver") {
-                    format!("{} 留下的本地域名解析配置（.local 域名指向已失效，删除不影响你正常上网和现有引擎）", m.engine_name)
-                } else if li.name.contains("Context") {
-                    format!("{} 卸载后留在 Docker 配置里的无效条目（删掉后 docker context ls 不再冒出失效条目）", m.engine_name)
-                } else {
-                    format!("{} 软件已经不在了，这是它留在主目录隐藏处的配置和日志残留", m.engine_name)
-                };
-                let mtime = fxcore::fsutil::mtime_of(&li.path).unwrap_or(0);
-                items_with_eng.push(OrphanItem {
-                    id: li.id.clone(),
-                    path: li.path.clone(),
-                    name: li.name.clone(),
-                    inferred_identifier: li.path.clone(),
-                    size_bytes: li.size_bytes,
-                    size_known: true,
-                    reason: li.reason.clone(),
-                    confidence: li.confidence,
-                    needs_admin: li.needs_admin,
-                    kind_label: "引擎卸载残留".to_string(),
-                    verdict: 0,
-                    plain_source: format!("{}（已卸载）", m.engine_name),
-                    plain_what,
-                    last_modified_ts: mtime,
-                });
-            }
-            let _ = tx.send(WorkerMsg::OrphansLoaded { job_gen, items: items_with_eng.clone() });
-            waker.wake();
-            for it in &items {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let s = fsutil::total_size(&it.path, &cancel);
-                if !cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(WorkerMsg::OrphanItemSize { job_gen, id: it.id.clone(), size: s });
-                    waker.wake();
                 }
             }
             waker.wake();
@@ -1008,41 +728,41 @@ impl FxClearApp {
                 }
             }
             WorkerMsg::DevLoaded { job_gen, items } => {
-                if job_gen != self.dev_gen {
+                if job_gen != self.dev.job_gen {
                     return;
                 }
-                self.dev_loading = false;
-                self.dev_checked = items.iter().filter(|i| i.default_selected && i.enabled).map(|i| i.id.clone()).collect();
-                self.dev_items = items;
+                self.dev.loading = false;
+                self.dev.checked = items.iter().filter(|i| i.default_selected && i.enabled).map(|i| i.id.clone()).collect();
+                self.dev.items = items;
             }
             WorkerMsg::DevItemSize { job_gen, id, size } => {
-                if job_gen != self.dev_gen {
+                if job_gen != self.dev.job_gen {
                     return;
                 }
-                if let Some(it) = self.dev_items.iter_mut().find(|i| i.id == id) {
+                if let Some(it) = self.dev.items.iter_mut().find(|i| i.id == id) {
                     it.size_bytes = size;
                     it.size_known = true;
                 }
             }
             WorkerMsg::OrphanProgress { job_gen, stage, count } => {
-                if job_gen != self.orphan_gen {
+                if job_gen != self.orphan_view.job_gen {
                     return;
                 }
-                self.orphan_stage = format!("{stage}（已找到 {count} 项）");
+                self.orphan_view.stage = format!("{stage}（已找到 {count} 项）");
             }
             WorkerMsg::OrphansLoaded { job_gen, items } => {
-                if job_gen != self.orphan_gen {
+                if job_gen != self.orphan_view.job_gen {
                     return;
                 }
-                self.orphan_items = items;
-                self.orphan_scanning = false;
-                self.orphan_checked.clear(); // 孤儿残留始终默认不勾
+                self.orphan_view.items = items;
+                self.orphan_view.scanning = false;
+                self.orphan_view.checked.clear(); // 孤儿残留始终默认不勾
             }
             WorkerMsg::OrphanItemSize { job_gen, id, size } => {
-                if job_gen != self.orphan_gen {
+                if job_gen != self.orphan_view.job_gen {
                     return;
                 }
-                if let Some(it) = self.orphan_items.iter_mut().find(|i| i.id == id) {
+                if let Some(it) = self.orphan_view.items.iter_mut().find(|i| i.id == id) {
                     it.size_bytes = size;
                     it.size_known = true;
                 }
@@ -1103,14 +823,14 @@ impl FxClearApp {
                 self.procs = list;
             }
                         WorkerMsg::ExcavateStage(stage) => {
-                self.excavate_stage = stage;
+                self.orphan_view.excavate_stage = stage;
             }
             WorkerMsg::ExcavateDone { keyword, items } => {
-                self.excavating = false;
-                self.excavate_stage = format!("考古完成：找到 {} 处与「{keyword}」相关的可疑遗留", items.len());
-                self.excavate_items = items;
-                self.excavate_active = true;
-                self.orphan_checked.clear();
+                self.orphan_view.excavating = false;
+                self.orphan_view.excavate_stage = format!("考古完成：找到 {} 处与「{keyword}」相关的可疑遗留", items.len());
+                self.orphan_view.excavate_items = items;
+                self.orphan_view.excavate_active = true;
+                self.orphan_view.checked.clear();
             }
             WorkerMsg::AgentItemsLoaded(list) => {
                 self.agent_loading = false;
@@ -1146,67 +866,67 @@ impl FxClearApp {
             WorkerMsg::GitInspectResult { result } => {
                 match result {
                     Ok(info) => {
-                        self.git_error.clear();
-                        self.git_path_input = info.path.clone();
-                        self.git_repo = Some(info);
-                        let rp = self.git_repo.as_ref().unwrap().path.clone();
-                        self.git_backups = fxcore::git_cleaner::list_git_backups(Some(&rp));
-                        self.git_legacy_backup_refs = fxcore::git_cleaner::list_backup_ref_names(&rp).len();
+                        self.git.error.clear();
+                        self.git.path_input = info.path.clone();
+                        self.git.repo = Some(info);
+                        let rp = self.git.repo.as_ref().unwrap().path.clone();
+                        self.git.backups = fxcore::git_cleaner::list_git_backups(Some(&rp));
+                        self.git.legacy_backup_refs = fxcore::git_cleaner::list_backup_ref_names(&rp).len();
                     }
                     Err(e) => {
-                        self.git_error = e;
-                        self.git_repo = None;
+                        self.git.error = e;
+                        self.git.repo = None;
                     }
                 }
             }
             WorkerMsg::GitScanStage(stage) => {
-                self.git_scan_stage = stage;
+                self.git.scan_stage = stage;
             }
             WorkerMsg::GitScanDone { result } => {
-                self.git_scanning = false;
+                self.git.scanning = false;
                 match result {
                     Ok((info, blobs)) => {
-                        self.git_error.clear();
-                        self.git_path_input = info.path.clone();
-                        self.git_repo = Some(info);
-                        self.git_checked = blobs.iter().map(|b| b.sha.clone()).collect();
-                        self.git_blobs = blobs;
-                        let rp = self.git_repo.as_ref().unwrap().path.clone();
-                        self.git_backups = fxcore::git_cleaner::list_git_backups(Some(&rp));
-                        self.git_legacy_backup_refs = fxcore::git_cleaner::list_backup_ref_names(&rp).len();
+                        self.git.error.clear();
+                        self.git.path_input = info.path.clone();
+                        self.git.repo = Some(info);
+                        self.git.checked = blobs.iter().map(|b| b.sha.clone()).collect();
+                        self.git.blobs = blobs;
+                        let rp = self.git.repo.as_ref().unwrap().path.clone();
+                        self.git.backups = fxcore::git_cleaner::list_git_backups(Some(&rp));
+                        self.git.legacy_backup_refs = fxcore::git_cleaner::list_backup_ref_names(&rp).len();
                     }
                     Err(e) => {
                         if !e.contains("取消") {
-                            self.git_error = e;
+                            self.git.error = e;
                         }
                     }
                 }
             }
             WorkerMsg::GitCleanStage(stage) => {
-                self.git_clean_stage = stage;
+                self.git.clean_stage = stage;
             }
             WorkerMsg::GitCleanDone { result, summary_text } => {
-                self.git_cleaning = false;
+                self.git.cleaning = false;
                 match result {
                     Ok(r) => {
-                        self.git_last_result = Some(r.clone());
-                        self.git_last_summary = summary_text;
+                        self.git.last_result = Some(r.clone());
+                        self.git.last_summary = summary_text;
                         self.toasts.push(("Git 大文件处理完成".into(), 0));
                         self.start_git_scan_only_blobs();
                     }
                     Err(e) => {
-                        self.git_last_result = None;
-                        self.git_last_summary = e.clone();
+                        self.git.last_result = None;
+                        self.git.last_summary = e.clone();
                         self.toasts.push(("Git 操作未完成，详情见页面说明".into(), 2));
                     }
                 }
             }
             WorkerMsg::GitFinalActionDone { title, message, ok, dot_before, dot_after } => {
-                self.git_action_running = false;
-                self.git_last_result = None;
-                self.git_last_summary = format!("{}：{}", title, message);
+                self.git.action_running = false;
+                self.git.last_result = None;
+                self.git.last_summary = format!("{}：{}", title, message);
                 self.toasts.push((format!("{}：{}", title, if dot_after > 0 { format!("{}（.git 从 {} 变为 {}）", if ok { "成功" } else { "部分完成" }, crate::state::fmt_b(dot_before), crate::state::fmt_b(dot_after)) } else { String::new() }), if ok { 0 } else { 2 }));
-                if let Some(repo) = self.git_repo.clone() {
+                if let Some(repo) = self.git.repo.clone() {
                     self.start_git_inspect_only(&repo.path);
                 }
             }
@@ -1323,23 +1043,23 @@ impl FxClearApp {
             }
             WorkerMsg::PortsLoadedWithRates(list, rates, manual) => {
                 self.ports_loading = false;
-                if !manual && self.port_auto_refresh_paused {
+                if !manual && self.port.auto_refresh_paused {
                     return;
                 }
                 // 同步静态推断预填（微秒级，不主动连端口），保证协议按钮立即可见；后台真实探测随后覆盖
                 let lan_ip_now = self.lan_ips.iter().find(|l| l.is_primary).or_else(|| self.lan_ips.first()).map(|l| l.ip.clone());
                 for b in &list {
-                    if !self.port_protocols.contains_key(&b.id) {
+                    if !self.port.protocols.contains_key(&b.id) {
                         let pnames = b.processes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(",");
                         let static_guess = fxcore::net_info::probe_port_protocol(b.port, &b.proto, "STATIC_ONLY_NO_CONNECT", &b.addr, lan_ip_now.as_deref(), &pnames);
-                        self.port_protocols.insert(b.id.clone(), static_guess);
+                        self.port.protocols.insert(b.id.clone(), static_guess);
                     }
                 }
                 // 清理已不存在的端口协议缓存，避免无限增长
                 let alive: std::collections::HashSet<&str> = list.iter().map(|b| b.id.as_str()).collect();
-                self.port_protocols.retain(|k, _| alive.contains(k.as_str()));
+                self.port.protocols.retain(|k, _| alive.contains(k.as_str()));
                 self.last_port_rates = rates;
-                self.ports = list;
+                self.port.list = list;
             }
             WorkerMsg::UpdateCheckResult(res) => {
                 self.update_checking = false;
@@ -1373,18 +1093,18 @@ impl FxClearApp {
                 }
             }
             WorkerMsg::BrewMarketLoaded(items) => {
-                self.brew_market_items = items;
-                self.brew_market_loaded = true;
-                self.brew_market_loading = false;
+                self.brew.market_items = items;
+                self.brew.market_loaded = true;
+                self.brew.market_loading = false;
             }
             WorkerMsg::BrewSearchFinished { query, result } => {
-                self.brew_search_loading = false;
-                self.brew_last_searched_query = query;
+                self.brew.search_loading = false;
+                self.brew.last_searched_query = query;
                 match result {
                     Ok(items) => {
                         let n = items.len();
-                        self.brew_search_results = items;
-                        self.brew_tab_idx = 3;
+                        self.brew.search_results = items;
+                        self.brew.tab_idx = 3;
                         self.toasts.push((format!("全市场搜索完成：找到 {} 个匹配项", n), 0));
                     }
                     Err(e) => {
@@ -1393,17 +1113,17 @@ impl FxClearApp {
                 }
             }
             WorkerMsg::BrewActionLog(line) => {
-                self.brew_action_logs.push(line);
-                if self.brew_action_logs.len() > 600 {
-                    let excess = self.brew_action_logs.len() - 600;
-                    self.brew_action_logs.drain(0..excess);
+                self.brew.action_logs.push(line);
+                if self.brew.action_logs.len() > 600 {
+                    let excess = self.brew.action_logs.len() - 600;
+                    self.brew.action_logs.drain(0..excess);
                 }
-                self.brew_log_expanded = true;
+                self.brew.log_expanded = true;
             }
             WorkerMsg::BrewActionDone { summary, is_err } => {
-                self.brew_action_running = false;
+                self.brew.action_running = false;
                 self.toasts.push((summary.clone(), if is_err { 2 } else { 0 }));
-                self.brew_action_logs.push(format!("==> {}", summary));
+                self.brew.action_logs.push(format!("==> {}", summary));
                 // 安装/卸载完成后后台刷新精选与搜索结果里的已安装状态
                 self.refresh_brew_installed_badges();
             }
@@ -1442,55 +1162,62 @@ impl FxClearApp {
                 }
             }
             WorkerMsg::ThreadsLiveLoaded { job_gen, pid, list } => {
-                if job_gen == self.thread_live_gen && self.thread_target_pid == Some(pid) {
-                    self.thread_live_list = list;
-                    self.thread_live_loading = false;
-                    self.thread_live_err.clear();
+                if job_gen == self.threads.live_gen && self.threads.target_pid == Some(pid) {
+                    self.threads.live_list = list;
+                    self.threads.live_loading = false;
+                    self.threads.live_err.clear();
                 }
             }
             WorkerMsg::ThreadStacksLoaded { job_gen, pid, result } => {
-                if job_gen == self.thread_stacks_gen && self.thread_target_pid == Some(pid) {
-                    self.thread_stacks_loading = false;
+                if job_gen == self.threads.stacks_gen && self.threads.target_pid == Some(pid) {
+                    self.threads.stacks_loading = false;
                     match result {
                         Ok(stacks) => {
-                            self.thread_stacks = stacks.into_iter().map(|s| (s.tid, s)).collect();
-                            self.thread_stacks_at = Some(std::time::Instant::now());
-                            self.thread_live_err.clear();
+                            self.threads.stacks = stacks.into_iter().map(|s| (s.tid, s)).collect();
+                            self.threads.stacks_at = Some(std::time::Instant::now());
+                            self.threads.live_err.clear();
                         }
                         Err(e) => {
-                            self.thread_live_err = e;
+                            self.threads.live_err = e;
                         }
                     }
                 }
             }
             WorkerMsg::ThreadDiagStage { job_gen, stage } => {
-                if job_gen == self.thread_diag_gen { self.thread_diag_stage = stage; }
+                if job_gen == self.threads.diag_gen { self.threads.diag_stage = stage; }
             }
             WorkerMsg::ThreadDiagDone { job_gen, result } => {
-                if job_gen == self.thread_diag_gen {
-                    self.thread_diag_loading = false;
+                if job_gen == self.threads.diag_gen {
+                    self.threads.diag_loading = false;
                     match result {
                         Ok(diag) => {
                             // 把最新一轮抓栈同步进快照供点击查看
                             let last_tid_pick = diag.ring_tids.first().copied().or_else(|| diag.rows.iter().find(|r| r.is_lock_stalled).map(|r| r.tid)).or_else(|| diag.rows.first().map(|r| r.tid));
-                            self.thread_stacks = diag.rows.iter().map(|r| (r.tid, fxcore::thread_analyzer::SampledThread {
+                            self.threads.stacks = diag.rows.iter().map(|r| (r.tid, fxcore::thread_analyzer::SampledThread {
                                 tid: r.tid, label: r.name.clone(), queue_label: r.queue_label.clone(), frames: r.frames.clone(),
                             })).collect();
-                            self.thread_stacks_at = Some(std::time::Instant::now());
-                            self.thread_selected_tid = last_tid_pick;
+                            self.threads.stacks_at = Some(std::time::Instant::now());
+                            self.threads.selected_tid = last_tid_pick;
                             self.toasts.push((if diag.verdict == fxcore::thread_analyzer::DeadlockVerdict::NoDeadlock {
                                 "死锁侦探扫描完成：未发现死锁".to_string()
                             } else {
                                 format!("死锁侦探：{}", diag.verdict.label())
                             }, if diag.verdict == fxcore::thread_analyzer::DeadlockVerdict::NoDeadlock { 0 } else { 1 }));
-                            self.thread_diag = Some(diag);
+                            self.threads.diag = Some(diag);
                         }
                         Err(e) => {
-                            self.thread_live_err = e.clone();
+                            self.threads.live_err = e.clone();
                             self.toasts.push((format!("线程分析未完成：{}", e), 2));
                         }
                     }
                 }
+            }
+            WorkerMsg::DepSlimLoaded(items) => {
+                self.dep_slim.loading = false;
+                self.dep_slim.started = true;
+                self.dep_slim.checked = items.iter().map(|i| i.path.clone()).collect();
+                self.dep_slim.stage = format!("共找到 {} 个闲置依赖目录", items.len());
+                self.dep_slim.items = items;
             }
             WorkerMsg::ZombieScanStage(s) => {
                 self.zombie_stage = s;
@@ -1507,16 +1234,16 @@ impl FxClearApp {
                 self.zombie_stage = format!("扫描完成：共 {} 个构建目录", self.zombie_items.len());
             }
             WorkerMsg::DupScanStage(s) => {
-                self.dup_stage = s;
+                self.dedup.stage = s;
             }
             WorkerMsg::DupScanDone(groups) => {
-                self.dup_loading = false;
-                self.dup_started = true;
-                self.dup_checked = fxcore::dedup_cleaner::default_selected_dup_paths(&groups);
-                self.dup_groups = groups;
-                self.dup_keep_policy_applied = self.dup_keep_idx;
-                let reclaim: u64 = self.dup_groups.iter().map(|g| g.reclaimable_bytes()).sum();
-                self.dup_stage = format!("共 {} 组重复，预计可省 {}", self.dup_groups.len(), fxcore::models::format_bytes(reclaim));
+                self.dedup.loading = false;
+                self.dedup.started = true;
+                self.dedup.checked = fxcore::dedup_cleaner::default_selected_dup_paths(&groups);
+                self.dedup.groups = groups;
+                self.dedup.keep_policy_applied = self.dedup.keep_idx;
+                let reclaim: u64 = self.dedup.groups.iter().map(|g| g.reclaimable_bytes()).sum();
+                self.dedup.stage = format!("共 {} 组重复，预计可省 {}", self.dedup.groups.len(), fxcore::models::format_bytes(reclaim));
             }
             WorkerMsg::VaultAutoPurged(rep) => {
                 self.vault_task_running = false;
@@ -1527,6 +1254,16 @@ impl FxClearApp {
                 }
             }
             WorkerMsg::UploadTick(snap) => {
+                // 进化 2：实时累计今日公网流量去向账本（即使稍后切换页面，只要监控在跑就不丢账，且落盘跨重启保留）
+                self.ledger.tracker.feed_snapshot(&snap, fxcore::upload_ledger::today_ymd().len() as u64 * 0 + now_epoch_millis_u64());
+                let l_now = std::time::Instant::now();
+                let ledger_refresh_due = self.ledger.last_refresh.map(|t| t.elapsed() >= std::time::Duration::from_secs(2)).unwrap_or(true);
+                if ledger_refresh_due {
+                    self.ledger.last_refresh = Some(l_now);
+                    self.ledger.rows = self.ledger.tracker.sorted_public_entries().into_iter().take(20).collect();
+                    self.ledger.total_public = self.ledger.tracker.total_public_bytes();
+                    self.ledger.tracker.save();
+                }
                 if !self.upload_paused {
                     self.upload_snapshot = Some(snap);
                     self.upload_tick_count = self.upload_tick_count.saturating_add(1);
@@ -1544,13 +1281,15 @@ impl FxClearApp {
                 self.net_routes = Some(routes);
             }
             WorkerMsg::PortProtocolsDone(map) => {
-                self.port_protocol_probing = false;
+                self.port.protocol_probing = false;
                 for (k, v) in map {
-                    self.port_protocols.insert(k, v);
+                    self.port.protocols.insert(k, v);
                 }
             }
             WorkerMsg::SocialRunningMap(m) => {
-                self.social_running_cache = m;
+                if !self.social_running_auto_paused {
+                    self.social_running_cache = m;
+                }
             }
             WorkerMsg::SocialItemsLoaded(list) => {
                 self.social_loading = false;
@@ -1601,7 +1340,7 @@ impl FxClearApp {
             }
             WorkerMsg::VaultTaskDone { label, mode, toast_msg, report } => {
                 self.vault_task_running = false;
-                self.git_action_running = false;
+                self.git.action_running = false;
                 let rec = make_record(&label, mode, &report);
                 let _ = append_history(&rec);
                 self.history = load_history();
@@ -1664,6 +1403,7 @@ impl FxClearApp {
                         }
                     }
                     ExecKind::CleanDev => {
+                        self.dep_slim.items.retain(|i| fxcore::models::path_exists(&i.path));
                         self.start_dev_load();
                     }
                     ExecKind::CleanSocial => {
@@ -1681,21 +1421,22 @@ impl FxClearApp {
                         self.zombie_checked.retain(|id| fxcore::models::path_exists(id));
                     }
                     ExecKind::CleanDedup => {
-                        for g in &mut self.dup_groups {
+                        for g in &mut self.dedup.groups {
                             g.files.retain(|f| fxcore::models::path_exists(&f.path));
                         }
-                        self.dup_groups.retain(|g| g.files.len() >= 2);
-                        for g in &mut self.dup_groups {
+                        self.dedup.groups.retain(|g| g.files.len() >= 2);
+                        for g in &mut self.dedup.groups {
                             if g.keep_index >= g.files.len() { g.keep_index = g.files.len() - 1; }
                         }
-                        self.dup_checked.retain(|p| fxcore::models::path_exists(p));
+                        self.dedup.checked.retain(|p| fxcore::models::path_exists(p));
                     }
                     ExecKind::CleanOrphans => {
-                        self.orphan_items.retain(|it| {
-                            let keep = fxcore::models::path_exists(&it.path);
-                            if !keep {
-                                self.orphan_checked.remove(&it.id);
-                            }
+                        self.orphan_view.items.retain(|it| {
+                            let keep = match &it.action {
+                                fxcore::models::RemovalAction::Path(p) => fxcore::models::path_exists(p.as_str()),
+                                _ => !self.orphan_view.checked.contains(&it.id),
+                            };
+                            if !keep { self.orphan_view.checked.remove(&it.id); }
                             keep
                         });
                     }
@@ -1741,4 +1482,8 @@ impl FxClearApp {
     pub fn font_preset_is_builtin(&self) -> bool {
         self.config.font_preset != "system"
     }
+}
+
+fn now_epoch_millis_u64() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }

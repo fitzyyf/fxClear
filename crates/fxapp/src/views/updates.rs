@@ -37,20 +37,15 @@ pub fn render_updates_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let (macos_ver, macos_build, safari_ver) = current_versions_cached();
     let mut copy_toast: Option<String> = None;
 
-    ui.column().w_fill().fill().px(20).py(14).gap(12).children(|ui| {
-        // 顶部标题栏
+    ui.column().w_fill().fill().px(20).py(8).gap(10).children(|ui| {
+        // 子模块操作条（大标题统一由上层「应用管理」提供，避免重复）
         ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.column().gap(2).children(|ui| {
-                ui.text("应用更新").font_bold().text_size(21);
-                ui.text("系统自带应用随 macOS 升级，商店应用走 App Store，Brew 包走官方 brew · 只把真正有新版本的软件列入下方清单").text_sm().muted();
-            });
-            ui.row().gap(8).items_center().children(|ui| {
-                if app.updates_checking || app.sys_update_checking {
-                    if ui.button("正在检查…").small().outline().disabled(true).clicked() {}
-                } else if ui.button("检查全部更新").icon(cpui::IconName::Refresh).small().primary().disabled(app.upgrading).clicked() {
-                    app.start_check_updates();
-                }
-            });
+            ui.text("只列有新版本的软件（系统 / 商店 / Brew）").text_sm().muted();
+            if app.updates_checking || app.sys_update_checking {
+                ui.button("正在检查…").small().outline().disabled(true);
+            } else if ui.button("检查更新").icon(cpui::IconName::Refresh).small().primary().disabled(app.upgrading).clicked() {
+                app.start_check_updates();
+            }
         });
 
         ui.scroll().w_fill().h_fill().children(|ui| {
@@ -202,7 +197,7 @@ pub fn render_updates_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     let scroll_to_bottom = app.upgrade_scroll_bottom;
                     let bg = ui.theme().muted;
                     let border = ui.theme().border;
-                    let (_, area) = ui.container(Style::column().w_fill().h(150.0).bg(bg).rounded(12.0).border(1, border).p(8)).children_with_response(|ui| {
+                    let (_, area) = ui.container(Style::column().w_fill().h(150.0).bg(bg).rounded(6.0).border(1, border).p(8)).children_with_response(|ui| {
                         ui.scroll().w_fill().h_fill().children(|ui| {
                             if logs.is_empty() {
                                 ui.text("尚未执行升级命令。升级输出会实时显示在这里。").text_sm().mono().muted();
@@ -263,7 +258,7 @@ fn draw_system_update_card(
             }
         });
 
-        ui.text("Safari、备忘录、日历、邮件、信息、照片、终端等 macOS 自带应用不支持单独在商店或 Brew 更新，全部随 macOS 系统版本（或 Safari 独立安全补丁）一同升级。").text_sm().muted().w_fill();
+        ui.text("系统自带应用随 macOS 系统更新一起升级，不支持单独在商店或 Brew 更新").text_sm().muted().w_fill();
 
         // 检测状态内容
         if app.sys_update_checking {
@@ -394,7 +389,7 @@ fn draw_app_store_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 }
             } else {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("未安装 mas（App Store 命令行工具）时，macOS 不开放商店应用的最新版本查询接口，因此不会把「未升级」应用混进下方列表。").text_sm().muted().w_fill();
+                    ui.text("未安装 mas（App Store 命令行工具）时无法查询商店版本，不会把未知项混进列表").text_sm().muted().w_fill();
                     if ui.button("去软件市场装 mas").small().ghost().clicked() {
                         go_market_mas = true;
                     }
@@ -410,7 +405,7 @@ fn draw_app_store_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     }
     if go_market_mas {
         app.page = 15;
-        app.brew_search_query = "mas".into();
+        app.brew.search_query = "mas".into();
         app.start_brew_search("mas");
     }
     if upgrade_all_mas {

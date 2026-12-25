@@ -176,6 +176,7 @@ pub enum RemovalAction {
     Path(String),
     Command(Vec<String>),
     PkgutilForget(String),
+    DockRemove(String),
 }
 
 impl RemovalAction {
@@ -184,6 +185,7 @@ impl RemovalAction {
             Self::Path(p) => format!("path:{p}"),
             Self::Command(c) => format!("cmd:{}", c.join(" ")),
             Self::PkgutilForget(id) => format!("pkg:{id}"),
+            Self::DockRemove(p) => format!("dock:{p}"),
         }
     }
 }
@@ -352,7 +354,11 @@ pub struct OrphanItem {
     pub plain_what: String,    // 人话一句话解释它是什么、删了会怎样
     #[serde(default)]
     pub last_modified_ts: i64, // 最后写入/修改时间戳（秒），用于时间画像与近期活跃保护
+    /// 执行动作（真实路径文件为 Path，已卸载回执为 PkgutilForget，Dock 失效图标为 DockRemove）
+    #[serde(default = "default_path_action")]
+    pub action: RemovalAction,
 }
+fn default_path_action() -> RemovalAction { RemovalAction::Path(String::new()) }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryRecord {
@@ -367,6 +373,10 @@ pub struct HistoryRecord {
     pub failed_count: usize,
     pub freed_bytes: u64,
     pub trashed_bytes: u64,
+    #[serde(default)]
+    pub vault_stored_count: usize,
+    #[serde(default)]
+    pub vault_stored_bytes: u64,
     pub failures: Vec<String>,
 }
 

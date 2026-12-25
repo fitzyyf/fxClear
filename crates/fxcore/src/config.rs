@@ -54,7 +54,13 @@ pub struct AppConfig {
     /// 保险箱自动过期清理天数：0 = 不自动清理（默认），否则 30/90/180 天自动彻底释放过期批次
     #[serde(default)]
     pub vault_auto_purge_days: u32,
+    /// 磁盘水位自洁守护：可用空间低于阈值时自动清理安全纯下载缓存（默认关闭，需用户主动开启）
+    #[serde(default)]
+    pub auto_guard_enabled: bool,
+    #[serde(default = "d_auto_guard_gb")]
+    pub auto_guard_min_free_gb: u32,
 }
+fn d_auto_guard_gb() -> u32 { 50 }
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -76,6 +82,8 @@ impl Default for AppConfig {
             apps_list_width: d_apps_list_width(),
             warm_animations: true,
             vault_auto_purge_days: 0,
+            auto_guard_enabled: false,
+            auto_guard_min_free_gb: 50,
         }
     }
 }

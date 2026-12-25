@@ -652,7 +652,6 @@ fn collect_pkg_receipts(matcher: &LeftoverMatcher, target_std: &str, c: &mut Col
     pkg_ids.sort();
     pkg_ids.dedup();
 
-    let mut file_probe_count = 0;
     for pkgid in pkg_ids {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -671,51 +670,44 @@ fn collect_pkg_receipts(matcher: &LeftoverMatcher, target_std: &str, c: &mut Col
         item.needs_admin = true;
         c.add_pre_sized(item, bom_size);
 
-        // 查询 pkg 安装清单中非 .app 的系统目录（取顶层归属目录，避免列出成千上万个内部文件）
-        if file_probe_count < 6 {
-            file_probe_count += 1;
-            let res = fsutil::run_process("/usr/sbin/pkgutil", &["--files", &pkgid], 6);
-            if res.ok() {
-                let mut top_dirs: HashSet<String> = HashSet::new();
-                for rel in res.stdout.lines().take(5000) {
-                    let rel = rel.trim();
-                    if rel.is_empty() {
-                        continue;
-                    }
-                    let full = format!("/{rel}");
-                    if !full.starts_with("/Library/") && !full.starts_with("/usr/local/") {
-                        continue;
-                    }
-                    if full.contains(".app/") || full == target_std {
-                        continue;
-                    }
-                    // 取 /Library/Application Support/X/Y 或 /Library/Sub/X 或 /usr/local/X 这种高层目录测试归属
-                    let parts: Vec<&str> = full.trim_start_matches('/').split('/').collect();
-                    let candidate = if parts.len() >= 3 && parts[0] == "Library" && parts[1] == "Application Support" {
-                        // 若 parts[2] 是厂商名，尝试 parts[2]/parts[3]
-                        if parts.len() >= 4 && shared_vendors().contains(parts[2].to_lowercase().as_str()) {
-                            format!("/Library/Application Support/{}/{}", parts[2], parts[3])
-                        } else {
-                            format!("/Library/Application Support/{}", parts[2])
-                        }
-                    } else if parts.len() >= 2 && parts[0] == "usr" {
-                        format!("/usr/local/{}", parts.get(2).unwrap_or(&""))
-                    } else if parts.len() >= 2 {
-                        format!("/Library/{}", parts.get(1).unwrap_or(&""))
-                    } else {
-                        continue;
-                    };
-                    if candidate.ends_with('/') || c.items.contains_key(&format!("path:{candidate}")) {
-                        continue;
-                    }
-                    if matcher.evaluate(&candidate, LeftoverCategory::SystemSupport, false, false).is_some() {
-                        top_dirs.insert(candidate);
-                    }
+        // 查询 pkg 安装清单中非 .app 的系统目录（按 pkgutil --pkg-info 的 volume+location 正确拼接前缀，不再漏掉非根目录安装路径）
+        let ri = fsutil::run_process("/usr/sbin/pkgutil", &["--pkg-info", &pkgid], 5);
+        let meta = crate::pkg_residue::parse_pkg_info_text(&pkgid, &ri.stdout);
+        let res = fsutil::run_process("/usr/sbin/pkgutil", &["--files", &pkgid], 8);
+        if res.ok() {
+            let mut top_dirs: HashSet<String> = HashSet::new();
+            for rel in res.stdout.lines() {
+                let Some(full_pb) = crate::pkg_residue::resolve_pkg_file_path(&meta, rel) else { continue };
+                if crate::pkg_residue::enclosing_app_bundle(&full_pb).is_some() { continue; }
+                let full = full_pb.to_string_lossy().into_owned();
+                if !full.starts_with("/Library/") && !full.starts_with("/usr/local/") && !full.starts_with("/opt/") {
+                    continue;
                 }
-                for td in top_dirs {
-                    if fsutil::exists_no_follow(&td) {
-                        c.add_path(&td, LeftoverCategory::SystemSupport, RiskLevel::Caution, true, format!("pkg 包 {pkgid} 安装清单记录写入"), 0.9);
+                if full == target_std || !fsutil::exists_no_follow(&full) { continue; }
+                let parts: Vec<&str> = full.trim_start_matches('/').split('/').collect();
+                let candidate = if parts.len() >= 3 && parts[0] == "Library" && parts[1] == "Application Support" {
+                    if parts.len() >= 4 && shared_vendors().contains(parts[2].to_lowercase().as_str()) {
+                        format!("/Library/Application Support/{}/{}", parts[2], parts[3])
+                    } else {
+                        format!("/Library/Application Support/{}", parts[2])
                     }
+                } else if parts.len() >= 3 && parts[0] == "usr" && parts[1] == "local" {
+                    format!("/usr/local/{}", parts[2])
+                } else if parts.len() >= 2 {
+                    format!("/Library/{}", parts.get(1).unwrap_or(&""))
+                } else {
+                    continue;
+                };
+                if candidate.ends_with('/') || candidate == "/usr/local" || candidate == "/Library" || c.items.contains_key(&format!("path:{candidate}")) {
+                    continue;
+                }
+                if matcher.evaluate(&candidate, LeftoverCategory::SystemSupport, false, false).is_some() {
+                    top_dirs.insert(candidate);
+                }
+            }
+            for td in top_dirs {
+                if fsutil::exists_no_follow(&td) {
+                    c.add_path(&td, LeftoverCategory::SystemSupport, RiskLevel::Caution, true, format!("pkg 包 {pkgid} 安装清单记录写入（已核对真实安装位置）"), 0.9);
                 }
             }
         }

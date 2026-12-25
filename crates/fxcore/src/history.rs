@@ -47,6 +47,8 @@ pub fn make_record(title: &str, mode: RemovalMode, report: &RemovalReport) -> Hi
         failed_count: report.failed_count,
         freed_bytes: report.freed_bytes,
         trashed_bytes: report.trashed_bytes,
+        vault_stored_count: report.vault_stored_count,
+        vault_stored_bytes: report.vault_stored_bytes,
         failures: report.failures.clone(),
     }
 }
@@ -115,7 +117,7 @@ mod delete_tests {
         let mk = |id: &str, title: &str| HistoryRecord {
             id: id.into(), timestamp: 1, date_text: "2026".into(), title: title.into(),
             mode: "保险箱暂存".into(), requested_count: 1, trashed_count: 0, deleted_count: 1,
-            failed_count: 0, freed_bytes: 10, trashed_bytes: 0, failures: vec![],
+            failed_count: 0, freed_bytes: 10, trashed_bytes: 0, vault_stored_count: 0, vault_stored_bytes: 0, failures: vec![],
         };
         // 磁盘顺序: r1(最早), r2, r3(最新)；展示顺序是 r3, r2, r1
         let newest_first = vec![mk("r3", "最新"), mk("r2", "中间"), mk("r1", "最早")];
@@ -140,7 +142,7 @@ mod file_io_tests {
         let mk = |id: &str, title: &str| HistoryRecord {
             id: id.into(), timestamp: 1, date_text: "2026-12-22".into(), title: title.into(),
             mode: "保险箱暂存".into(), requested_count: 1, trashed_count: 0, deleted_count: 1,
-            failed_count: 0, freed_bytes: 100, trashed_bytes: 0, failures: vec![],
+            failed_count: 0, freed_bytes: 100, trashed_bytes: 0, vault_stored_count: 0, vault_stored_bytes: 0, failures: vec![],
         };
         let initial = vec![mk("A", "甲记录"), mk("B", "乙记录"), mk("C", "丙记录")];
         write_all_history_to(&fpath, &initial).unwrap();
@@ -164,5 +166,40 @@ mod file_io_tests {
         assert_eq!(fs::read_to_string(&fpath).unwrap(), "");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// 历史记录成功处理总项数（彻底删除 + 移入废纸篓 + 保险箱暂存）
+pub fn ok_item_count(r: &crate::models::HistoryRecord) -> usize {
+    r.deleted_count + r.trashed_count + r.vault_stored_count
+}
+
+/// 历史记录空间口径的诚实说明（区分真正释放磁盘、废纸篓待清倒与保险箱暂存，绝不把暂存混作已释放）
+pub fn space_summary_line(r: &crate::models::HistoryRecord) -> String {
+    let mut parts = Vec::new();
+    if r.freed_bytes > 0 { parts.push(format!("已释放磁盘 {}", crate::models::format_bytes(r.freed_bytes))); }
+    if r.trashed_bytes > 0 { parts.push(format!("废纸篓待清倒 {}", crate::models::format_bytes(r.trashed_bytes))); }
+    if r.vault_stored_bytes > 0 { parts.push(format!("保险箱暂存 {}（可还原）", crate::models::format_bytes(r.vault_stored_bytes))); }
+    if parts.is_empty() {
+        if ok_item_count(r) > 0 { "已处理（注销账本类操作不占文件体积）".to_string() } else { "本次无成功移除项".to_string() }
+    } else {
+        parts.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_history_line_without_vault_fields_still_loads_cleanly() {
+        // 模拟 v0.6.0 旧版写入的 history.jsonl（没有 vault_stored_count / vault_stored_bytes）
+        let legacy = r#"{"id":"1-1","timestamp":1766000000,"date_text":"2026-12-20 10:00:00","title":"旧版清理","mode":"彻底删除","requested_count":2,"trashed_count":0,"deleted_count":2,"failed_count":0,"freed_bytes":1024,"trashed_bytes":0,"failures":[]}"#;
+        let r: HistoryRecord = serde_json::from_str(legacy).expect("老版本清理历史记录必须向后兼容无损反序列化");
+        assert_eq!(r.deleted_count, 2);
+        assert_eq!(r.freed_bytes, 1024);
+        assert_eq!(r.vault_stored_count, 0);
+        assert_eq!(r.vault_stored_bytes, 0);
+        assert!(space_summary_line(&r).contains("已释放磁盘"));
     }
 }

@@ -13,7 +13,7 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.request_repaint_after(Duration::from_millis(33));
     // 每 3.5 秒自动刷新一次端口与实时流量（后台异步执行，不卡动画）
     let due = app.last_port_refresh.map(|t| t.elapsed() >= Duration::from_millis(3500)).unwrap_or(true);
-    if due && !app.ports_loading && app.port_pending_kill.is_none() && !app.port_auto_refresh_paused {
+    if due && !app.ports_loading && app.port.pending_kill.is_none() && !app.port.auto_refresh_paused {
         app.start_port_refresh(false, false);
     }
 
@@ -24,13 +24,13 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         app.start_public_ip_refresh(false);
     }
     // 若列表中有端口尚未完成真实协议探测，间隔 10 秒节流后后台并发探测（绝不卡界面）
-    let has_unconfirmed = app.ports.iter().take(80).any(|b| {
-        app.port_protocols.get(&b.id).map(|x| x.badge_label.contains("推断")).unwrap_or(true)
+    let has_unconfirmed = app.port.list.iter().take(80).any(|b| {
+        app.port.protocols.get(&b.id).map(|x| x.badge_label.contains("推断")).unwrap_or(true)
     });
-    if has_unconfirmed && !app.port_protocol_probing && !app.port_auto_refresh_paused
-        && app.port_proto_next_try.map(|t| t.elapsed() >= Duration::from_secs(10)).unwrap_or(true)
+    if has_unconfirmed && !app.port.protocol_probing && !app.port.auto_refresh_paused
+        && app.port.proto_next_try.map(|t| t.elapsed() >= Duration::from_secs(10)).unwrap_or(true)
     {
-        app.port_proto_next_try = Some(std::time::Instant::now());
+        app.port.proto_next_try = Some(std::time::Instant::now());
         app.start_port_protocol_probe(true);
     }
 
@@ -41,7 +41,7 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         }
     }
 
-    let external_count = app.ports.iter().filter(|b| b.has_external_access).count();
+    let external_count = app.port.list.iter().filter(|b| b.has_external_access).count();
 
     ui.column().w_fill().h_fill().px(20).py(14).gap(10).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
@@ -61,11 +61,11 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 let t_acc_c = ui.theme().accent;
                 ui.text(format!("↓ {}", format_throughput(app.flow_monitor.rx_bps))).text_sm().font_semibold().mono().text_color(t_succ_c);
                 ui.text(format!("↑ {}", format_throughput(app.flow_monitor.tx_bps))).text_sm().font_semibold().mono().text_color(t_acc_c);
-                if ui.button(if app.port_auto_refresh_paused { "继续自动刷新" } else { "暂停刷新" }).small().ghost().tooltip("锁定当前端口快照，方便慢慢查看详情（不影响手动刷新）").clicked() {
-                    app.port_auto_refresh_paused = !app.port_auto_refresh_paused;
+                if ui.button(if app.port.auto_refresh_paused { "继续自动刷新" } else { "暂停刷新" }).small().ghost().tooltip("锁定当前端口快照，方便慢慢查看详情（不影响手动刷新）").clicked() {
+                    app.port.auto_refresh_paused = !app.port.auto_refresh_paused;
                 }
-                if ui.button(if app.port_star_collapsed { "展开全球地图 ▾" } else { "收起全球地图 ▴" }).small().ghost().clicked() {
-                    app.port_star_collapsed = !app.port_star_collapsed;
+                if ui.button(if app.port.star_collapsed { "展开全球地图 ▾" } else { "收起全球地图 ▴" }).small().ghost().clicked() {
+                    app.port.star_collapsed = !app.port.star_collapsed;
                 }
                 if app.ports_loading {
                     ui.spinner();
@@ -79,40 +79,40 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
 
         // ===== 全球地图作为主背景，端口节点、代理跳转与出口 IP 悬浮层直接显示在地图上 =====
-        if !app.port_star_collapsed {
+        if !app.port.star_collapsed {
             draw_world_map_ports_view(app, ui);
         }
 
         // 过滤栏（单行整合：搜索框 + Tab + 外部访问 + 常用端口快捷胶囊 + 两个过滤勾选）
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text_input(&mut app.port_search).placeholder("搜索端口、进程或 IP…").icon(cpui::IconName::Search).w_fill();
-            if !app.port_search.is_empty() && ui.button("✕").small().ghost().tooltip("清除搜索，显示全部端口").clicked() {
-                app.port_search.clear();
-                app.port_map_selected.clear();
+            ui.text_input(&mut app.port.search).placeholder("搜索端口、进程或 IP…").icon(cpui::IconName::Search).w_fill();
+            if !app.port.search.is_empty() && ui.button("✕").small().ghost().tooltip("清除搜索，显示全部端口").clicked() {
+                app.port.search.clear();
+                app.port.map_selected.clear();
             }
-            ui.tabs(&mut app.port_listen_tab, &[(0usize, "全部"), (1, "仅监听")]);
-            if ui.button(if app.port_only_external { "✓ 外部访问" } else { "外部访问" }).small().outline().clicked() {
-                app.port_only_external = !app.port_only_external;
+            ui.tabs(&mut app.port.listen_tab, &[(0usize, "全部"), (1, "仅监听")]);
+            if ui.button(if app.port.only_external { "✓ 外部访问" } else { "外部访问" }).small().outline().clicked() {
+                app.port.only_external = !app.port.only_external;
             }
             for (pnum, label) in [(3000, "3000"), (8080, "8080"), (3306, "MySQL"), (22, "SSH")] {
                 if ui.button(label).small().ghost().clicked() {
-                    app.port_search = pnum.to_string();
+                    app.port.search = pnum.to_string();
                 }
             }
-            ui.checkbox(&mut app.port_only_lan, "局域网");
-            ui.checkbox(&mut app.port_flow_only, "有流量");
+            ui.checkbox(&mut app.port.only_lan, "局域网");
+            ui.checkbox(&mut app.port.flow_only, "有流量");
         });
-        if (app.port_listen_tab == 1) != app.port_only_listen {
-            app.port_only_listen = app.port_listen_tab == 1;
+        if (app.port.listen_tab == 1) != app.port.only_listen {
+            app.port.only_listen = app.port.listen_tab == 1;
             app.start_port_refresh(true, false);
         }
 
-        let q = app.port_search.trim().to_lowercase();
+        let q = app.port.search.trim().to_lowercase();
         let port_exact: Option<u16> = q.parse::<u16>().ok();
-        let filtered: Vec<PortBinding> = app.ports.iter().filter(|b| {
-            if app.port_only_external && !b.has_external_access { return false; }
-            if app.port_only_lan && !b.exposed_lan { return false; }
-            if app.port_flow_only && (b.rx_bps + b.tx_bps) < 1.0 { return false; }
+        let filtered: Vec<PortBinding> = app.port.list.iter().filter(|b| {
+            if app.port.only_external && !b.has_external_access { return false; }
+            if app.port.only_lan && !b.exposed_lan { return false; }
+            if app.port.flow_only && (b.rx_bps + b.tx_bps) < 1.0 { return false; }
             if q.is_empty() { return true; }
             if port_exact == Some(b.port) { return true; }
             if b.port.to_string().contains(&q) { return true; }
@@ -141,7 +141,7 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     });
 
     // 端口「强制结束」二次确认弹窗在页面根级渲染：绝不因列表刷新/筛选/滚动而丢失弹窗
-    if let Some((pid, port_no)) = app.port_pending_kill {
+    if let Some((pid, port_no)) = app.port.pending_kill {
         if !ui.is_dialog_open("fxclear_port_kill_confirm") {
             ui.open_dialog("fxclear_port_kill_confirm");
         }
@@ -153,12 +153,12 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             .confirmed()
         {
             app.exec_signal_process(pid, true);
-            app.port_pending_kill = None;
+            app.port.pending_kill = None;
             app.toasts.push((format!("已向 PID {} 发送强制结束信号", pid), 1));
             app.start_port_refresh(true, true);
         }
         if ui.dialog_dismissed("fxclear_port_kill_confirm") {
-            app.port_pending_kill = None;
+            app.port.pending_kill = None;
         }
     }
 }
@@ -171,7 +171,7 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         paint_world_map_base, pulse_rings, project_into_map,
     };
 
-    let mut topo: Vec<PortBinding> = app.ports.iter()
+    let mut topo: Vec<PortBinding> = app.port.list.iter()
         .filter(|b| b.state == "LISTEN" || b.proto == "UDP")
         .cloned()
         .collect();
@@ -231,8 +231,8 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let use_proxy_exit = routes.as_ref().map(|r| r.is_using_proxy()).unwrap_or(false);
     let proxy_status = routes.as_ref().map(|r| r.proxy.clone());
 
-    let sel_id = app.port_map_selected.clone();
-    let search_q = app.port_search.clone();
+    let sel_id = app.port.map_selected.clone();
+    let search_q = app.port.search.clone();
     let particles = app.flow_particles.clone();
     let animate_on = app.config.warm_animations;
     let lan_list = app.lan_ips.clone();
@@ -255,7 +255,7 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             let search_for_paint = search_q.clone();
             let particles_for_paint = particles.clone();
             let anim_for_paint = animate_on;
-            let hover_for_paint = app.port_map_hovered.clone();
+            let hover_for_paint = app.port.map_hovered.clone();
             let ports_for_bubble = topo.clone();
 
             let map_resp = ui.canvas(Sizing::FILL, map_h).track_pointer().paint(move |p| {
@@ -456,7 +456,7 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             {
                 let w = map_resp.rect().w;
                 let h = map_resp.rect().h;
-                app.port_map_screen_nodes.clear();
+                app.port.map_screen_nodes.clear();
                 if w >= 200.0 && h >= 120.0 {
                     let (mx, my, mw, mh) = crate::views::world_map::map_fit_rect(w, h, 6.0);
                     let (ax, ay) = if let Some(ref info) = active_exit {
@@ -470,7 +470,7 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     }).collect();
                     let avoids = compute_avoid_rects_for_map(w, h, &active_exit, use_proxy_exit);
                     let pills = layout_port_pills(&ports_in, anchor_for_pills, &avoids, w, h);
-                    app.port_map_screen_nodes = pills.iter().map(|pl| (pl.id.clone(), map_resp.rect().x + pl.cx, map_resp.rect().y + pl.cy)).collect();
+                    app.port.map_screen_nodes = pills.iter().map(|pl| (pl.id.clone(), map_resp.rect().x + pl.cx, map_resp.rect().y + pl.cy)).collect();
 
                     let mut hit_port: Option<String> = None;
                     if map_resp.hovered() {
@@ -488,16 +488,16 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     if map_resp.hovered() && hit_port.is_some() {
                         ui.set_cursor(cpui::CursorIcon::Pointer);
                     }
-                    app.port_map_hovered = hit_port.clone();
+                    app.port.map_hovered = hit_port.clone();
                     if map_resp.clicked() {
                         if let Some(hid) = hit_port {
                             // 再点一次当前已选中的胶囊 → 取消筛选恢复全部显示（体验闭环）
-                            if app.port_map_selected == hid {
-                                app.port_map_selected.clear();
-                                app.port_search.clear();
+                            if app.port.map_selected == hid {
+                                app.port.map_selected.clear();
+                                app.port.search.clear();
                             } else if let Some(b) = topo.iter().find(|b| b.id == hid) {
-                                app.port_map_selected = b.id.clone();
-                                app.port_search = b.port.to_string();
+                                app.port.map_selected = b.id.clone();
+                                app.port.search = b.port.to_string();
                             }
                         }
                     }
@@ -695,7 +695,7 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
         });
 
         // ===== 协议分析与快捷测试命令（HTTP 可点击/curl，TCP 给 telnet/nc 等工具命令） =====
-        if let Some(info) = app.port_protocols.get(&b.id).cloned() {
+        if let Some(info) = app.port.protocols.get(&b.id).cloned() {
             let mut open_url: Option<String> = None;
             let mut copy_cmd: Option<String> = None;
 
@@ -881,7 +881,7 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
     }
     if let Some(pid) = term_pid { app.exec_signal_process(pid, false); app.start_port_refresh(true, true); }
     if let Some(pid) = kill_pid {
-        app.port_pending_kill = Some((pid, b.port));
+        app.port.pending_kill = Some((pid, b.port));
     }
     if let Some(a) = jump_app { app.open_app_uninstall_by_path(&a); }
 }

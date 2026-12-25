@@ -56,7 +56,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 }
             });
 
-            ui.text("强调色（用于主按钮、选中焦点等关键节点，克制定量使用）").text_sm().muted();
+            ui.text("强调色（用于主按钮与选中高亮）").text_sm().muted();
             let mut use_custom = app.config.use_custom_accent;
             ui.checkbox(&mut use_custom, "自定义强调色（覆盖预设默认色）");
             if use_custom != app.config.use_custom_accent {
@@ -215,7 +215,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.column().w_fill().gap(3).children(|ui| {
                     ui.text("温馨动效").font_bold().text_size(15);
-                    ui.text("开启后，清理完成会有暖光祝福横幅、数字柔和滚动与侧栏呼吸灯；关闭则完全安静省电").text_sm().muted().w_fill();
+                    ui.text("开启后清理完成有柔和祝福动效；关闭则完全安静省电").text_sm().muted().w_fill();
                 });
                 let mut w_on = app.config.warm_animations;
                 ui.switch(&mut w_on, "");
@@ -303,8 +303,8 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 if mi as u8 != app.config.default_mode {
                     app.config.default_mode = mi as u8;
                     app.app_mode_idx = mi;
-                    app.dev_mode_idx = mi;
-                    app.orphan_mode_idx = mi;
+                    app.dev.mode_idx = mi;
+                    app.orphan_view.mode_idx = mi;
                     app.agent_mode_idx = mi;
                     app.save_cfg();
                 }

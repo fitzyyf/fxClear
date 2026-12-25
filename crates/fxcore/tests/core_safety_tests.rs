@@ -76,6 +76,9 @@ fn real_app_scans_never_cross_safety_boundary_or_duplicate() {
                 RemovalAction::Command(cmd) => {
                     assert!(!cmd.is_empty());
                 }
+                RemovalAction::DockRemove(p) => {
+                    assert!(p.ends_with(".app"));
+                }
             }
         }
         // 祖先-子孙去重验证
@@ -106,7 +109,16 @@ fn orphan_scan_produces_only_sane_candidates() {
     for it in &items {
         let lower = it.name.to_lowercase();
         assert!(!lower.starts_with("com.apple") && !lower.starts_with("apple."));
-        assert!(!guard.is_path_protected(&it.path), "孤儿残留包含受保护路径: {}", it.path);
+        match &it.action {
+            fxcore::models::RemovalAction::Path(p) => {
+                assert!(!guard.is_path_protected(p), "孤儿文件包含受保护路径: {}", p);
+            }
+            fxcore::models::RemovalAction::PkgutilForget(id) => {
+                assert!(SafetyGuard::is_valid_pkg_identifier(id));
+                assert!(it.path.is_empty(), "回执账本项绝不混入文件路径");
+            }
+            _ => panic!("孤儿残留包含意外动作类型"),
+        }
         assert!(it.confidence >= 0.5 && it.confidence <= 1.0);
         assert!(it.verdict <= 2);
         assert!(!it.plain_what.is_empty(), "每一项都必须有人话解释");

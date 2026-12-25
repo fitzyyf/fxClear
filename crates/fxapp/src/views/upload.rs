@@ -53,7 +53,7 @@ pub fn render_upload_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.column().gap(3).children(|ui| {
                 ui.text("上传监控").font_bold().text_size(22);
-                ui.text("看看是谁正在把文件传到外面去——实时速率、累计上传、去向一目了然").text_sm().muted();
+                ui.text("看看是谁正在把流量传到公网").text_sm().muted();
             });
             ui.row().gap(8).items_center().children(|ui| {
                 if app.upload_paused {
@@ -81,8 +81,11 @@ pub fn render_upload_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
         // 温暖说明条
         ui.row().w_fill().bg_muted().rounded_md().px(12).py(8).items_center().gap(8).children(|ui| {
-            ui.text("小提示：刚传完停下来、甚至传完就退出的后台程序也会保留展示一会儿（已退出标记），方便揪出悄悄传完就跑的进程。").text_sm().muted().w_fill();
+            ui.text("传完就停或传完就退出的程序也会保留 60 秒，方便抓住「传完就跑」的后台").text_sm().muted().w_fill();
         });
+
+        // ===== 进化 2：今日公网上传去向账本（剔除局域网流量、跨进程重启合并累计、落盘不丢） =====
+        draw_upload_ledger_card(app, ui);
 
         // 过滤与排序行
         ui.row().w_fill().gap(10).items_center().children(|ui| {
@@ -119,7 +122,7 @@ pub fn render_upload_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     ui.text(if app.upload_paused { "监测已暂停，点右上角「继续监测」恢复查看" } else if app.upload_only_uploaded { "暂时还没发现正在上传或传过数据的程序，网络很清净～" } else { "没有找到匹配的进程" })
                         .font_semibold().text_sm();
                     if app.upload_only_uploaded && !app.upload_paused {
-                        ui.text("若刚打开页面，请稍等 2～3 秒采样积累；想抓「刚传完」的程序可以保持本页开启一会儿。").text_sm().muted();
+                        ui.text("刚打开需等 2～3 秒采样出数据").text_sm().muted();
                     }
                 });
             }
@@ -297,7 +300,7 @@ fn draw_upload_card(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &UploadProcessSta
     }
     if jump_ports {
         app.page = 8;
-        app.port_search = pid.to_string();
+        app.port.search = pid.to_string();
     }
 }
 
@@ -323,5 +326,80 @@ mod spark_tests {
         // 最大值点 y 最小（最靠上）
         let min_y = pts.iter().map(|p| p.1).fold(f32::MAX, f32::min);
         assert!((pts[4].1 - min_y).abs() < 0.01, "最大值应对应最高点 y={}", pts[4].1);
+    }
+}
+
+
+fn draw_upload_ledger_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
+    // 同步刷新一次最新展示行（与后台轮询双保险）
+    if app.ledger.last_refresh.map(|t| t.elapsed() >= std::time::Duration::from_secs(2)).unwrap_or(true) {
+        app.ledger.rows = app.ledger.tracker.sorted_public_entries().into_iter().take(15).collect();
+        app.ledger.total_public = app.ledger.tracker.total_public_bytes();
+        app.ledger.last_refresh = Some(std::time::Instant::now());
+    }
+    let total_pub = app.ledger.total_public;
+    let mut clear_ledger = false;
+
+    ui.column().w_fill().bordered().rounded_md().px(12).py(10).gap(8).children(|ui| {
+        ui.row().w_fill().justify_between().items_center().children(|ui| {
+            ui.row().gap(10).items_center().children(|ui| {
+                ui.text("今日公网账本").font_bold().text_size(14);
+                ui.badge(format!("今日已传出 {}", format_bytes(total_pub))).primary().tooltip("只统计流出到公网的上传量，局域网内部互传不计入；同一程序重启换 PID 后仍合并累计；账本自动保存在本地，重启软件不丢");
+                ui.text(if app.upload_paused { "监测已暂停（暂停累计）" } else { "监测开启时持续记账（切到别的页面也不停）" }).text_sm().muted();
+            });
+            ui.row().gap(6).items_center().children(|ui| {
+                if ui.button(if app.ledger.expanded { "收起账本" } else { "查看去向明细" }).small().outline().clicked() {
+                    app.ledger.expanded = !app.ledger.expanded;
+                }
+                if ui.button("账本清零").small().ghost().tooltip("仅清空今日公网账本累计，不影响上方实时流量速度显示").clicked() {
+                    clear_ledger = true;
+                }
+            });
+        });
+
+        if app.ledger.rows.is_empty() {
+            ui.text("今天还没有统计到公网上传流量——后台正在安静看着呢").text_sm().muted();
+        } else {
+            let max_bytes = app.ledger.rows.first().map(|r| r.total_public_bytes).unwrap_or(1).max(1);
+            let accent = ui.theme().accent;
+            let rows_view: Vec<(String, String, f32)> = app.ledger.rows.iter().take(if app.ledger.expanded { 12 } else { 5 }).map(|r| {
+                (r.name.clone(), format_bytes(r.total_public_bytes), r.total_public_bytes as f32 / max_bytes as f32)
+            }).collect();
+            for (name, bytes_s, frac) in rows_view {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text(name).text_sm().font_medium().w(180).truncate();
+                    ui.canvas(cpui::Sizing::FILL, 8).paint(move |p| {
+                        let (w, _h) = p.size();
+                        p.rounded(cpui::Rect::new(0.0, 0.0, w.max(1.0), 6.0), 3.0, p.theme().muted);
+                        p.rounded(cpui::Rect::new(0.0, 0.0, (w * frac).max(2.0), 6.0), 3.0, accent);
+                    });
+                    ui.text(bytes_s).text_sm().mono().w(92).text_align(cpui::Align::End);
+                });
+            }
+
+            if app.ledger.expanded {
+                ui.separator();
+                ui.text("主要上传去向（公网对端 IP 与归属）").text_sm().font_semibold().muted();
+                for r in app.ledger.rows.iter().take(8) {
+                    if r.total_public_bytes == 0 { continue; }
+                    let mut dsts: Vec<(String, u64)> = r.destinations.clone();
+                    dsts.sort_by(|a, b| b.1.cmp(&a.1));
+                    let dst_txt = dsts.iter().take(3).map(|(ip, b)| {
+                        format!("{} ({}, {})", ip, fxcore::upload_ledger::describe_ip_origin(ip), format_bytes(*b))
+                    }).collect::<Vec<_>>().join("  ·  ");
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(format!("{} 累计 {}", r.name, format_bytes(r.total_public_bytes))).text_sm().font_semibold().w(230).truncate();
+                        { let show_s = if dst_txt.is_empty() { "（对端连接已关闭，暂无具体 IP 快照）".to_string() } else { dst_txt.clone() }; ui.text(show_s).text_sm().mono().muted().w_fill().truncate().tooltip(&dst_txt); }
+                    });
+                }
+            }
+        }
+    });
+
+    if clear_ledger {
+        app.ledger.tracker.reset_today();
+        app.ledger.rows.clear();
+        app.ledger.total_public = 0;
+        app.toasts.push(("今日公网上传账本已清零（不影响实时速率监测）".into(), 0));
     }
 }

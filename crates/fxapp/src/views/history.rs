@@ -7,8 +7,8 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.column().w_fill().fill().px(16).py(14).gap(10).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.column().gap(2).children(|ui| {
-                ui.text("清理记录与保险箱还原").font_bold().text_size(18);
-                ui.text("「保险箱暂存」的项目随时在这里一键精确放回原位置；放入废纸篓的请在系统废纸篓恢复").text_sm().muted();
+                ui.text("清理记录").font_bold().text_size(20);
+                ui.text("保险箱物品可一键还原，废纸篓中的请在系统废纸篓恢复").text_sm().muted();
             });
             ui.row().gap(8).children(|ui| {
                 if ui.button("清空历史日志").small().outline().disabled(app.history.is_empty()).clicked() {
@@ -29,8 +29,8 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             ui.card().w_fill().p(12).gap(10).children(|ui| {
                 let stored_total: u64 = app.vault_batches.iter().map(|b| b.total_bytes()).sum();
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text("时光机保险箱（存放于此，未真正删除）").font_semibold().text_size(15);
-                    ui.badge(format!("当前保险箱占用 {}", format_bytes(stored_total))).primary();
+                    ui.text("保险箱暂存").font_semibold().text_size(15);
+                    ui.badge(format!("占用 {}", format_bytes(stored_total))).primary();
                 });
                 if app.vault_task_running {
                     ui.row().gap(8).items_center().children(|ui| {
@@ -39,24 +39,24 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     });
                 }
                 if app.vault_batches.is_empty() {
-                    ui.text("保险箱目前是空的。使用「保险箱暂存」模式清理后，物品会保存在这里，支持一键放回原处。").text_sm().muted();
+                    ui.text("保险箱目前是空的。清理时选「保险箱」模式，物品会先暂存在这里，可随时还原").text_sm().muted();
                 }
 
                 let batches = app.vault_batches.clone();
                 let mut restore_id: Option<String> = None;
                 let mut purge_id: Option<String> = None;
                 for b in &batches {
-                    ui.column().w_fill().bg_muted().rounded(8).p(10).gap(6).children(|ui| {
+                    ui.column().w_fill().bg_muted().rounded(6).p(10).gap(6).children(|ui| {
                         ui.row().w_fill().justify_between().items_center().children(|ui| {
                             ui.column().gap(2).w_fill().children(|ui| {
                                 ui.text(&b.title).font_medium().w_fill().truncate();
                                 ui.text(format!("{} · 暂存 {} 项 · 合计约 {}", b.date_text, b.exists_count(), format_bytes(b.total_bytes()))).text_sm().muted();
                             });
                             ui.row().gap(8).children(|ui| {
-                                if ui.button("一键全部放回原处").small().primary().disabled(app.vault_task_running).clicked() {
+                                if ui.button("全部还原").small().primary().disabled(app.vault_task_running).clicked() {
                                     restore_id = Some(b.id.clone());
                                 }
-                                if ui.button("彻底清空此批").small().danger().disabled(app.vault_task_running).clicked() {
+                                if ui.button("彻底删除").small().danger().disabled(app.vault_task_running).clicked() {
                                     purge_id = Some(b.id.clone());
                                 }
                             });
@@ -104,7 +104,7 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
             // ===== 历史记录列表 =====
             ui.text("历史操作日志").font_semibold().text_size(15).mt(6);
-            ui.text("移除记录只会删除这条日志，不会删除已清理的文件。保险箱内的物品请在上方还原或彻底清空。").text_sm().muted();
+            ui.text("这里只移除日志，不会删除已清理的文件").text_sm().muted();
 
             if app.history.is_empty() {
                 ui.empty("暂无清理记录").icon(IconName::History).description("完成一次卸载或清理后会自动记录在这里");
@@ -129,17 +129,15 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                             ui.badge(format!("废纸篓 {} 项", r.trashed_count));
                         }
                         if r.deleted_count > 0 {
-                            ui.badge(format!("完成 {} 项", r.deleted_count)).success();
+                            ui.badge(format!("完成 {} 项", fxcore::history::ok_item_count(r))).success();
                         }
                         if r.failed_count > 0 {
                             ui.badge(format!("未处理 {} 项", r.failed_count)).warning();
                         }
                     });
                     ui.row().w_fill().gap(16).children(|ui| {
-                        ui.text(format!("释放统计：{}", format_bytes(r.freed_bytes))).text_sm();
-                        if r.trashed_bytes > 0 {
-                            ui.text(format!("（其中 {} 记录在案）", format_bytes(r.trashed_bytes))).text_sm().muted();
-                        }
+                        let line = fxcore::history::space_summary_line(r);
+                        ui.text(line).text_sm().muted();
                     });
                     if !r.failures.is_empty() {
                         ui.collapsible(format!("查看 {} 条未处理原因", r.failures.len())).open(&mut open).children(|ui| {
@@ -201,7 +199,7 @@ pub fn expired_preview(batches: &[fxcore::vault::VaultBatch], now_ts: i64, days:
 fn render_vault_self_clean_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let now_ts = fxcore::fsutil::now_timestamp();
     let idx = app.vault_purge_days_idx.min(VAULT_AGE_PRESETS.len() - 1);
-    let (preset_days, preset_label) = VAULT_AGE_PRESETS[idx];
+    let preset_days = VAULT_AGE_PRESETS[idx].0;
     let (ids, exp_bytes) = expired_preview(&app.vault_batches, now_ts, preset_days);
     let exp_count = ids.len();
     let stored_total: u64 = app.vault_batches.iter().map(|b| b.total_bytes()).sum();
@@ -212,38 +210,32 @@ fn render_vault_self_clean_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
     ui.card().w_fill().px(12).py(11).gap(8).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.row().gap(8).items_center().children(|ui| {
-                ui.text("保险箱自清").font_bold().text_size(15);
-                ui.badge("防只进不出");
-            });
-            ui.text(format!("当前保险箱总占用 {} · {} 个批次", format_bytes(stored_total), app.vault_batches.len())).text_sm().muted();
+            ui.text("保险箱自清").font_bold().text_size(15);
+            ui.text(format!("占用 {} · {} 批", format_bytes(stored_total), app.vault_batches.len())).text_sm().muted();
         });
-        ui.text("保险箱里的物品不会自己消失。确认很久以前清进去的东西不再需要还原时，按存放时长一键彻底释放，真正腾出磁盘。").text_sm().muted().w_fill();
+        ui.text("确认不再需要还原的旧批次，可以彻底删掉腾出空间").text_sm().muted().w_fill();
 
         ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.tabs(&mut new_idx, &[(0usize, "超过 7 天"), (1, "超过 30 天"), (2, "超过 90 天"), (3, "超过 180 天")]);
+            ui.tabs(&mut new_idx, &[(0usize, "超7天"), (1, "超30天"), (2, "超90天"), (3, "超180天")]);
             if exp_count == 0 {
-                ui.text(format!("{}未还原的批次：暂无（无需释放）", preset_label)).text_sm().muted();
+                ui.text("没有符合条件的批次").text_sm().muted();
             } else {
-                ui.badge(format!("{}：{} 批 · 可释放 {}", preset_label, exp_count, format_bytes(exp_bytes))).warning();
+                ui.badge(format!("{} 批 · 可省 {}", exp_count, format_bytes(exp_bytes))).warning();
             }
             ui.spacer();
-            if ui.button(format!("彻底释放超期项 ({})", exp_count)).small().danger().disabled(exp_count == 0 || app.vault_task_running).clicked() {
+            if ui.button(format!("释放这些批次 ({})", exp_count)).small().danger().disabled(exp_count == 0 || app.vault_task_running).clicked() {
                 do_release_expired = true;
             }
         });
 
         // 自动过期清理开关（持久化到 config.json）
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("自动过期释放").text_sm().font_semibold().muted();
-            ui.text("默认关闭；开启后，每次打开澄净时会自动彻底释放超过设定天数未还原的保险箱批次").text_sm().muted().w_fill();
-        });
         let auto_idx_init: usize = match cur_auto_days {
             0 => 0, 1..=30 => 1, 31..=90 => 2, _ => 3,
         };
         let mut a_idx = auto_idx_init;
-        ui.row().w_fill().children(|ui| {
-            ui.tabs(&mut a_idx, &[(0usize, "关闭自动"), (1, "满 30 天自动"), (2, "满 90 天自动"), (3, "满 180 天自动")]);
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("自动释放超期批次：").text_sm().muted();
+            ui.tabs(&mut a_idx, &[(0usize, "不自动"), (1, "满30天"), (2, "满90天"), (3, "满180天")]);
         });
         if a_idx != auto_idx_init {
             cur_auto_days = match a_idx { 0 => 0, 1 => 30, 2 => 90, _ => 180 };

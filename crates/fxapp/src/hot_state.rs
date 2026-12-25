@@ -29,7 +29,7 @@ impl FxClearApp {
             leftovers: self.leftovers.clone(),
             checked: self.checked.iter().cloned().collect(),
             scanning_done: !self.scanning,
-            git_path_input: self.git_path_input.clone(),
+            git_path_input: self.git.path_input.clone(),
         };
         let path = state_file_path();
         if let Ok(json) = serde_json::to_string(&snap) {
@@ -59,7 +59,7 @@ impl FxClearApp {
         if snap.scanning_done {
             self.scan_stage = format!("已恢复 {} 项扫描结果（字体已热切换）", self.leftovers.len());
         }
-        self.git_path_input = snap.git_path_input;
+        self.git.path_input = snap.git_path_input;
         self._hot_restored = true;
         // 删除快照文件避免下次误读
         let _ = fs::remove_file(path);

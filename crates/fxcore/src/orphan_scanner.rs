@@ -500,6 +500,19 @@ where
         }
     }
 
+    // 并入 pkg 安装考古发现的真实孤儿隐藏文件与死安装账本（统一 OrphanItem + 类型化 RemovalAction）
+    if !cancel.load(Ordering::Relaxed) {
+        on_progress("正在做 pkg 安装考古（排查隐藏驱动残留与失效安装账本）…", out.len());
+        let pkg_items = crate::pkg_residue::scan_pkg_orphan_items(&cancel);
+        for item in pkg_items {
+            if item.id.starts_with("path:") && (seen_paths.contains(&item.path) || out.iter().any(|x| x.path == item.path)) {
+                continue;
+            }
+            if out.iter().any(|x| x.id == item.id) { continue; }
+            out.push(item);
+        }
+    }
+
     // 排序：verdict 0（推荐删）排最前，其次 1（核对后可删），最后 2（拿不准默认隐藏）
     out.sort_by(|a, b| {
         a.verdict
@@ -558,7 +571,8 @@ fn push_item(
             plain_source: exp.plain_source,
             plain_what: final_what,
             last_modified_ts: mtime,
-        });
+                action: crate::models::RemovalAction::Path(path.to_string()),
+            });
     }
 }
 
@@ -750,6 +764,7 @@ where
                 plain_source: format!("{kw} 的遗留痕迹"),
                 plain_what: explain,
                 last_modified_ts: mtime,
+                action: crate::models::RemovalAction::Path(p.clone()),
             });
         }
     }

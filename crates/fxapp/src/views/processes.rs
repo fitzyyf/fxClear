@@ -88,7 +88,7 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.row().gap(16).items_center().children(|ui| {
                 ui.text("进程查看").font_bold().text_size(21);
-                ui.tabs(&mut app.proc_view_tab, &[(0usize, "资源占用"), (1, "线程与死锁")]);
+                crate::views::modern_ui::segmented_switch(ui, &mut app.proc_view_tab, &[(0usize, "资源占用", cpui::IconName::Cpu), (1, "线程与死锁", cpui::IconName::GitBranch)]);
             });
             if app.proc_view_tab == 0 {
             ui.row().gap(10).items_center().children(|ui| {
@@ -104,7 +104,7 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
             }
             if app.proc_view_tab == 1 {
-                ui.text("线程透视与死锁侦探 · 实时抓取与锁停滞分析").text_sm().muted();
+                ui.text("不暂停程序，抓出真正卡死的线程").text_sm().muted();
             }
         });
 

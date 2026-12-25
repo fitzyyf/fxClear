@@ -63,7 +63,7 @@ pub fn render_agents_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
         // 修正 r_idx 只在大于/不等于当前值时才触发重算（注意上面 r_idx 用当前值映射初始化后不会变化，只有用户点击新 tab 才变）
 
-        ui.text("密钥、Token、规则配置与插件目录受保护，不会列出。会话历史按保留天数筛选。").text_sm().muted().w_fill();
+        ui.text("密钥、Token 与规则配置受保护不会列出").text_sm().muted().w_fill();
 
         if app.agent_loading {
             ui.row().gap(8).items_center().py(12).children(|ui| {

@@ -1,4 +1,7 @@
 mod app;
+mod feature_state;
+mod view_states;
+mod guard_service;
 mod hot_state;
 mod icons;
 mod jobs;
@@ -35,13 +38,14 @@ fn main() -> Result<(), cpui::Error> {
                     "upload" => 14,
                     "market" | "brew-market" => 15,
                     "zombie" | "idle" => 16,
+                    "dep-slim" | "slim" => 18,
                     "dedup" | "dup" => 17,
                     "git" => 9,
                     "agents" => 10,
                     "launch" => 11,
                     "privacy" => 12,
                     "social" => 13,
-                    n => n.parse::<usize>().unwrap_or(0).min(17),
+                    n => n.parse::<usize>().unwrap_or(0).min(18),
                 };
                 i += 1;
             }
@@ -85,9 +89,9 @@ fn main() -> Result<(), cpui::Error> {
         app.apply_hot_restore(rs);
     }
     if let Some(gp) = git_init_path {
-        app.git_path_input = gp.clone();
+        app.git.path_input = gp.clone();
         app.page = 9;
-        app.git_pending_auto_scan = Some(gp);
+        app.git.pending_auto_scan = Some(gp);
     }
     cpui::run(options, app)
 }

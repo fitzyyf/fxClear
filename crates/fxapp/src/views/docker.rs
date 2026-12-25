@@ -15,7 +15,7 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.column().gap(2).children(|ui| {
                 ui.text("容器引擎与 Docker 清理").font_bold().text_size(18);
-                ui.text("支持 Docker Desktop / OrbStack / Kiri 等兼容 Docker API 的引擎，按 Context 独立清理，绝不修改你的默认引擎").text_sm().muted();
+                ui.text("支持 Docker Desktop / OrbStack 等引擎，清理不影响默认引擎设置").text_sm().muted();
             });
             if ui.button("刷新 Docker 状态").icon(cpui::IconName::Refresh).small().outline().disabled(app.docker_loading || app.exec_running).clicked() {
                 app.start_docker_refresh();
@@ -39,7 +39,7 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     }
                 });
             });
-            ui.text("Kiri、OrbStack、Docker Desktop 各自运行独立引擎；下方「查看/清理」仅作用于选中的引擎（不修改 docker context use 默认项）。软件已卸载留下的失效 context 可直接清理。").text_sm().muted().w_fill();
+            ui.text("清理只作用于上方选中的引擎，不会切换你的默认引擎；已卸载软件留下的失效条目可直接清理").text_sm().muted().w_fill();
 
             let contexts = app.docker_contexts.clone();
             if contexts.is_empty() && !app.docker_loading {

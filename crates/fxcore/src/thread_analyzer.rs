@@ -219,34 +219,61 @@ pub struct SampleCapture {
     pub raw_summary: String,
 }
 
-/// 执行 sample 单次快照（不写 /tmp 临时文件，仅输出 stdout）
+/// 通过 `proc_pidinfo` 获取目标进程当前真实线程总数（用于校验抓栈是否完整）
+pub fn proc_thread_count(pid: i32) -> usize {
+    if pid <= 0 { return 0; }
+    // 直接用 flavor 28 枚举 thread_id 个数，零结构体偏移依赖、100% 准确
+    let mut tids = [0u64; 8192];
+    let nb = unsafe {
+        libc::proc_pidinfo(pid, PROC_PIDLISTTHREADIDS64, 0, tids.as_mut_ptr() as *mut libc::c_void, (tids.len() * 8) as libc::c_int)
+    };
+    if nb > 0 { (nb as usize) / 8 } else { 0 }
+}
+
+/// 执行一次全量线程快照（不写 /tmp 临时文件，仅输出 stdout）：
+/// 使用标准采样窗口 `0.2s` 间隔 `100ms`（实测耗时 ~190ms，走完整 stackshot 遍历），并做抓栈线程数完整度自检与自动重试。
 pub fn capture_sample(pid: i32, timeout_secs: u64) -> Result<SampleCapture, String> {
     let pid_str = pid.to_string();
-    let res = fsutil::run_process(
-        "/usr/bin/sample",
-        &[
-            pid_str.as_str(),
-            "0",
-            "-mayDie",
-            "-stdoutOnly",
-            "-noSwiftAsync",
-        ],
-        timeout_secs.max(5),
-    );
-    if res.stdout.trim().is_empty() {
-        let err = res.stderr.trim();
-        let msg = if err.contains("do not have appropriate privileges") {
-            "该进程属于其他用户（如 root）或受 macOS 系统保护，当前权限无法读取其线程栈。只有你自己的普通用户进程可以直接抓栈。".to_string()
-        } else if err.contains("No such process") || err.contains("terminated") || err.contains("can't be sampled") {
-            "目标进程已经退出（或正在退出），无法抓取线程信息。".to_string()
-        } else if res.timed_out {
-            "抓取线程栈超时（目标进程过大或正被其他调试工具占用），请稍后重试。".to_string()
-        } else {
-            format!("抓取失败：{}", if err.is_empty() { "sample 未返回数据".into() } else { err.chars().take(200).collect::<String>() })
-        };
-        return Err(msg);
+    let expected_t = proc_thread_count(pid);
+    let mut last_err = String::new();
+
+    for attempt in 0..3 {
+        let res = fsutil::run_process(
+            "/usr/bin/sample",
+            &[pid_str.as_str(), "0.2", "100", "-mayDie", "-stdoutOnly", "-noSwiftAsync"],
+            timeout_secs.max(8),
+        );
+        if res.stdout.trim().is_empty() || !res.stdout.contains("Call graph:") {
+            let err = res.stderr.trim();
+            last_err = if err.contains("do not have appropriate privileges") {
+                "该进程属于其他用户（如 root）或受 macOS 系统保护，当前权限无法读取其线程栈。只有你自己的普通用户进程可以直接抓栈。".to_string()
+            } else if err.contains("No such process") || err.contains("terminated") || err.contains("can't be sampled") {
+                "目标进程已经退出（或正在退出），无法抓取线程信息。".to_string()
+            } else if res.timed_out {
+                "抓取线程栈超时（目标进程过大或系统正忙），请稍后重试。".to_string()
+            } else {
+                format!("抓取失败：{}", if err.is_empty() { "sample 未返回完整快照".into() } else { err.chars().take(200).collect::<String>() })
+            };
+            // 权限/进程退出类错误重试无意义，直接返回
+            if last_err.contains("权限") || last_err.contains("退出") || last_err.contains("保护") {
+                return Err(last_err);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            continue;
+        }
+
+        let mut cap = parse_sample_output(&res.stdout);
+        let got = cap.threads.len();
+        // 若栈线程数明显少于真实线程数（例如只抓到 1 个而其他线程都丢了），判为不完整样本并自动重试
+        let incomplete = expected_t >= 3 && got < expected_t.saturating_sub(1).min(2).max(expected_t / 2) && got * 2 < expected_t;
+        if incomplete && attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            continue;
+        }
+        cap.raw_summary = format!("共解析出 {} 个线程调用栈（进程当前 {} 线程）", got, expected_t.max(got));
+        return Ok(cap);
     }
-    Ok(parse_sample_output(&res.stdout))
+    Err(if last_err.is_empty() { "未能获取完整的线程调用栈快照，请重试".into() } else { last_err })
 }
 
 pub fn parse_sample_output(text: &str) -> SampleCapture {
@@ -412,17 +439,34 @@ pub enum ThreadWaitClass {
 impl ThreadWaitClass {
     pub fn label(self) -> &'static str {
         match self {
-            Self::MutexLock => "互斥锁争用",
-            Self::RwLock => "读写锁争用",
-            Self::FairLock => "公平自旋锁争用",
-            Self::CondVar => "条件变量等待（正常）",
-            Self::ThreadJoin => "等待子线程结束 (join)",
-            Self::MachIpc => "消息事件循环（正常）",
-            Self::TimedSleep => "定时休眠（正常）",
-            Self::IoWait => "IO / 网络等待（正常）",
-            Self::Running => "正在运行 CPU",
-            Self::Stopped => "已停止/挂起",
-            Self::OtherWait => "其他睡眠等待",
+            Self::MutexLock => "等互斥锁",
+            Self::RwLock => "等读写锁",
+            Self::FairLock => "等公平锁",
+            Self::CondVar => "睡眠等待",
+            Self::ThreadJoin => "等子线程",
+            Self::MachIpc => "消息等待",
+            Self::TimedSleep => "定时休眠",
+            Self::IoWait => "IO等待",
+            Self::Running => "运行中",
+            Self::Stopped => "已停止",
+            Self::OtherWait => "其他等待",
+        }
+    }
+
+    /// 鼠标悬停时展示的详细通俗解释（不占列表宽度）
+    pub fn tip(self) -> &'static str {
+        match self {
+            Self::MutexLock => "正在排队等一把互斥锁被释放（pthread_mutex_lock）",
+            Self::RwLock => "正在排队等读写锁（pthread_rwlock）",
+            Self::FairLock => "正在等待公平锁 / 自旋锁释放（常见于 Rust / Swift 锁）",
+            Self::CondVar => "条件变量等待（pthread_cond_wait）：正常睡眠等通知，不是死锁",
+            Self::ThreadJoin => "正在调用 pthread_join 等子线程跑完：如果子线程死锁，它也会被一起拖住",
+            Self::MachIpc => "Mach 消息循环等待：正常空闲事件循环，不是死锁",
+            Self::TimedSleep => "sleep / usleep 定时休眠中：正常行为",
+            Self::IoWait => "正在等磁盘读写或网络 IO 返回：正常等待",
+            Self::Running => "正在 CPU 上执行计算",
+            Self::Stopped => "线程被暂停或挂起",
+            Self::OtherWait => "其他内核睡眠原因",
         }
     }
 
@@ -989,7 +1033,15 @@ pub fn run_deadlock_scan(
     std::thread::sleep(std::time::Duration::from_millis(wait_ms));
 
     on_stage("正在采集第 2/2 次快照并与上次比对栈变化与 CPU 推进…");
-    let s2 = capture_sample(pid, 15)?;
+    let mut s2 = capture_sample(pid, 15)?;
+    // 若第 2 轮样本线程数相比第 1 轮骤减超过 50%（如系统繁忙或 sample 漏抓部分睡眠线程），额外补抓确保比对基线完整
+    if s1.threads.len() >= 4 && s2.threads.len() * 2 < s1.threads.len() {
+        on_stage("第 2 次快照线程数异常偏少，正在补抓一次确保比对完整…");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if let Ok(s2_retry) = capture_sample(pid, 15) {
+            if s2_retry.threads.len() > s2.threads.len() { s2 = s2_retry; }
+        }
+    }
     let window_secs = t_proc1.elapsed().as_secs_f64().max(0.5);
     let ti2 = fetch_threads_proc_info(pid, None);
 

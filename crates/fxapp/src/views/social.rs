@@ -9,7 +9,7 @@ use crate::worker::{ExecKind, PendingExec};
 
 fn cached_social_running(app: &mut FxClearApp, app_id: &str, process_names: &[&'static str]) -> bool {
     let due = app.social_running_last_poll.map(|t| t.elapsed().as_secs() >= 3).unwrap_or(true);
-    if due {
+    if due && !app.social_running_auto_paused {
         app.social_running_last_poll = Some(std::time::Instant::now());
         let need_list: Vec<(&'static str, Vec<&'static str>)> = fxcore::social_cleaner::social_app_profiles()
             .into_iter()
@@ -82,7 +82,7 @@ pub fn render_social_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             ui.badge("图片缓存·慎清").warning();
             ui.badge("文件/聊天库·保护").danger();
         });
-        ui.text("规则一句话：纯网页缓存和日志可放心清（不掉登录、不丢文字）；图片缓存删掉后旧图若服务器已过期就再也打不开；接收文件可能只此一份；聊天文字库绝不拆散单文件删除。").text_sm().muted().w_fill();
+        ui.text("纯网页缓存和日志放心清（不掉登录）；旧图片缓存删除后若服务器过期将无法恢复；聊天文字库绝不拆单文件删除").text_sm().muted().w_fill();
 
         // 应用筛选与快捷勾选条
         ui.row().w_fill().justify_between().items_center().gap(10).children(|ui| {
@@ -126,7 +126,7 @@ pub fn render_social_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         if app.social_loading {
             ui.row().gap(8).items_center().py(12).children(|ui| {
                 ui.spinner();
-                ui.text("正在扫描社交软件缓存与统计目录大小（聊天文字内容不会被读取）…").text_sm().muted();
+                ui.text("正在统计社交缓存大小（不会读取聊天文字内容）…").text_sm().muted();
             });
         }
 
@@ -163,7 +163,7 @@ pub fn render_social_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         if !db_items.is_empty() {
             ui.column().w_fill().gap(8).pt(6).children(|ui| {
                 ui.text("聊天文字记录处理（受保护区 · 不纳入上方勾选）").font_bold().text_size(15);
-                ui.text("文字聊天存放在加密的 SQLite 数据库里（同目录还有 .db-wal 日志文件）。直接删单个文件会把数据库弄坏！给你两种安全方式：").text_sm().muted().w_fill();
+                ui.text("聊天文字存放在加密数据库里，不能单独删除单个文件。可用以下两种安全方式清理：").text_sm().muted().w_fill();
 
                 for d in &db_items {
                     draw_chatdb_card(app, ui, d);
@@ -407,7 +407,7 @@ fn draw_reset_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>, app_id: &str, _dirs:
             ui.column().w_fill().bg_muted().rounded_md().p(8).gap(4).children(|ui| {
                 ui.text("安全保障机制：").text_sm().font_semibold();
                 ui.text("1. 绝不拆散单个文件：整个数据库目录连同所有 .db、.db-wal、.db-shm 文件一起原子移动，数据库内部配对 100% 完整。").text_sm().w_fill();
-                ui.text("2. 100% 放进保险箱（绝不直接永久删除）：清理后下次打开软件会重新建空白库；只要你没清空保险箱，随时去「清理记录 → 时光机保险箱」点「一键全部放回原处」就能完整恢复所有聊天文字！").text_sm().w_fill();
+                ui.text("2. 100% 放进保险箱（绝不直接永久删除）：清理后下次打开软件会重新建空白库；只要你没清空保险箱，随时去「清理记录 → 保险箱暂存」点「全部还原」就能完整恢复所有聊天文字！").text_sm().w_fill();
             });
             if still_running {
                 ui.text(format!("检测到{}正在运行！必须完全退出才能安全搬移数据库。", prof.app_name)).text_sm().font_semibold().w_fill();

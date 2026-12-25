@@ -81,6 +81,7 @@ pub enum WorkerMsg {
     ThreadStacksLoaded { job_gen: u64, pid: i32, result: Result<Vec<fxcore::thread_analyzer::SampledThread>, String> },
     ThreadDiagStage { job_gen: u64, stage: String },
     ThreadDiagDone { job_gen: u64, result: Result<fxcore::thread_analyzer::DeadlockDiagnosis, String> },
+    DepSlimLoaded(Vec<fxcore::idle_dep_slim::IdleDepDir>),
     ZombieScanStage(String),
     ZombieScanDone(fxcore::zombie_projects::ZombieScanResult),
     DupScanStage(String),
