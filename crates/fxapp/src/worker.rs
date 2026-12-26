@@ -20,6 +20,7 @@ pub enum ExecKind {
     CleanSocial,
     CleanZombie,
     CleanDedup,
+    CleanScanAll,
 }
 
 pub enum WorkerMsg {
@@ -31,6 +32,9 @@ pub enum WorkerMsg {
     OrphanProgress { job_gen: u64, stage: String, count: usize },
     OrphansLoaded { job_gen: u64, items: Vec<OrphanItem> },
     OrphanItemSize { job_gen: u64, id: String, size: u64 },
+    ScanHubProgress { job_gen: u64, cat: fxcore::scan_hub::ScanCategory, stage: String },
+    ScanHubCategoryDone { job_gen: u64, category: fxcore::scan_hub::ScanCategory, entries: Vec<fxcore::scan_hub::ScanEntry> },
+    ScanHubFinished { job_gen: u64 },
     ExecProgress { job_gen: u64, stage: String, done: usize, total: usize },
     ExecDone {
         job_gen: u64,
@@ -75,6 +79,7 @@ pub enum WorkerMsg {
     SocialQuitDone(std::result::Result<String, String>),
     SocialChatDbResetDone(std::result::Result<String, String>),
     SocialRunningMap(std::collections::HashMap<String, bool>),
+    AppUsageLoaded(std::collections::HashMap<String, (i64, u64)>),
     NetRoutesLoaded(fxcore::net_info::NetworkRoutesInfo),
     UploadTick(fxcore::upload_monitor::UploadSnapshot),
     ThreadsLiveLoaded { job_gen: u64, pid: i32, list: Vec<fxcore::thread_analyzer::ThreadInfo> },

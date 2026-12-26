@@ -227,18 +227,33 @@ fn all_pages_render_and_safe_buttons_click_without_panic() {
         let mut h = HeadlessUi::new();
         h.step(&mut app, 3);
 
-        // 1. 遍历侧栏所有菜单项，真实点击切换页面并渲染（覆盖全部 14 个侧栏路由）
+        // 1. 遍历侧栏 6 大场景 + 偏好设置（图文菜单，click_label_exact 精确点击）
         let nav_items = [
-            ("应用管理", 0usize), ("开发清理", 2), ("助手缓存", 10),
-            ("仓库瘦身", 9), ("容器清理", 3), ("进程查看", 4), ("端口查看", 8),
-            ("启动管理", 11), ("权限开关", 12), ("孤儿残留", 5), ("社交缓存", 13),
-            ("上传监控", 14), ("重复文件", 17), ("清理记录", 6), ("偏好设置", 7),
+            ("管家首页", 20usize), ("清理空间", 19), ("应用管理", 0), ("运行加速", 4),
+            ("隐私权限", 12), ("保险箱", 6), ("偏好设置", 7),
         ];
         for (label, expected_page) in nav_items {
-            let ok = h.click_label(&mut app, label);
-            assert!(ok, "在侧栏里应能找到并可点击菜单「{label}」");
-            assert_eq!(app.page, expected_page, "点击侧栏「{label}」应切换到页面 {expected_page}，实际 {}", app.page);
+            let ok = h.click_label_exact(&mut app, label);
+            assert!(ok, "在侧栏里应能找到并可点击场景菜单「{label}」");
+            assert_eq!(app.page, expected_page, "点击侧栏场景「{label}」应切换到页面 {expected_page}，实际 {}", app.page);
             h.step(&mut app, 3);
+        }
+        // 1b. 场景内胶囊一键横跳覆盖所有子模块（无需返回侧栏）
+        assert!(h.click_label_exact(&mut app, "清理空间"));
+        for (tab, expected_page) in [
+            ("卸载残留", 5usize), ("开发清理", 2), ("社交缓存", 13), ("助手缓存", 10),
+            ("重复文件", 17), ("容器清理", 3), ("仓库瘦身", 9), ("智能扫描", 19),
+        ] {
+            assert!(h.click_label_exact(&mut app, tab), "清理空间场景胶囊「{tab}」应可点击");
+            assert_eq!(app.page, expected_page, "点击胶囊「{tab}」应切到 page {expected_page}");
+            assert_eq!(crate::app::scene_of_page(app.page), 1, "子模块应归属于清理空间场景");
+            h.step(&mut app, 2);
+        }
+        assert!(h.click_label_exact(&mut app, "运行加速"));
+        for (tab, expected_page) in [("端口查看", 8usize), ("上传监控", 14), ("启动管理", 11), ("进程查看", 4)] {
+            assert!(h.click_label_exact(&mut app, tab), "运行加速场景胶囊「{tab}」应可点击");
+            assert_eq!(app.page, expected_page);
+            h.step(&mut app, 2);
         }
 
         // 2. 端口页安全交互：切换「只看外部访问」开关按钮，状态必须翻转
@@ -614,8 +629,10 @@ fn sweep_all_safe_buttons_across_all_pages_no_panic() {
             "仅可一键升级 (Brew)", "全部应用更新渠道", "保险箱暂存", "移废纸篓", "彻底删除",
         ];
 
-        for page_num in 0..=17usize {
+        for page_num in 0..=20usize {
             app.page = page_num;
+            app.scan_hub.started = true;
+            app.scan_hub.scanning = false;
             app.exec_running = false;
             // 锁定后台自动扫描开关避免真实后台请求干扰纯 UI 测试
             app.agent_started = true;
@@ -1500,15 +1517,10 @@ fn brew_market_separate_page_install_uninstall_confirm_and_4char_menus_verified(
         assert!(h.find_text_or_label("Chrome 浏览器", false));
         assert!(h.find_text_or_label("FFmpeg 音视频处理", false));
 
-        // 1) 侧栏所有菜单严格 4 个字！
-        let expected_4char_menus = [
-            "应用管理", "开发清理", "助手缓存", "社交缓存",
-            "仓库瘦身", "容器清理", "进程查看", "端口查看", "上传监控", "启动管理",
-            "权限开关", "孤儿残留", "清理记录", "偏好设置", "重复文件",
-        ];
-        for m in expected_4char_menus {
-            assert_eq!(m.chars().count(), 4, "菜单 '{}' 不是 4 个字！", m);
-            assert!(h.has_label(m), "侧栏必须显示 4 字菜单 '{}'", m);
+        // 1) 侧栏已收敛为 6 大场景 + 偏好设置（不再 15 项工具平铺）
+        let expected_scene_menus = ["管家首页", "清理空间", "应用管理", "运行加速", "隐私权限", "保险箱", "偏好设置"];
+        for m in expected_scene_menus {
+            assert!(h.has_label(m), "侧栏必须显示场景菜单 '{}'", m);
         }
 
         // 2) 在「应用管理」内部点「应用更新」子标签再点回「软件市场」子标签（子模块数据完全分离）
@@ -2276,24 +2288,25 @@ fn zombie_lives_inside_dev_cleaner_and_ui_copy_is_concise() {
     with_sandbox_home(|| {
         let mut app = FxClearApp::new_with_args(0, None);
         app.updates_loaded = true;
-        app.zombie_started = true; // 防止测试触发真实磁盘扫描
+        app.zombie_started = true;
         app.dedup.started = true;
         app.dev_items_loaded_or_marked();
         let mut h = HeadlessUi::new();
         h.step(&mut app, 3);
 
-        // 1) 侧栏一级菜单里不应再出现「闲置工程」，而应出现「开发清理」与「重复文件」
-        assert!(!h.find_text_or_label("闲置工程", false), "侧栏一级菜单不应再出现独立的「闲置工程」（应已收进开发清理）");
-        assert!(h.find_text_or_label("开发清理", false), "侧栏应有「开发清理」");
+        // 1) 一级侧栏只有 6 大场景，不再有「开发清理」「重复文件」独立平铺项，但它们在「清理空间」场景胶囊中一键可达
+        assert!(h.find_text_or_label("清理空间", false), "侧栏应有「清理空间」场景入口");
+        assert!(h.click_label_exact(&mut app, "清理空间"));
+        assert_eq!(app.page, 19, "点击清理空间默认落到智能扫描总览");
 
-        // 2) 点击进入「开发清理」，应看到子模块切换 Tab「缓存与工具链」和「闲置工程」
-        assert!(h.click_label_exact(&mut app, "开发清理"), "侧栏「开发清理」必须可点击");
+        // 2) 点击场景胶囊「开发清理」进入开发清理，应看到子模块切换 Tab「缓存与工具链」和「闲置工程」
+        assert!(h.click_label_exact(&mut app, "开发清理"), "场景胶囊「开发清理」必须可点击");
         assert_eq!(app.page, 2);
         h.step(&mut app, 3);
         assert!(h.find_text_or_label("闲置工程", false), "进入开发清理后应显示「闲置工程」子模块 Tab");
         assert!(h.find_text_or_label("缓存与工具链", false), "应显示「缓存与工具链」子模块 Tab");
 
-        // 3) 切到「闲置工程」子模块，验证出现闲置工程模块且不再有大段 ui.alert 说明横幅
+        // 3) 切到「闲置工程」子模块
         assert!(h.click_label_exact(&mut app, "闲置工程"), "开发清理中的「闲置工程」子模块 Tab 必须可点击");
         assert_eq!(app.dev.sub_tab, 1);
         app.zombie_items = vec![fxcore::zombie_projects::ZombieBuildDir {
@@ -2307,24 +2320,22 @@ fn zombie_lives_inside_dev_cleaner_and_ui_copy_is_concise() {
         }];
         app.zombie_checked.insert("/tmp/demo-old/node_modules".into());
         h.step(&mut app, 3);
-
         assert!(h.find_text_or_label("demo-old", false), "闲置工程子模块应正常展示构建目录列表");
         assert!(!h.find_text_or_label("三重防误删保护", false), "大段小作文标题「三重防误删保护」应已被移除");
-        assert!(h.find_text_or_label("只清构建目录", false), "界面应有简短白话提示");
 
-        // 4) 重复文件页：验证大段「内容级安全保证」alert 已去掉，改为一行精简提示与短标签「留原名」
-        assert!(h.click_label_exact(&mut app, "重复文件"), "侧栏「重复文件」可点击");
+        // 4) 场景胶囊直接切「重复文件」（无需回侧栏）
+        assert!(h.click_label_exact(&mut app, "重复文件"), "场景胶囊「重复文件」可点击");
+        assert_eq!(app.page, 17);
         app.dedup.started = true;
         h.step(&mut app, 3);
-        assert!(!h.find_text_or_label("内容级安全保证", false), "重复文件大段 alert 应已移除");
         assert!(h.find_text_or_label("留原名", false), "重复文件保留策略应精简为「留原名」");
 
-        // 5) 开发清理页的大段「三级安全默认策略」alert 也应已移除
+        // 5) 切回「开发清理」
         assert!(h.click_label_exact(&mut app, "开发清理"));
+        assert_eq!(app.page, 2);
         app.dev.sub_tab = 0;
         h.step(&mut app, 3);
         assert!(!h.find_text_or_label("三级安全默认策略", false), "开发清理大段 alert 应已移除");
-
         println!("STRUCTURE & CONCISE COPY VERIFIED!");
     });
 }
@@ -2833,5 +2844,705 @@ fn unified_residue_and_clean_engine_rebuilt_verified_end_to_end() {
 
         let _ = std::fs::remove_file(&tmp_file);
         println!("UNIFIED REBUILT ARCHITECTURE VERIFIED END-TO-END!");
+    });
+}
+
+fn make_test_scan_entry(id: &str, cat: fxcore::scan_hub::ScanCategory, title: &str, path: &str, size: u64, def_sel: bool) -> fxcore::scan_hub::ScanEntry {
+    fxcore::scan_hub::ScanEntry {
+        id: id.into(),
+        category: cat,
+        title: title.into(),
+        detail: format!("测试说明：{}，清理后不影响使用", title),
+        path_hint: path.into(),
+        size_bytes: size,
+        default_selected: def_sel,
+        risk: if def_sel { fxcore::models::RiskLevel::Safe } else { fxcore::models::RiskLevel::Standard },
+        tag: if def_sel { "纯缓存".into() } else { "按需勾选".into() },
+        tag_tone: if def_sel { 0 } else { 2 },
+        needs_admin: false,
+        planned: vec![fxcore::models::PlannedItem {
+            label: title.into(),
+            action: fxcore::models::RemovalAction::Path(path.into()),
+            size_bytes: size,
+        }],
+    }
+}
+
+#[test]
+fn scan_hub_unified_clean_and_cross_page_sync_pipeline() {
+    with_sandbox_home(|| {
+        let home = std::env::home_dir().unwrap();
+        let dev_dir = home.join("Library/Caches/fxc-hub-dev");
+        let agt_dir = home.join("Library/Caches/fxc-hub-agent");
+        let orp_dir = home.join("Library/Application Support/fxc-hub-orphan");
+        let keep_dir = home.join("Library/Caches/fxc-hub-keep");
+        for d in [&dev_dir, &agt_dir, &orp_dir, &keep_dir] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("payload.bin"), b"0123456789abcdef").unwrap();
+        }
+        let p_dev = dev_dir.to_string_lossy().to_string();
+        let p_agt = agt_dir.to_string_lossy().to_string();
+        let p_orp = orp_dir.to_string_lossy().to_string();
+        let p_keep = keep_dir.to_string_lossy().to_string();
+
+        let mut app = FxClearApp::new_with_args(19, None);
+        app.updates_loaded = true;
+        // 全部类别关掉，首次进入虽触发自动扫描但立即空转完成，不起后台线程
+        app.scan_hub.enabled = [false; 6];
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 4);
+        assert!(app.scan_hub.started, "首次进入扫描清理页应自动触发扫描流程");
+        assert!(!app.scan_hub.scanning, "扫描范围全关时应立即结束空转");
+        assert_eq!(app.page, 19, "主默认页或指定 page=19 应停留在扫描清理页");
+
+        // 模拟后台流式返回 3 个类别结果（走真实 tx -> ui() try_iter -> handle_msg 管线）
+        let jg = app.scan_hub.job_gen;
+        app.tx.send(crate::worker::WorkerMsg::ScanHubCategoryDone {
+            job_gen: jg,
+            category: fxcore::scan_hub::ScanCategory::DevCache,
+            entries: vec![make_test_scan_entry("dev:d1", fxcore::scan_hub::ScanCategory::DevCache, "npm 缓存", &p_dev, 16, true)],
+        }).unwrap();
+        app.tx.send(crate::worker::WorkerMsg::ScanHubCategoryDone {
+            job_gen: jg,
+            category: fxcore::scan_hub::ScanCategory::AgentCache,
+            entries: vec![make_test_scan_entry("agent:a1", fxcore::scan_hub::ScanCategory::AgentCache, "Claude 纯缓存", &p_agt, 32, true)],
+        }).unwrap();
+        app.tx.send(crate::worker::WorkerMsg::ScanHubCategoryDone {
+            job_gen: jg,
+            category: fxcore::scan_hub::ScanCategory::OrphanLeftover,
+            entries: vec![
+                make_test_scan_entry("orphan:o1", fxcore::scan_hub::ScanCategory::OrphanLeftover, "已卸载软件残留", &p_orp, 64, false),
+                make_test_scan_entry("orphan:o2", fxcore::scan_hub::ScanCategory::OrphanLeftover, "拿不准不勾的残留", &p_keep, 128, false),
+            ],
+        }).unwrap();
+        app.tx.send(crate::worker::WorkerMsg::ScanHubFinished { job_gen: jg }).unwrap();
+        h.step(&mut app, 5);
+
+        assert_eq!(app.scan_hub.checked.len(), 2, "默认只应自动勾选 2 个推荐安全项，残留默认不勾");
+        assert!(app.scan_hub.checked.contains("dev:d1") && app.scan_hub.checked.contains("agent:a1"));
+        assert!(!app.scan_hub.checked.contains("orphan:o1"));
+
+        // 测试新图形胶囊筛选与「全选 / 清空 / 只勾推荐」按钮（纯本地状态）
+        assert!(h.click_label_exact(&mut app, "残留"), "点击分类胶囊「残留」应能筛选到卸载残留视图");
+        assert_eq!(app.scan_hub.filter, Some(fxcore::scan_hub::ScanCategory::OrphanLeftover));
+        assert!(h.click_label_exact(&mut app, "全选"), "点击「全选」应勾选当前残留视图全部项");
+        assert_eq!(app.scan_hub.checked.len(), 4, "跨分类累加勾选：原推荐 2 项 + 残留全选 2 项，合计应为 4 项");
+        assert!(app.scan_hub.checked.contains("orphan:o1") && app.scan_hub.checked.contains("orphan:o2"));
+
+        assert!(h.click_label_exact(&mut app, "推荐"), "点击「推荐」胶囊应回到推荐视图");
+        assert_eq!(app.scan_hub.filter, None);
+        assert!(h.click_label_exact(&mut app, "只勾推荐"), "点击「只勾推荐」应恢复默认推荐勾选");
+        assert_eq!(app.scan_hub.checked.len(), 2);
+        assert!(h.click_label_exact(&mut app, "清空"), "点击「清空」应清空全部勾选");
+        assert_eq!(app.scan_hub.checked.len(), 0);
+        assert!(h.click_label_exact(&mut app, "只勾推荐"), "再次恢复推荐勾选");
+
+        // 模拟用户额外勾选一个铁证残留（共 3 项），并预设各专页已有缓存状态 true
+        app.scan_hub.checked.insert("orphan:o1".into());
+        app.dev.started = true;
+        app.agent_started = true;
+        app.social_started = true;
+        app.orphan_view.started = true;
+        app.scan_hub.mode_idx = 0; // 保险箱模式
+        h.step(&mut app, 3);
+
+        assert!(h.click_label_exact(&mut app, "立即清理"), "底部「立即清理」按钮应可精确点击");
+        let plan = app.pending_exec.as_ref().expect("点击后应生成 PendingExec");
+        assert_eq!(plan.kind, crate::worker::ExecKind::CleanScanAll);
+        assert_eq!(plan.items.len(), 3);
+        assert_eq!(plan.est_bytes, 16 + 32 + 64);
+        h.step(&mut app, 3);
+        assert!(h.click_label(&mut app, "确认执行"), "确认弹窗的「确认执行」按钮应可点击");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.exec_running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            h.step(&mut app, 1);
+        }
+        assert!(!app.exec_running, "统一清理必须在 15 秒内完成");
+        assert!(!dev_dir.exists() && !agt_dir.exists() && !orp_dir.exists(), "勾选的 3 项应全部移入保险箱");
+        assert!(keep_dir.exists(), "未勾选的目录必须原样保留");
+
+        assert_eq!(app.scan_hub.entries.len(), 1, "已清掉的 3 项应从统一结果列表移除，只剩未勾的那项");
+        assert!(app.scan_hub.checked.is_empty(), "清理完成后已勾选集合应同步清空");
+        assert!(!app.dev.started && !app.agent_started && !app.social_started && !app.orphan_view.started,
+            "统一清理后各专页缓存标记应失效，下次进入自动重扫");
+        assert_eq!(app.history[0].title, "统一扫描清理（3 项）");
+
+        // 反向同步：用户在别的页面清掉了 keep_dir，回到统一页时该条目也应自动消失
+        std::fs::remove_dir_all(&keep_dir).unwrap();
+        app.tx.send(crate::worker::WorkerMsg::ExecDone {
+            job_gen: app.exec_gen,
+            kind: crate::worker::ExecKind::CleanOrphans,
+            report: fxcore::models::RemovalReport::default(),
+            target: None,
+        }).unwrap();
+        h.step(&mut app, 3);
+        assert!(app.scan_hub.entries.is_empty(), "其他专页清理后，统一页已不存在于磁盘的条目必须同步剔除");
+    });
+}
+
+#[test]
+fn scan_hub_specialized_links_and_category_toggles_work() {
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(19, None);
+        app.updates_loaded = true;
+        app.scan_hub.started = true; // 不自动扫描
+        app.scan_hub.entries = vec![
+            make_test_scan_entry("dev:x", fxcore::scan_hub::ScanCategory::DevCache, "npm 下载缓存", "/tmp/nonexist-npm", 100, true),
+            make_test_scan_entry("dev:y", fxcore::scan_hub::ScanCategory::DevCache, "Maven 本地仓库", "/tmp/nonexist-m2", 200, false),
+        ];
+        app.scan_hub.done_cats.insert(fxcore::scan_hub::ScanCategory::DevCache);
+        app.scan_hub.checked.insert("dev:x".into());
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 4);
+
+        // 推荐视图默认只展示推荐项 dev:x，未勾选的按需项 dev:y 被收在「开发」胶囊后面
+        assert!(h.click_label_exact(&mut app, "开发"), "分类胶囊「开发」应可精确点击");
+        assert_eq!(app.scan_hub.filter, Some(fxcore::scan_hub::ScanCategory::DevCache));
+        assert!(h.click_label_exact(&mut app, "全选"), "「全选」按钮可点击");
+        assert_eq!(app.scan_hub.checked.len(), 2, "切到开发分类后全选应勾选 2 项");
+        assert!(h.click_label_exact(&mut app, "只勾推荐"), "「只勾推荐」按钮可点击");
+        assert_eq!(app.scan_hub.checked.len(), 1);
+        assert!(app.scan_hub.checked.contains("dev:x"));
+
+        // 详情就地展开：点击第一行的「详情」后，无障碍树必须能读到完整后果说明
+        assert!(app.scan_hub.expanded.is_empty(), "默认详情应处于收起状态，保持首屏干净");
+        assert!(h.click_label_exact(&mut app, "详情"), "行尾「详情」按钮应存在并可点击");
+        h.step(&mut app, 3);
+        assert!(!app.scan_hub.expanded.is_empty(), "点击「详情」后 expanded 应非空");
+        assert!(h.find_text_or_label("测试说明：", false), "展开后必须直接渲染完整后果说明文本（不再只靠 tooltip）");
+
+        // 点击「收起」再收起
+        assert!(h.click_label_exact(&mut app, "收起"), "展开后应出现「收起」按钮");
+        assert!(app.scan_hub.expanded.is_empty());
+
+        // 点专项跳转按钮直达「重复文件」页（「文件去重」不与侧栏菜单同名，确保测到页内按钮）
+        assert!(h.click_label_exact(&mut app, "文件去重"), "专项跳转「文件去重」应存在");
+        assert_eq!(app.page, 17, "点击文件去重应跳转到重复文件页");
+
+        // 回到扫描清理页，验证清空
+        app.page = 19;
+        h.step(&mut app, 2);
+        assert!(h.click_label_exact(&mut app, "清空"), "「清空」按钮应可点击");
+        assert!(app.scan_hub.checked.is_empty());
+    });
+}
+
+#[test]
+fn export_scan_hub_preview_for_visual_check() {
+    if std::env::var("FXC_EXPORT_UI_PREVIEW").ok().as_deref() != Some("1") {
+        return;
+    }
+    with_sandbox_home(|| {
+        let home = std::env::home_dir().unwrap();
+        let mk = |rel: &str| -> String {
+            let p = home.join(rel);
+            let _ = std::fs::create_dir_all(&p);
+            p.to_string_lossy().to_string()
+        };
+        let mut app = FxClearApp::new_with_args(19, None);
+        app.updates_loaded = true;
+        app.scan_hub.started = true;
+        app.scan_hub.scanning = false;
+        app.scan_hub.stage = "扫描完成：共发现 5 类 18 项可整理内容".into();
+        for c in fxcore::scan_hub::ScanCategory::all() {
+            app.scan_hub.done_cats.insert(c);
+        }
+        use fxcore::scan_hub::ScanCategory::*;
+        app.scan_hub.entries = vec![
+            make_test_scan_entry("agent:1", AgentCache, "Claude Code · 编译与索引缓存", &mk(".claude/cache"), 482 * 1024 * 1024, true),
+            make_test_scan_entry("agent:2", AgentCache, "Cursor · 运行日志", &mk("Library/Logs/Cursor"), 96 * 1024 * 1024, true),
+            make_test_scan_entry("social:1", SocialCache, "企业微信 · 账号档案 #1 内置离线资源包", &mk("Library/Containers/com.tencent.WeWorkMac/Data/Publishsys"), 161 * 1024 * 1024, true),
+            make_test_scan_entry("social:2", SocialCache, "Telegram · 云端媒体本地缓存", &mk("Library/Application Support/Telegram Desktop/tdata"), 1_200 * 1024 * 1024, false),
+            make_test_scan_entry("dev:1", DevCache, "npm 包下载缓存 (_cacache)", &mk(".npm/_cacache"), 1_024 * 1024 * 1024, true),
+            make_test_scan_entry("dev:2", DevCache, "Homebrew 下载缓存 (brew cleanup)", &mk("Library/Caches/Homebrew"), 760 * 1024 * 1024, true),
+            make_test_scan_entry("dev:3", DevCache, "pip 缓存目录", &mk("Library/Caches/pip"), 312 * 1024 * 1024, true),
+            make_test_scan_entry("orphan:1", OrphanLeftover, "ToDesk 卸载残留配置与日志", &mk("Library/Application Support/ToDesk"), 88 * 1024 * 1024, false),
+            make_test_scan_entry("orphan:2", OrphanLeftover, "已卸载输入法启动项 plist", &mk("Library/LaunchAgents/com.old.input.plist"), 4 * 1024, false),
+            make_test_scan_entry("zombie:1", ZombieBuild, "fxClear · target", &mk("projects/fxClear/target"), 3_400 * 1024 * 1024, false),
+            make_test_scan_entry("zombie:2", ZombieBuild, "demo-web · node_modules", &mk("projects/demo-web/node_modules"), 1_100 * 1024 * 1024, false),
+        ];
+        for e in &app.scan_hub.entries {
+            if e.default_selected { app.scan_hub.checked.insert(e.id.clone()); }
+        }
+        app.disk_bytes = 42 * 1024 * 1024 * 1024;
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 10);
+        save_ppm("/tmp/scan-hub-preview.ppm", &h.target.snapshot());
+
+        // 第二张：切到「闲置工程构建」分类并展开第一行详情，验证按需勾选与详情排版
+        assert!(h.click_label_exact(&mut app, "构建"), "截图应能点击构建胶囊");
+        assert!(h.click_label_exact(&mut app, "详情"), "截图应能点击详情按钮");
+        h.step(&mut app, 8);
+        save_ppm("/tmp/scan-hub-detail.ppm", &h.target.snapshot());
+
+        // 第三张：模拟扫描进行态（圆环动画舞台）
+        app.scan_hub.scanning = true;
+        app.scan_hub.started = true;
+        app.scan_hub.done_cats.clear();
+        app.scan_hub.done_cats.insert(fxcore::scan_hub::ScanCategory::AgentCache);
+        app.scan_hub.done_cats.insert(fxcore::scan_hub::ScanCategory::SocialCache);
+        app.scan_hub.active_cat = Some(fxcore::scan_hub::ScanCategory::DevCache);
+        app.scan_hub.stage = "正在扫描开发缓存".into();
+        h.step(&mut app, 4);
+        save_ppm("/tmp/scan-hub-stage.ppm", &h.target.snapshot());
+    });
+}
+
+#[test]
+fn live_scan_hub_real_readonly_scan_and_render() {
+    if std::env::var("FXC_LIVE_SCAN_HUB_TEST").ok().as_deref() != Some("1") {
+        return;
+    }
+    // 真机只读验证：不改 HOME、不写任何配置、绝不执行清理，仅运行 6 类扫描器并离屏渲染真实界面
+    let mut app = FxClearApp::new_with_args(19, None);
+    app.updates_loaded = true;
+    let mut h = HeadlessUi::new();
+    let t0 = Instant::now();
+    h.step(&mut app, 3); // 首次进入自动触发真实扫描
+    assert!(app.scan_hub.started && app.scan_hub.scanning, "进入页面后应已开始真实扫描");
+
+    while app.scan_hub.scanning && t0.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(100));
+        h.step(&mut app, 2);
+    }
+    assert!(!app.scan_hub.scanning, "真机扫描应在 120 秒内完成，当前阶段：{}", app.scan_hub.stage);
+
+    use fxcore::scan_hub::ScanCategory;
+    for cat in ScanCategory::all() {
+        let list: Vec<_> = app.scan_hub.entries.iter().filter(|e| e.category == cat).collect();
+        let sz: u64 = list.iter().map(|e| e.size_bytes).sum();
+        let rec_n = list.iter().filter(|e| e.default_selected).count();
+        println!("[live scan] {:<10} 共 {:>4} 项, 合计 {:>10}, 默认推荐 {} 项",
+            cat.title(), list.len(), fxcore::models::format_bytes(sz), rec_n);
+    }
+    println!("[live scan] 总耗时 {:.1}s，扫描结果 {} 项，默认勾选 {} 项（{}）",
+        t0.elapsed().as_secs_f64(), app.scan_hub.entries.len(), app.scan_hub.checked.len(),
+        fxcore::models::format_bytes(app.scan_hub.entries.iter().filter(|e| app.scan_hub.checked.contains(&e.id)).map(|e| e.size_bytes).sum()));
+    println!("[live scan] 磁盘可用 {}", fxcore::models::format_bytes(app.disk_bytes));
+    let default_cnt = app.scan_hub.entries.iter().filter(|e| e.default_selected).count();
+    let matched_cnt = app.scan_hub.entries.iter().filter(|e| app.scan_hub.checked.contains(&e.id)).count();
+    assert_eq!(app.scan_hub.checked.len(), default_cnt, "checked 数应等于 default_selected 条数");
+    assert_eq!(matched_cnt, default_cnt, "底部按勾选匹配的条数必须与勾选数一致，防止 id 碰撞导致多选");
+    let uniq_ids: std::collections::HashSet<&str> = app.scan_hub.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(uniq_ids.len(), app.scan_hub.entries.len(), "统一页所有条目 id 必须全局唯一");
+
+    let snap = h.target.snapshot();
+    save_ppm("/tmp/scan-hub-live.ppm", &snap);
+    println!("[live scan] saved /tmp/scan-hub-live.ppm {}x{}", snap.width, snap.height);
+}
+
+#[test]
+fn home_steward_page_health_check_and_safe_vault_clean_pipeline() {
+    with_sandbox_home(|| {
+        let home = std::env::home_dir().unwrap();
+        let safe_dir = home.join("Library/Caches/home-steward-safe");
+        let keep_dir = home.join("Library/Caches/home-steward-keep");
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::write(safe_dir.join("c.bin"), b"0123456789").unwrap();
+        std::fs::write(keep_dir.join("c.bin"), b"abcdefghij").unwrap();
+
+        let mut app = FxClearApp::new_with_args(20, None);
+        app.updates_loaded = true;
+        app.scan_hub.enabled = [false; 6]; // 空转完成，不起真实扫描线程
+        app.vault_batches.clear();
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 3);
+
+        // 1. 初始管家首页渲染健康圆环与「开始全面体检」，不自动扫描
+        assert!(h.find_text_or_label("磁盘空间", false), "未体检时应展示磁盘空间状态与水位环");
+        assert!(h.click_label_exact(&mut app, "开始全面体检"), "点击开始全面体检按钮");
+        h.step(&mut app, 4);
+        assert!(app.scan_hub.started && !app.scan_hub.scanning, "空转体检应立即完成");
+        assert_eq!(app.page, 20, "体检过程应留在管家首页原地展示圆环动画，不强制跳走");
+
+        // 2. 注入真实体检结果（2 桶数据 + 未勾选大项），首页应浮出 3 张建议卡
+        app.tx.send(crate::worker::WorkerMsg::ScanHubCategoryDone {
+            job_gen: app.scan_hub.job_gen,
+            category: fxcore::scan_hub::ScanCategory::DevCache,
+            entries: vec![make_test_scan_entry("hs:s", fxcore::scan_hub::ScanCategory::DevCache, "安全缓存 A", &safe_dir.to_string_lossy(), 10, true)],
+        }).unwrap();
+        app.tx.send(crate::worker::WorkerMsg::ScanHubCategoryDone {
+            job_gen: app.scan_hub.job_gen,
+            category: fxcore::scan_hub::ScanCategory::ZombieBuild,
+            entries: vec![make_test_scan_entry("hs:i", fxcore::scan_hub::ScanCategory::ZombieBuild, "闲置构建 B", &keep_dir.to_string_lossy(), 999, false)],
+        }).unwrap();
+        app.tx.send(crate::worker::WorkerMsg::ScanHubFinished { job_gen: app.scan_hub.job_gen }).unwrap();
+        h.step(&mut app, 5);
+
+        assert!(h.find_text_or_label("给你的清理建议", false), "体检完成后应显示建议卡区");
+        assert_eq!(app.scan_hub.checked.len(), 1, "管家推荐只自动勾选安全缓存");
+
+        // 3. 点击「一键清理推荐」-> 强制保险箱模式确认弹窗 -> 确认执行 -> 原文件移入保险箱、未推荐项保留
+        assert!(h.click_label_exact(&mut app, "一键清理推荐"), "一键清理推荐按钮可点击");
+        assert_eq!(app.pending_exec.as_ref().map(|p| p.mode), Some(fxcore::models::RemovalMode::Vault), "管家推荐强制使用保险箱模式，保证可反悔");
+        h.step(&mut app, 3);
+        assert!(h.click_label_exact(&mut app, "确认执行"), "确认执行清理");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.exec_running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            h.step(&mut app, 1);
+        }
+        assert!(!app.exec_running);
+        assert!(!safe_dir.exists(), "推荐安全缓存已移入保险箱");
+        assert!(keep_dir.exists(), "未推荐的闲置大件未被一键误删！");
+        assert_eq!(app.vault_batches.len(), 1, "保险箱新增 1 个可还原批次");
+
+        // 4. 点击建议区/守护区「打开」或直接进保险箱全部还原，验证管家首页清理也能完整还原
+        app.page = 6;
+        h.step(&mut app, 3);
+        assert!(h.click_label(&mut app, "全部还原"), "保险箱页全部还原按钮可点击");
+        let d2 = Instant::now() + Duration::from_secs(10);
+        while app.vault_task_running && Instant::now() < d2 {
+            std::thread::sleep(Duration::from_millis(50));
+            h.step(&mut app, 1);
+        }
+        assert!(safe_dir.join("c.bin").exists(), "管家首页清理的文件可从保险箱完整还原");
+    });
+}
+
+#[test]
+fn export_scene_redesign_screens_for_visual_check() {
+    if std::env::var("FXC_EXPORT_SCENE_PREVIEW").as_deref() != Ok("1") {
+        return;
+    }
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(20, None);
+        app.updates_loaded = true;
+        app.disk_bytes = 96 * 1024 * 1024 * 1024;
+        app.history = vec![fxcore::models::HistoryRecord {
+            id: "h1".into(), timestamp: 1700000000, date_text: "2026-12-26 20:10".into(), title: "开发缓存清理（8 项）".into(),
+            mode: "保险箱暂存".into(), requested_count: 8, trashed_count: 0, deleted_count: 0,
+            failed_count: 0, freed_bytes: 0, trashed_bytes: 0, vault_stored_count: 8, vault_stored_bytes: 1_800_000_000, failures: vec![],
+        }];
+
+        app.scan_hub.started = true;
+        app.scan_hub.scanning = false;
+        app.scan_hub.entries = vec![
+            make_test_scan_entry("s:d1", fxcore::scan_hub::ScanCategory::DevCache, "npm 包下载缓存", "/tmp/nonexist-d1", 4_600_000_000u64, true),
+            make_test_scan_entry("s:d2", fxcore::scan_hub::ScanCategory::DevCache, "Homebrew 下载缓存", "/tmp/nonexist-d2", 2_400_000_000, true),
+            make_test_scan_entry("s:s1", fxcore::scan_hub::ScanCategory::SocialCache, "企业微信 · 网页缓存", "/tmp/nonexist-s1", 1_800_000_000, true),
+            make_test_scan_entry("s:a1", fxcore::scan_hub::ScanCategory::AgentCache, "Claude Code · 运行日志", "/tmp/nonexist-a1", 500_000_000, true),
+            make_test_scan_entry("s:o1", fxcore::scan_hub::ScanCategory::OrphanLeftover, "ToDesk 卸载残留", "/tmp/nonexist-o1", 120_000_000, false),
+            make_test_scan_entry("s:z1", fxcore::scan_hub::ScanCategory::ZombieBuild, "fxClear · target 构建", "/tmp/nonexist-z1", 3_200_000_000, false),
+        ];
+        app.scan_hub.checked = app.scan_hub.recommended_ids();
+        app.scan_hub.done_cats = fxcore::scan_hub::ScanCategory::all().into_iter().collect();
+
+        // 1. 管家首页（体检后建议卡态）
+        app.page = 20;
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 12);
+        save_ppm("/tmp/scene-home.ppm", &h.target.snapshot());
+
+        // 2. 应用管理-卸载
+        app.page = 0;
+        app.apps_sub_tab = 0;
+        let mk_app = |name: &str, path: &str, sz: u64| fxcore::models::AppTarget {
+            id: path.into(), name: name.into(), bundle_id: format!("com.example.{}", name.to_lowercase()), version: "3.2.1".into(),
+            path: path.into(), size_bytes: sz, size_known: true, source: fxcore::models::AppSource::UserApp,
+            is_system: false, is_running: false, team_id: None, extra_tokens: vec![], brew_token: None,
+        };
+        app.apps = vec![
+            mk_app("Google Chrome", "/Applications/Google Chrome.app", 780_000_000),
+            mk_app("WeChat", "/Applications/WeChat.app", 1_200_000_000),
+            mk_app("Raycast", "/Applications/Raycast.app", 190_000_000),
+        ];
+        h.step(&mut app, 8);
+        save_ppm("/tmp/scene-apps.ppm", &h.target.snapshot());
+
+        // 2b. 面积图增强样本（20 款不同体积 App）
+        app.selected_app = None;
+        app.page = 0;
+        app.apps_sub_tab = 0;
+        app.apps.clear();
+        let sample_apps = [
+            ("WeChat", 3_400_000_000u64), ("Xcode", 12_800_000_000), ("Docker", 2_900_000_000),
+            ("Google Chrome", 1_650_000_000), ("QQ", 980_000_000), ("Cursor", 890_000_000),
+            ("Claude", 640_000_000), ("Slack", 720_000_000), ("Telegram", 540_000_000),
+            ("Figma", 480_000_000), ("Spotify", 420_000_000), ("Postman", 390_000_000),
+            ("Raycast", 185_000_000), ("Notion", 360_000_000), ("Obsidian", 310_000_000),
+            ("Alfred", 48_000_000), ("Warp", 290_000_000), ("iTerm", 68_000_000),
+        ];
+        for (n, sz) in sample_apps {
+            app.apps.push(mk_app(n, &format!("/Applications/{}.app", n), sz));
+        }
+        app.history_open.remove("apps_view_list");
+        app.history_open.remove("apps_view_grid");
+        h.step(&mut app, 8);
+        save_ppm("/tmp/apps-treemap.ppm", &h.target.snapshot());
+
+        // 2c. 解剖舱样本：选一个本体小但残留巨大的 App 看成分圆环效果
+        app.selected_app = Some(mk_app("Docker", "/Applications/Docker.app", 420_000_000));
+        app.leftovers = vec![
+            fxcore::models::LeftoverItem::new("/tmp/nonexist-dk-cache1", fxcore::models::LeftoverCategory::Caches, fxcore::models::RiskLevel::Safe, true, "Docker 构建缓存与镜像元数据缓存", 0.99),
+            fxcore::models::LeftoverItem::new("/tmp/nonexist-dk-cache2", fxcore::models::LeftoverCategory::Caches, fxcore::models::RiskLevel::Safe, true, "Docker Desktop 日志与临时镜像层", 0.98),
+            fxcore::models::LeftoverItem::new("/tmp/nonexist-dk-cfg", fxcore::models::LeftoverCategory::Preferences, fxcore::models::RiskLevel::Standard, true, "Docker 守护进程配置文件", 1.0),
+            fxcore::models::LeftoverItem::new("/tmp/nonexist-dk-pkg", fxcore::models::LeftoverCategory::Receipts, fxcore::models::RiskLevel::Standard, true, "pkg 安装账本记录", 1.0),
+        ];
+        app.leftovers[0].size_bytes = 2_400_000_000;
+        app.leftovers[1].size_bytes = 860_000_000;
+        app.leftovers[2].size_bytes = 4_200_000;
+        app.leftovers[3].size_bytes = 0;
+        app.checked = app.leftovers.iter().map(|i| i.id.clone()).collect();
+        app.scanning = false;
+        h.step(&mut app, 10);
+        save_ppm("/tmp/apps-anatomy.ppm", &h.target.snapshot());
+        app.selected_app = None;
+
+        // 3. 卸载残留
+        app.page = 5;
+        app.orphan_view.started = true;
+        app.orphan_view.items = vec![
+            fxcore::models::OrphanItem {
+                id: "o1".into(), path: "/tmp/nonexist-plist".into(), name: "com.todesk.leftover.plist".into(),
+                inferred_identifier: "com.todesk".into(), size_bytes: 24_000, size_known: true,
+                reason: "软件已卸载".into(), confidence: 0.98, needs_admin: false,
+                kind_label: "配置文件".into(), verdict: 0,
+                plain_source: "ToDesk".into(), plain_what: "远程控制软件留下的偏好配置文件".into(), last_modified_ts: 1700000000,
+                action: fxcore::models::RemovalAction::Path("/tmp/nonexist-plist".into()),
+            },
+            fxcore::models::OrphanItem {
+                id: "o2".into(), path: String::new(), name: "安装账本 com.todesk.pkg".into(),
+                inferred_identifier: "com.todesk.pkg".into(), size_bytes: 0, size_known: true,
+                reason: "死回执".into(), confidence: 0.97, needs_admin: false,
+                kind_label: "残留安装账本".into(), verdict: 0,
+                plain_source: "ToDesk".into(), plain_what: "安装包留下的收据登记，用系统官方工具注销".into(), last_modified_ts: 1700000000,
+                action: fxcore::models::RemovalAction::PkgutilForget("com.todesk.pkg".into()),
+            },
+        ];
+        app.orphan_view.family_open.insert("ToDesk".into());
+        h.step(&mut app, 8);
+        save_ppm("/tmp/scene-orphans.ppm", &h.target.snapshot());
+
+        // 4. 偏好设置
+        app.page = 7;
+        h.step(&mut app, 6);
+        save_ppm("/tmp/scene-settings.ppm", &h.target.snapshot());
+    });
+}
+
+#[test]
+fn export_lifecycle_app_pages_v3_preview() {
+    if std::env::var("FXC_EXPORT_APPS_V3").as_deref() != Ok("1") { return; }
+    with_sandbox_home(|| {
+        let mk_app = |name: &str, path: &str, sz: u64| fxcore::models::AppTarget {
+            id: path.into(), name: name.into(), bundle_id: format!("com.example.{}", name.to_lowercase()), version: "3.2.1".into(),
+            path: path.into(), size_bytes: sz, size_known: true, source: fxcore::models::AppSource::UserApp,
+            is_system: false, is_running: false, team_id: None, extra_tokens: vec![], brew_token: None,
+        };
+        let mut app = FxClearApp::new_with_args(0, None);
+        app.updates_loaded = true;
+        app.apps_gen = 1;
+        app.apps_loading = false;
+        app.selected_app = None;
+        let samples = [
+            ("Xcode", 12_800_000_000u64), ("WeChat", 3_400_000_000), ("Docker", 2_900_000_000), ("Chrome", 1_650_000_000),
+            ("QQ", 980_000_000), ("Cursor", 890_000_000), ("Claude", 640_000_000), ("Slack", 720_000_000),
+            ("Telegram", 540_000_000), ("Figma", 480_000_000), ("Spotify", 420_000_000), ("Postman", 390_000_000),
+            ("Notion", 360_000_000), ("Obsidian", 310_000_000), ("Raycast", 185_000_000), ("Alfred", 48_000_000),
+        ];
+        for (n, sz) in samples {
+            app.apps.push(mk_app(n, &format!("/Applications/{}.app", n), sz));
+        }
+
+        // 1. 泡泡星云态
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 10);
+        save_ppm("/tmp/v3-bubbles.ppm", &h.target.snapshot());
+
+        // 2. 更新跑道态（注入 4 款可升级软件）
+        app.apps_sub_tab = 1;
+        app.updates_only_brew = false;
+        app.updates = vec![
+            fxcore::updater::UpdateCandidate {
+                id: "u1".into(), name: "Google Chrome".into(), kind: fxcore::updater::UpdateKind::BrewCask,
+                current_version: "126.0".into(), latest_version: "127.2".into(), path: "/Applications/Google Chrome.app".into(),
+                bundle_id: "com.google.Chrome".into(), size_bytes: 0, brew_token: Some("google-chrome".into()),
+            },
+            fxcore::updater::UpdateCandidate {
+                id: "u2".into(), name: "Raycast".into(), kind: fxcore::updater::UpdateKind::BrewCask,
+                current_version: "1.85".into(), latest_version: "1.89".into(), path: "/Applications/Raycast.app".into(),
+                bundle_id: "com.raycast.macos".into(), size_bytes: 0, brew_token: Some("raycast".into()),
+            },
+            fxcore::updater::UpdateCandidate {
+                id: "u3".into(), name: "ffmpeg".into(), kind: fxcore::updater::UpdateKind::BrewFormula,
+                current_version: "7.0".into(), latest_version: "7.1".into(), path: "/opt/homebrew/bin/ffmpeg".into(),
+                bundle_id: "".into(), size_bytes: 0, brew_token: Some("ffmpeg".into()),
+            },
+        ];
+        h.step(&mut app, 10);
+        save_ppm("/tmp/v3-updates.ppm", &h.target.snapshot());
+
+        // 3. 软件市场橱窗态（注入真实感的 7 个精选软件）
+        app.apps_sub_tab = 2;
+        app.brew.market_loading = true; // 防联网覆盖 mock
+        app.brew.market_loaded = true;
+        let mk_brew = |kind: fxcore::brew_market::BrewKind, tok: &str, title: &str, desc: &str, installed: bool, cat: &str| fxcore::brew_market::BrewItem {
+            kind, token: tok.into(), title: title.into(), desc: desc.into(), version: "1.8.0".into(), category: cat.into(), is_installed: installed, is_featured: true, disabled: false, disable_reason: String::new(),
+        };
+        app.brew.market_items = vec![
+            mk_brew(fxcore::brew_market::BrewKind::Cask, "arc", "Arc 浏览器", "流畅顺滑的侧边栏浏览器，把标签页重新想象成工作空间", false, "browsers"),
+            mk_brew(fxcore::brew_market::BrewKind::Cask, "raycast", "Raycast 启动器", "极速键盘启动器与工作流工具", true, "efficiency"),
+            mk_brew(fxcore::brew_market::BrewKind::Cask, "zed", "Zed 编辑器", "新一代高性能协作代码编辑器", false, "editors"),
+            mk_brew(fxcore::brew_market::BrewKind::Formula, "ffmpeg", "FFmpeg 音视频处理", "业界标准音视频编码转换瑞士军刀", false, "devops_media"),
+            mk_brew(fxcore::brew_market::BrewKind::Cask, "orbstack", "OrbStack", "极速轻量的容器与 Linux 虚拟机引擎", false, "dev_desktop"),
+            mk_brew(fxcore::brew_market::BrewKind::Cask, "Rectangle Pro", "Rectangle 分屏", "鼠标拖拽即用的窗口整理神器", false, "efficiency"),
+            mk_brew(fxcore::brew_market::BrewKind::Formula, "jq", "jq JSON 处理器", "命令行里的 JSON 手术刀", false, "search_shell"),
+        ];
+        h.step(&mut app, 10);
+        save_ppm("/tmp/v3-market.ppm", &h.target.snapshot());
+    });
+}
+
+#[test]
+fn export_live_quadrant_apps_preview_readonly() {
+    if std::env::var("FXC_EXPORT_LIVE_QUAD").as_deref() != Ok("1") { return; }
+    with_sandbox_home(|| {
+        // 只读扫描 /Applications 顶层真实 .app（沙盒 HOME 不影响 /Applications 绝对路径）
+        let mut apps: Vec<fxcore::models::AppTarget> = Vec::new();
+        for dir in ["/Applications", "/System/Applications"] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().map(|x| x == "app").unwrap_or(false) {
+                        let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        fn walk_sz(p: &std::path::Path, depth: u32) -> u64 {
+                if depth > 10 || p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(true) { return 0; }
+                match std::fs::metadata(p) {
+                    Ok(m) if m.is_file() => m.len(),
+                    Ok(m) if m.is_dir() => std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| walk_sz(&e.path(), depth + 1)).sum()).unwrap_or(0),
+                    _ => 0,
+                }
+            }
+            let sz = walk_sz(&p, 0);
+                        apps.push(fxcore::models::AppTarget {
+                            id: p.to_string_lossy().to_string(), name, bundle_id: String::new(), version: String::new(),
+                            path: p.to_string_lossy().to_string(), size_bytes: sz, size_known: sz > 0,
+                            source: fxcore::models::AppSource::UserApp, is_system: dir.starts_with("/System"),
+                            is_running: false, team_id: None, extra_tokens: vec![], brew_token: None,
+                        });
+                    }
+                }
+            }
+        }
+        let paths: Vec<String> = apps.iter().map(|a| a.path.clone()).collect();
+        let usage = fxcore::fsutil::scan_app_usage_info(&paths);
+
+        let mut app = FxClearApp::new_with_args(0, None);
+        app.updates_loaded = true;
+        app.apps_gen = 1;
+        app.apps_loading = false;
+        app.selected_app = None;
+        app.apps = apps;
+        app.app_usage_map = usage;
+        app.app_usage_loaded = true;
+
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 12);
+        save_ppm("/tmp/live-quadrant.ppm", &h.target.snapshot());
+    });
+}
+
+#[test]
+fn quit_during_upgrade_or_clean_is_blocked_until_user_confirms() {
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(20, None);
+        app.updates_loaded = true;
+        app.apps_gen = 1;
+        app.apps_loading = true; // 防后台任务串扰
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 3);
+
+        // 1) 空闲时请求关闭窗口：必须直接放行
+        assert!(cpui::App::close_requested(&mut app, cpui::Window::MAIN), "空闲无任务时关闭窗口应直接放行");
+        assert!(!app.quit_confirm_open);
+
+        // 2) 清理进行中（exec_running）：点红叉 / ⌘Q 必须被拦截并弹出确认框
+        app.exec_running = true;
+        app.exec_done = 2;
+        app.exec_total = 5;
+        app.exec_stage = "正在移入保险箱".into();
+        app.exec_mode_label_vault = true;
+        assert!(!cpui::App::close_requested(&mut app, cpui::Window::MAIN), "清理中关闭窗口必须返回 false 拦截退出！");
+        assert!(app.quit_confirm_open, "拦截后应把 quit_confirm_open 置为 true");
+        h.step(&mut app, 4);
+
+        assert!(h.find_text_or_label("任务还在进行中", false), "屏幕上必须弹出「任务还在进行中」确认对话框");
+        if std::env::var("FXC_SAVE_QUIT_DIALOG").as_deref() == Ok("1") { h.step(&mut app, 60); save_ppm("/tmp/quit-dialog.ppm", &h.target.snapshot()); }
+        assert!(h.find_text_or_label("保险箱", false), "弹窗内应说明保险箱文件安全");
+        assert!(app.exec_running, "弹窗出现绝不能把正在执行的清理任务停掉！");
+
+        // 3) 点「继续任务」：弹窗关闭、任务继续跑、仍然不退出
+        assert!(h.click_label(&mut app, "继续任务"), "「继续任务」取消按钮必须可点击");
+        h.step(&mut app, 3);
+        assert!(!app.quit_confirm_open, "点击「继续任务」后确认弹窗必须关闭");
+        assert!(app.exec_running, "点击「继续任务」绝不能停止正在进行的清理任务");
+        assert!(!app.force_quit_approved, "点击「继续任务」绝不能批准退出");
+
+        // 4) 升级进行中（upgrading）+ 软件市场安装中（brew.action_running）：也要拦截且文案含升级
+        app.exec_running = false;
+        app.upgrading = true;
+        app.upgrades_done = 1;
+        app.upgrades_total = 3;
+        assert!(!cpui::App::close_requested(&mut app, cpui::Window::MAIN), "升级中退出必须拦截");
+        h.step(&mut app, 4);
+        assert!(h.find_text_or_label("软件升级正在进行", false), "升级拦截弹窗应明确说明正在升级");
+        h.step(&mut app, 2);
+
+        // 5) 点「仍然退出」：必须批准退出并调用 ui.quit()
+        assert!(h.click_label(&mut app, "仍然退出"), "「仍然退出」按钮必须可点击");
+        h.step(&mut app, 2);
+        assert!(app.force_quit_approved, "点击「仍然退出」后必须设置放行标志");
+        assert!(cpui::App::close_requested(&mut app, cpui::Window::MAIN), "批准退出后再触发 close_requested 必须直接放行 true");
+
+        // 6) 纯逻辑验证：弹窗期间任务自行跑完后，active_task_summary 返回 None 且守卫不再拦截
+        let mut app2 = FxClearApp::new_with_args(20, None);
+        app2.exec_running = true;
+        assert!(!app2.request_quit_guard(), "exec_running 时守卫应拦截");
+        app2.exec_running = false; // 后台刚好跑完
+        assert!(app2.request_quit_guard(), "任务跑完后再次请求退出应直接放行");
+    });
+}
+
+#[test]
+fn export_liquid_and_particles_visual_preview() {
+    if std::env::var("FXC_EXPORT_FX_PREVIEW").as_deref() != Ok("1") { return; }
+    with_sandbox_home(|| {
+        // 1) 粒子消散舞台：拿真机 Chrome 或 Safari 图标做粒子源
+        let icon_path = if std::path::Path::new("/Applications/Google Chrome.app").exists() {
+            "/Applications/Google Chrome.app"
+        } else {
+            "/System/Applications/Safari.app"
+        };
+        let mut app = FxClearApp::new_with_args(20, None);
+        app.updates_loaded = true;
+        app.apps_gen = 1;
+        app.apps_loading = true;
+        app.exec_running = true;
+        app.exec_visual_name = "Google Chrome".into();
+        app.exec_visual_path = icon_path.into();
+        app.exec_done = 18;
+        app.exec_total = 50;
+        app.exec_stage = "正在清理应用缓存与本体数据".into();
+        app.exec_mode_label_vault = true;
+        app.exec_started_at = Some(Instant::now() - Duration::from_millis(4200));
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 50);
+        save_ppm("/tmp/fx-particles.ppm", &h.target.snapshot());
+
+        // 2) 鼠标悬停到顶部 Dock 第 6 枚图标（保险箱）上：液态层应从选中项拉出液桥流过去
+        h.ctx.input.pointer = Some((824.0, 52.0));
+        h.step(&mut app, 14);
+        save_ppm("/tmp/fx-liquid-hover.ppm", &h.target.snapshot());
+
+        // 3) 鼠标移开：液滴弹回选中项并融合成一颗
+        h.ctx.input.pointer = None;
+        h.step(&mut app, 40);
+        save_ppm("/tmp/fx-liquid-settle.ppm", &h.target.snapshot());
     });
 }

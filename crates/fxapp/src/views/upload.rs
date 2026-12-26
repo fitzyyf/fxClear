@@ -50,10 +50,9 @@ pub fn render_upload_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
     ui.column().w_fill().h_fill().px(20).py(14).gap(10).children(|ui| {
         // 顶栏
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.column().gap(3).children(|ui| {
-                ui.text("上传监控").font_bold().text_size(22);
-                ui.text("看看是谁正在把流量传到公网").text_sm().muted();
+        ui.row().w_fill().justify_between().items_center().pt(2).children(|ui| {
+            ui.row().items_center().gap(10).children(|ui| {
+                ui.text("上传监控").font_bold().text_size(20).line_height(26);
             });
             ui.row().gap(8).items_center().children(|ui| {
                 if app.upload_paused {
@@ -79,10 +78,7 @@ pub fn render_upload_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             summary_card(ui, "本次监测时长", fmt_duration_cn(snap.monitoring_secs), if app.upload_paused { "当前已暂停采样" } else { "每约 2 秒刷新一次" }, false);
         });
 
-        // 温暖说明条
-        ui.row().w_fill().bg_muted().rounded_md().px(12).py(8).items_center().gap(8).children(|ui| {
-            ui.text("传完就停或传完就退出的程序也会保留 60 秒，方便抓住「传完就跑」的后台").text_sm().muted().w_fill();
-        });
+        // 传完就跑的进程留档 60 秒（说明收进计数 tooltip，不占一行横幅）
 
         // ===== 进化 2：今日公网上传去向账本（剔除局域网流量、跨进程重启合并累计、落盘不丢） =====
         draw_upload_ledger_card(app, ui);
@@ -106,21 +102,14 @@ pub fn render_upload_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             &app.upload_search,
         );
 
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.text(format!("显示 {} 个程序", items.len())).font_semibold().text_sm();
-            if app.upload_only_uploaded {
-                ui.text("勾选框可取消以查看全部有网络的进程").text_sm().muted();
-            } else {
-                ui.text("当前显示全部网络进程").text_sm().muted();
-            }
-        });
+        ui.text(format!("显示 {} 个程序", items.len())).text_size(12).muted();
 
         // 列表滚动区（外层 h_fill 必须，确保内部滚动区拿满剩余高度）
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
             if items.is_empty() {
                 ui.column().w_fill().bg_muted().rounded_md().p(24).gap(6).items_center().children(|ui| {
                     ui.text(if app.upload_paused { "监测已暂停，点右上角「继续监测」恢复查看" } else if app.upload_only_uploaded { "暂时还没发现正在上传或传过数据的程序，网络很清净～" } else { "没有找到匹配的进程" })
-                        .font_semibold().text_sm();
+                        .font_medium().text_sm();
                     if app.upload_only_uploaded && !app.upload_paused {
                         ui.text("刚打开需等 2～3 秒采样出数据").text_sm().muted();
                     }
@@ -162,11 +151,11 @@ fn summary_card(ui: &mut Ui<'_>, label: &str, value: String, sub: &str, highligh
     let accent = ui.theme().accent;
     ui.column().w_fill().children(|ui| {
         let bg = if highlight { accent.alpha(0.13) } else { surface };
-        ui.column().w_fill().bg(bg).bordered().rounded_lg().p(12).gap(4).children(|ui| {
-            ui.text(label).text_sm().muted().w_fill();
-            let col = if highlight { accent } else { ui.theme().foreground };
-            ui.text(value).font_bold().text_size(19).mono().text_color(col).truncate().w_fill();
-            ui.text(sub).text_sm().muted().w_fill().line_clamp(1);
+        ui.column().w_fill().bg(bg).rounded(14).p(12).gap(4).children(|ui| {
+            ui.text(label).text_size(12).muted().w_fill();
+            let col = crate::theme::status_text_on_panels(if highlight { accent } else { ui.theme().foreground }, ui.theme());
+            ui.text(value).font_bold().text_size(20).line_height(26).mono().text_color(col).truncate().w_fill();
+            ui.text(sub).text_size(12).muted().w_fill().truncate();
         });
     });
 }
@@ -179,11 +168,12 @@ fn draw_upload_card(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &UploadProcessSta
     let mut do_kill = false;
     let mut jump_ports = false;
 
-    ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
+    let surf = ui.theme().surface;
+    ui.column().w_fill().bg(surf).rounded(14).px(14).py(10).gap(8).children(|ui| {
         // 第一行：名称 + 状态徽标 + 上传/下载速率
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(&it.name).font_bold().text_size(15).truncate();
-            ui.text(format!("PID {}", it.pid)).text_sm().mono().muted();
+            ui.text(&it.name).font_medium().text_size(14).truncate();
+            ui.text(format!("PID {}", it.pid)).text_size(12).mono().muted();
             if !it.is_running {
                 ui.badge("已退出 · 留档").warning();
             } else if it.is_uploading_now() {
@@ -201,7 +191,8 @@ fn draw_upload_card(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &UploadProcessSta
             } else {
                 ui.theme().muted_foreground
             };
-            ui.text(format!("↑ {}", format_throughput(it.tx_bps))).font_bold().text_size(16).mono().text_color(rate_col);
+            let rc = crate::theme::status_text_on_panels(rate_col, ui.theme());
+            ui.text(format!("↑ {}", format_throughput(it.tx_bps))).font_bold().text_size(15).mono().text_color(rc);
             ui.text(format!("↓ {}", format_throughput(it.rx_bps))).text_sm().mono().muted();
         });
 
@@ -210,16 +201,16 @@ fn draw_upload_card(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &UploadProcessSta
             ui.column().w_fill().gap(6).children(|ui| {
                 ui.row().w_fill().gap(20).children(|ui| {
                     ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text("监测以来上传").text_sm().muted();
+                        ui.text("累计上传").text_size(12).muted();
                         ui.text(format_bytes(it.session_tx_bytes)).font_bold().text_size(15).mono();
                     });
                     ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text("峰值上传").text_sm().muted();
+                        ui.text("峰值").text_size(12).muted();
                         ui.text(format_throughput(it.peak_tx_bps)).text_sm().mono();
                     });
                     ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text("占当前上传").text_sm().muted();
-                        ui.text(format!("{:.1}%", it.share_percent)).text_sm().font_semibold().mono();
+                        ui.text("占比").text_size(12).muted();
+                        ui.text(format!("{:.1}%", it.share_percent)).text_sm().font_medium().mono();
                     });
                 });
                 if it.share_percent > 0.0 {
@@ -229,7 +220,7 @@ fn draw_upload_card(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &UploadProcessSta
             });
 
             ui.column().w(190.0).gap(2).children(|ui| {
-                ui.text("上传速率走势").text_sm().muted();
+                
                 let hist = it.history_tx_bps.clone();
                 let accent = ui.theme().accent;
                 ui.canvas(Sizing::FILL, 34.0).paint(move |p| {
@@ -254,7 +245,7 @@ fn draw_upload_card(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &UploadProcessSta
 
         // 第三行：去向对端 + 操作按钮
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("去向").text_sm().font_semibold().muted();
+            
             if it.peers.is_empty() {
                 let hint = if !it.is_running {
                     "进程已退出，连接已断开"
@@ -340,12 +331,13 @@ fn draw_upload_ledger_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let total_pub = app.ledger.total_public;
     let mut clear_ledger = false;
 
-    ui.column().w_fill().bordered().rounded_md().px(12).py(10).gap(8).children(|ui| {
+    let surf_l = ui.theme().surface;
+    ui.column().w_fill().bg(surf_l).rounded(14).px(14).py(12).gap(8).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.row().gap(10).items_center().children(|ui| {
-                ui.text("今日公网账本").font_bold().text_size(14);
+                ui.text("今日公网账本").font_bold().text_size(15);
                 ui.badge(format!("今日已传出 {}", format_bytes(total_pub))).primary().tooltip("只统计流出到公网的上传量，局域网内部互传不计入；同一程序重启换 PID 后仍合并累计；账本自动保存在本地，重启软件不丢");
-                ui.text(if app.upload_paused { "监测已暂停（暂停累计）" } else { "监测开启时持续记账（切到别的页面也不停）" }).text_sm().muted();
+                
             });
             ui.row().gap(6).items_center().children(|ui| {
                 if ui.button(if app.ledger.expanded { "收起账本" } else { "查看去向明细" }).small().outline().clicked() {
@@ -378,8 +370,7 @@ fn draw_upload_ledger_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
 
             if app.ledger.expanded {
-                ui.separator();
-                ui.text("主要上传去向（公网对端 IP 与归属）").text_sm().font_semibold().muted();
+                ui.text("公网去向明细").text_size(13).font_medium();
                 for r in app.ledger.rows.iter().take(8) {
                     if r.total_public_bytes == 0 { continue; }
                     let mut dsts: Vec<(String, u64)> = r.destinations.clone();
@@ -388,7 +379,7 @@ fn draw_upload_ledger_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         format!("{} ({}, {})", ip, fxcore::upload_ledger::describe_ip_origin(ip), format_bytes(*b))
                     }).collect::<Vec<_>>().join("  ·  ");
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(format!("{} 累计 {}", r.name, format_bytes(r.total_public_bytes))).text_sm().font_semibold().w(230).truncate();
+                        ui.text(format!("{} 累计 {}", r.name, format_bytes(r.total_public_bytes))).text_sm().font_medium().w(230).truncate();
                         { let show_s = if dst_txt.is_empty() { "（对端连接已关闭，暂无具体 IP 快照）".to_string() } else { dst_txt.clone() }; ui.text(show_s).text_sm().mono().muted().w_fill().truncate().tooltip(&dst_txt); }
                     });
                 }

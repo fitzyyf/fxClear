@@ -360,6 +360,114 @@ fn read_defaults_bool(domain: &str, key: &str, default_when_missing: bool) -> bo
     matches!(res.stdout.trim(), "1" | "true" | "TRUE" | "yes" | "YES")
 }
 
+const AX_TOGGLE_ID: &str = "ax-hide-menu-indicator";
+const AX_AGENT_BUNDLE: &str = "com.apple.accessibility.AXVisualSupportAgent";
+const AX_STATUS_ITEM_KEY: &str = "NSStatusItem VisibleCC Item-0";
+const LIVE_ACTIVITY_DOMAIN: &str = "com.apple.liveactivitiesd";
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 从 `defaults read ... AppAuthorizationRecords` 的 ASCII plist 输出中取本 Bundle 的整数记录。
+fn parse_ax_auth_record_value(out: &str) -> Option<i64> {
+    out.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        if k.trim().trim_matches('"') != AX_AGENT_BUNDLE {
+            return None;
+        }
+        v.trim().trim_end_matches(';').trim().parse::<i64>().ok()
+    })
+}
+
+fn ax_auth_record_value() -> Option<i64> {
+    let r = fsutil::run_process("/usr/bin/defaults", &["read", LIVE_ACTIVITY_DOMAIN, "AppAuthorizationRecords"], 5);
+    if !r.ok() {
+        return None;
+    }
+    parse_ax_auth_record_value(&r.stdout)
+}
+
+fn ax_status_item_hidden() -> bool {
+    let r = fsutil::run_process("/usr/bin/defaults", &["-currentHost", "read", AX_AGENT_BUNDLE, AX_STATUS_ITEM_KEY], 5);
+    r.ok() && matches!(r.stdout.trim(), "0" | "false" | "FALSE")
+}
+
+fn ax_indicator_hidden_now() -> bool {
+    ax_auth_record_value() == Some(0) && ax_status_item_hidden()
+}
+
+/// 隐藏/恢复 AXVisualSupportAgent「系统与 App 保护覆盖」实时活动与菜单栏图标。
+/// 纯用户偏好写入（SIP 保护进程无需也不允许重启，系统自行监听偏好变更）；
+/// 恢复时只删本 Bundle 的子键，绝不清空其他 App 的 AppAuthorizationRecords 记录。
+fn set_ax_menu_bar_indicator_hidden(hide: bool) -> Result<String, String> {
+    if hide {
+        let r1 = fsutil::run_process(
+            "/usr/bin/defaults",
+            &["write", LIVE_ACTIVITY_DOMAIN, "AppAuthorizationRecords", "-dict-add", AX_AGENT_BUNDLE, "-int", "0"],
+            8,
+        );
+        if !r1.ok() {
+            return Err(format!("隐藏菜单栏提示失败（实时活动授权写入失败）：{}", r1.stderr.trim()));
+        }
+        let r2 = fsutil::run_process(
+            "/usr/bin/defaults",
+            &["-currentHost", "write", AX_AGENT_BUNDLE, AX_STATUS_ITEM_KEY, "-bool", "false"],
+            8,
+        );
+        if !r2.ok() {
+            return Err(format!("隐藏菜单栏提示失败（状态栏图标偏好写入失败）：{}", r2.stderr.trim()));
+        }
+        if ax_indicator_hidden_now() {
+            return Ok("已隐藏「系统与 App 保护覆盖」实时活动与菜单栏图标（拨回开关即可恢复默认）".into());
+        }
+        return Err("隐藏菜单栏提示失败：偏好回读未生效".into());
+    }
+
+    if ax_auth_record_value().is_some() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = std::env::temp_dir().join(format!("fxclear-la-{}-{nanos}.plist", std::process::id()));
+        let _cleanup = TempFileGuard(tmp_path.clone());
+        let tmp_str = tmp_path.to_string_lossy().to_string();
+
+        let exp = fsutil::run_process("/usr/bin/defaults", &["export", LIVE_ACTIVITY_DOMAIN, &tmp_str], 8);
+        if !exp.ok() {
+            return Err(format!("恢复默认失败（导出实时活动配置失败）：{}", exp.stderr.trim()));
+        }
+        let del_cmd = format!("Delete :AppAuthorizationRecords:{AX_AGENT_BUNDLE}");
+        let _ = fsutil::run_process("/usr/libexec/PlistBuddy", &["-c", &del_cmd, &tmp_str], 5);
+
+        let rest = fsutil::run_process("/usr/libexec/PlistBuddy", &["-c", "Print :AppAuthorizationRecords", &tmp_str], 5);
+        let has_other_entries = rest.ok() && rest.stdout.lines().any(|l| l.contains(" = "));
+        if has_other_entries {
+            let imp = fsutil::run_process("/usr/bin/defaults", &["import", LIVE_ACTIVITY_DOMAIN, &tmp_str], 8);
+            if !imp.ok() {
+                return Err(format!("恢复默认失败（写回实时活动配置失败）：{}", imp.stderr.trim()));
+            }
+        } else {
+            let _ = fsutil::run_process("/usr/bin/defaults", &["delete", LIVE_ACTIVITY_DOMAIN, "AppAuthorizationRecords"], 5);
+        }
+    }
+
+    let _ = fsutil::run_process(
+        "/usr/bin/defaults",
+        &["-currentHost", "delete", AX_AGENT_BUNDLE, AX_STATUS_ITEM_KEY],
+        5,
+    );
+
+    if ax_auth_record_value().is_none() && !ax_status_item_hidden() {
+        Ok("已恢复「系统与 App 保护覆盖」实时活动与菜单栏图标默认显示".into())
+    } else {
+        Err("恢复默认失败：部分系统偏好未清除".into())
+    }
+}
+
 pub fn list_simple_toggles() -> Vec<SimpleToggle> {
     let specs: &[(&str, &str, &str, &str, &str, bool, Option<&str>, &str)] = &[
         ("finder-hidden", "Finder 显示隐藏文件", "显示以 . 开头的隐藏文件/文件夹（再按 Command+Shift+. 也可临时切换）", "com.apple.finder", "AppleShowAllFiles", false, Some("Finder"), "Finder 与桌面"),
@@ -372,7 +480,7 @@ pub fn list_simple_toggles() -> Vec<SimpleToggle> {
         ("screenshot-shadow", "截图不带窗口阴影", "开启后 Cmd+Shift+4 窗口截图周围不再带一圈灰色阴影边框", "com.apple.screencapture", "disable-shadow", false, Some("SystemUIServer"), "其他应用"),
         ("ns-recent-docs", "菜单「最近使用的项目」清空", "隐藏系统「  → 最近使用的项目 」列表里的历史文件（关=0）", "NSGlobalDomain", "NSRecentDocumentsLimit", true, None, "其他应用"),
     ];
-    specs.iter().map(|(id, title, detail, dom, key, def_true, _restart, cat)| {
+    let mut out: Vec<SimpleToggle> = specs.iter().map(|(id, title, detail, dom, key, def_true, _restart, cat)| {
         let mut is_on = read_defaults_bool(dom, key, *def_true);
         if *id == "ns-recent-docs" {
             // 特殊：NSRecentDocumentsLimit 非 0 表示显示最近项目
@@ -385,7 +493,15 @@ pub fn list_simple_toggles() -> Vec<SimpleToggle> {
             is_on,
             category: cat,
         }
-    }).collect()
+    }).collect();
+    out.push(SimpleToggle {
+        id: AX_TOGGLE_ID.to_string(),
+        title: "隐藏「系统与 App 保护覆盖」菜单栏提示".into(),
+        detail: "同时关闭 AXVisualSupportAgent 实时活动胶囊与菜单栏图标（屏幕共享/辅助功能覆盖时出现）；拨回关闭即恢复默认".into(),
+        is_on: ax_indicator_hidden_now(),
+        category: "菜单栏与实时活动",
+    });
+    out
 }
 
 pub fn apply_simple_toggle(id: &str, on: bool) -> Result<String, String> {
@@ -412,6 +528,9 @@ pub fn apply_simple_toggle(id: &str, on: bool) -> Result<String, String> {
             let extra = if *restart == None { "（重新打开对应 App 后生效）" } else { "" };
             return Ok(format!("已{}「{}」{}", if on { "开启" } else { "关闭" }, id, extra));
         }
+    }
+    if id == AX_TOGGLE_ID {
+        return set_ax_menu_bar_indicator_hidden(on);
     }
     if id == "ns-recent-docs" {
         let v = if on { "10" } else { "0" };
@@ -557,4 +676,25 @@ pub fn system_overview() -> (String, String) {
     let csr = fsutil::run_process("/usr/bin/csrutil", &["status"], 5).stdout.trim().to_string();
     let gk = fsutil::run_process("/usr/sbin/spctl", &["--status"], 5).stdout.trim().to_string();
     (csr, gk)
+}
+
+#[cfg(test)]
+mod simple_toggle_tests {
+    use super::*;
+
+    #[test]
+    fn ax_auth_record_parser_handles_quoted_unquoted_and_missing() {
+        assert_eq!(parse_ax_auth_record_value("{\n    \"com.apple.accessibility.AXVisualSupportAgent\" = 0;\n}"), Some(0));
+        assert_eq!(parse_ax_auth_record_value("{\n    com.apple.accessibility.AXVisualSupportAgent = 1;\n    \"com.other\" = 0;\n}"), Some(1));
+        assert_eq!(parse_ax_auth_record_value("{\n    \"com.other\" = 0;\n}"), None);
+        assert_eq!(parse_ax_auth_record_value("{\n}"), None);
+    }
+
+    #[test]
+    fn ax_menu_indicator_toggle_listed_readonly() {
+        let list = list_simple_toggles();
+        let tg = list.iter().find(|t| t.id == AX_TOGGLE_ID).expect("应列出菜单栏实时活动开关");
+        assert_eq!(tg.category, "菜单栏与实时活动");
+        assert_eq!(tg.is_on, ax_indicator_hidden_now());
+    }
 }

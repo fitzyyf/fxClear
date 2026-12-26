@@ -4,6 +4,7 @@ use fxcore::models::{PlannedItem, RemovalAction, RemovalMode};
 
 use crate::state::FxClearApp;
 use crate::views::common::shorten_home;
+use crate::views::kit;
 use crate::worker::{ExecKind, PendingExec};
 
 pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
@@ -14,8 +15,7 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.column().w_fill().fill().px(16).py(14).gap(10).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.column().gap(2).children(|ui| {
-                ui.text("容器引擎与 Docker 清理").font_bold().text_size(18);
-                ui.text("支持 Docker Desktop / OrbStack 等引擎，清理不影响默认引擎设置").text_sm().muted();
+                ui.text("Docker 容器").font_bold().text_size(20).line_height(26);
             });
             if ui.button("刷新 Docker 状态").icon(cpui::IconName::Refresh).small().outline().disabled(app.docker_loading || app.exec_running).clicked() {
                 app.start_docker_refresh();
@@ -23,9 +23,9 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
 
         // 本机容器引擎与 Docker Context 列表（支持 Kiri / OrbStack / Docker Desktop 多引擎）
-        ui.card().w_fill().p(12).gap(8).children(|ui| {
+        kit::panel(ui, |ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
-                ui.text("本机 Docker 引擎与 Context").font_semibold();
+                ui.text("本机 Docker 引擎与 Context").font_medium();
                 ui.row().gap(6).children(|ui| {
                     if !app.docker_selected_context.is_empty() {
                         if ui.button("回到当前默认引擎").small().outline().clicked() {
@@ -39,7 +39,7 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     }
                 });
             });
-            ui.text("清理只作用于上方选中的引擎，不会切换你的默认引擎；已卸载软件留下的失效条目可直接清理").text_sm().muted().w_fill();
+            
 
             let contexts = app.docker_contexts.clone();
             if contexts.is_empty() && !app.docker_loading {
@@ -59,7 +59,7 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
                 ui.column().w_fill().bg_muted().rounded_md().p(8).gap(4).children(|ui| {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(&kind).font_semibold().text_sm().w(100);
+                        ui.text(&kind).font_medium().text_sm().w(100);
                         ui.text(format!("context: {}", &cname)).text_sm().mono().font_medium().w(120).truncate();
                         if is_current { ui.badge("系统默认").primary(); }
                         if is_stale {
@@ -119,7 +119,7 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
 
         // 引擎状态与 system df 卡片
-        ui.card().w_fill().p(12).gap(6).children(|ui| {
+        kit::panel(ui, |ui| {
             if let Some(st) = &app.docker_status {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     if !st.available {
@@ -155,10 +155,9 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             let ready = app.docker_status.as_ref().map(|s| s.local_socket && s.engine_running).unwrap_or(false) && !app.exec_running;
 
             // 分类 prune 清理
-            ui.card().w_fill().p(12).gap(8).children(|ui| {
+            kit::panel(ui, |ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text("分类一键清理（官方 prune）").font_semibold();
-                    ui.text("危险项默认均不勾选").text_sm().muted();
+                    ui.text("官方 prune 清理").font_medium().text_size(15);
                 });
 
                 let opts = [
@@ -172,18 +171,13 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 let mut toggles: Vec<(String, bool)> = Vec::new();
                 for (key, title, detail, risk) in opts {
                     let mut c = app.docker_prune_checked.contains(key);
-                    ui.column().w_fill().gap(2).py(2).children(|ui| {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.checkbox(&mut c, "").disabled(!ready);
-                            ui.text(title).font_medium().w_fill();
-                            match risk {
-                                0 => { ui.badge("安全可重建").success(); }
-                                1 => { ui.badge("谨慎").warning(); }
-                                _ => { ui.badge("高危·含数据风险").danger(); }
-                            };
-                        });
-                        ui.text(detail).text_sm().muted().ml(26);
-                    });
+                    let bt = match risk { 0 => ("安全可重建", 0), 1 => ("谨慎", 2), _ => ("高危·数据卷", 3) };
+                    let spec = kit::RowSpec::new(cpui::IconName::Containers, kit::hue_on(if risk == 0 { 0x2FBF8F } else { 0xE09138 }, ui.theme().surface), &title)
+                        .badge(bt.0, bt.1)
+                        .detail(detail, None);
+                    let rkey = format!("docker-prune:{}", key);
+                    kit::info_row(ui, &rkey, &mut app.expanded_rows, &mut c, true, &spec);
+                    if !ready { /* 引擎未运行时勾选不影响执行安全，执行按钮 disabled(!ready) 已拦截 */ }
                     if c != app.docker_prune_checked.contains(key) {
                         toggles.push((key.to_string(), c));
                     }
@@ -243,10 +237,10 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             // 镜像明细
-            ui.card().w_fill().p(12).gap(8).children(|ui| {
+            kit::panel(ui, |ui| {
                 let unused_n = app.docker_images.iter().filter(|i| !i.in_use).count();
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text(format!("本地镜像明细（共 {} 个，未使用 {} 个）", app.docker_images.len(), unused_n)).font_semibold();
+                    ui.text(format!("本地镜像明细（共 {} 个，未使用 {} 个）", app.docker_images.len(), unused_n)).font_medium();
                     ui.text("在用的镜像禁止勾选；删除时不加 -f 由 Docker 二次把关").text_sm().muted();
                 });
                 ui.text_input(&mut app.docker_search).placeholder("过滤镜像名 / tag…").icon(cpui::IconName::Search).w_fill();
@@ -277,18 +271,14 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     let iid = im.id.clone();
                     let in_use = im.in_use;
                     let head_label = if im.repository == "<none>" { format!("<悬空镜像 {}>", im.short_id) } else { format!("{}:{}", im.repository, im.tag) };
-                    ui.row().w_fill().px(6).py(5).gap(10).items_center().children(|ui| {
-                        ui.checkbox(&mut c, "").disabled(in_use || !ready);
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.text(&head_label).font_medium().truncate();
-                                if in_use { ui.badge("容器引用中").success(); } else { ui.badge("未使用").warning(); }
-                            });
-                            ui.text(format!("镜像 ID: {}", im.short_id)).text_sm().muted().mono();
-                        });
-                        ui.text(&im.size_text).text_sm().mono().w(88).text_align(cpui::Align::End);
-                    });
-                    if c != app.docker_img_checked.contains(&iid) {
+                    let img_detail = format!("镜像 ID: {} · 删除通过 docker rmi 执行", im.short_id);
+                    let mut spec = kit::RowSpec::new(cpui::IconName::Package, kit::hue_on(0x4E9AF5, ui.theme().surface), &head_label)
+                        .size(im.size_text.clone())
+                        .detail(&img_detail, None);
+                    if in_use { spec = spec.badge("容器引用中", 0); } else { spec = spec.badge("未使用", 2); }
+                    let rkey = format!("docker-img:{}", im.id);
+                    kit::info_row(ui, &rkey, &mut app.expanded_rows, &mut c, !in_use && ready, &spec);
+                    if !in_use && ready && c != app.docker_img_checked.contains(&iid) {
                         toggles.push((iid, c));
                     }
                 }
@@ -299,12 +289,11 @@ pub fn render_docker_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     if v { app.docker_img_checked.insert(id); } else { app.docker_img_checked.remove(&id); }
                 }
 
-                ui.separator();
                 let chosen: Vec<_> = app.docker_images.iter().filter(|i| !i.in_use && app.docker_img_checked.contains(&i.id)).cloned().collect();
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text(format!("已选 {} 个未使用镜像", chosen.len())).font_semibold();
-                        ui.text("通过 docker rmi 删除（官方直接删除，不进废纸篓，需重新 pull 恢复）").text_sm().muted();
+                        ui.text(format!("已选 {} 个未使用镜像", chosen.len())).font_medium();
+                        
                     });
                     if ui.button(format!("删除选中镜像 ({})", chosen.len())).small().danger().disabled(chosen.is_empty() || !ready).clicked() {
                         let bin = app.docker_status.as_ref().map(|s| s.docker_bin.clone()).unwrap_or_else(|| "docker".into());

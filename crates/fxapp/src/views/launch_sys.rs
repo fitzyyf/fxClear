@@ -1,4 +1,5 @@
 use cpui::Ui;
+use crate::views::kit;
 use fxcore::launch_tweaks::{LaunchItem, LaunchScope};
 use fxcore::tcc_cleaner::TccOrphanRow;
 
@@ -26,8 +27,7 @@ pub fn render_launch_items_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.column().w_fill().h_fill().px(20).py(14).gap(10).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.column().gap(2).children(|ui| {
-                ui.text("启动项与后台服务").font_bold().text_size(18);
-                ui.text("管理开机自启的后台守护任务（LaunchAgents / LaunchDaemons），禁用后可随时一键恢复").text_sm().muted();
+                ui.text("启动项与后台服务").font_bold().text_size(20).line_height(26);
             });
             if ui.button("刷新").small().outline().disabled(app.launch_loading || app.launch_busy).clicked() {
                 refresh = true;
@@ -43,10 +43,11 @@ pub fn render_launch_items_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             if app.launch_loading || app.launch_busy {
                 ui.row().gap(6).items_center().children(|ui| {
                     ui.spinner();
-                    ui.text(if app.launch_busy { "正在修改启动状态（系统项可能弹出密码框）…" } else { "正在读取…" }).text_sm().muted();
+                    ui.text(if app.launch_busy { "正在修改启动状态（系统项可能弹出密码框）…" } else { "正在读取…" }).text_size(12).muted();
                 });
             } else {
-                ui.text("禁用的 plist 会备份到保险箱目录，点「恢复」即可还原并重新加载").text_sm().muted();
+                let mc = ui.theme().muted_foreground;
+                ui.text("禁用前自动备份到保险箱，随时可恢复").text_size(12).text_color(mc);
             }
         });
 
@@ -75,7 +76,7 @@ pub fn render_launch_items_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         ui.scroll().w_fill().h_fill().pt(6).children(|ui| {
             ui.column().w_fill().gap(2).children(|ui| {
             if items.is_empty() && !app.launch_loading {
-                ui.text("当前筛选下没有启动项（勾选「显示 Apple 系统自带启动项」可查看更多）。").text_sm().muted().mt(10);
+                ui.text("当前筛选下没有启动项（勾选「显示 Apple 系统自带启动项」可查看更多）。").text_size(12).muted().mt(10);
             }
             for it in &items {
                 let mut do_toggle = false;
@@ -96,30 +97,34 @@ pub fn render_launch_items_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 };
                 let status_tone = if !is_enabled { 2 } else if it.pid.is_some() { 0 } else { 1 };
 
-                ui.column().w_fill().py(10).gap(5).children(|ui| {
+                let row_key = format!("launch:{}", it.label);
+                let expanded = app.expanded_rows.contains(&row_key);
+                let mut toggle_exp = false;
+                kit::clean_row(ui, expanded, |ui| {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(&lbl).font_medium().text_sm().w_fill().truncate();
+                        ui.text(&lbl).font_medium().text_size(14).w_fill().truncate();
                         ui.badge(&scope_l);
                         match status_tone {
                             0 => { ui.badge(&status_txt).success(); }
                             1 => { ui.badge(&status_txt).primary(); }
                             _ => { ui.badge(&status_txt).warning(); }
                         };
+                        if is_enabled {
+                            if ui.button("重启").small().ghost().disabled(app.launch_busy).clicked() { do_restart = true; }
+                            if ui.button("禁用").small().ghost().disabled(app.launch_busy).clicked() { do_toggle = true; }
+                        } else if ui.button("恢复启用").small().primary().disabled(app.launch_busy).clicked() {
+                            do_toggle = true;
+                        }
+                        if kit::expand_button(ui, expanded) { toggle_exp = true; }
                     });
-                    ui.text(&prog).text_sm().mono().muted().truncate().w_fill();
-                    ui.row().w_fill().justify_between().items_center().children(|ui| {
-                        ui.text(short_path(&orig)).text_sm().muted().mono().truncate().w_fill();
-                        ui.row().gap(6).children(|ui| {
-                            if is_enabled {
-                                if ui.button("重启").small().ghost().disabled(app.launch_busy).clicked() { do_restart = true; }
-                                if ui.button("禁用").small().danger().disabled(app.launch_busy).clicked() { do_toggle = true; }
-                            } else if ui.button("恢复启用").small().primary().disabled(app.launch_busy).clicked() {
-                                do_toggle = true;
-                            }
-                        });
-                    });
-                    hairline(ui);
+                    if expanded {
+                        let full_s = format!("程序：{}\nplist：{}", prog, short_path(&orig));
+                        kit::detail_body(ui, &full_s, if orig.starts_with('/') { Some(orig.as_str()) } else { None });
+                    }
                 });
+                if toggle_exp {
+                    if expanded { app.expanded_rows.remove(&row_key); } else { app.expanded_rows.insert(row_key); }
+                }
 
                 if do_toggle { actions.push((it.clone(), if is_enabled { 0 } else { 1 })); }
                 if do_restart { actions.push((it.clone(), 2)); }
@@ -166,11 +171,6 @@ fn short_path(p: &str) -> String {
     p.to_string()
 }
 
-fn hairline(ui: &mut Ui<'_>) {
-    let c = ui.theme().border;
-    ui.row().w_fill().h(1).bg(c).children(|_| {});
-}
-
 // ==================== 权限残留清理 + 隐藏开关页 ====================
 
 pub fn render_privacy_tweaks_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
@@ -183,7 +183,7 @@ pub fn render_privacy_tweaks_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.column().gap(2).children(|ui| {
                 ui.text("权限残留清理与系统开关").font_bold().text_size(18);
-                ui.text("清掉已卸载软件遗留的隐私授权与通知列表记录；调节系统隐藏偏好").text_sm().muted();
+                ui.text("清掉已卸载软件遗留的隐私授权与通知列表记录；调节系统隐藏偏好").text_size(12).muted();
             });
             if ui.button("重新扫描").small().outline().disabled(app.priv_loading || app.priv_busy).clicked() {
                 app.start_privacy_scan_all();
@@ -210,9 +210,9 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.scroll().w_fill().h_fill().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
             // ===== 1. 通知列表残留（无需特殊权限，直接读得到） =====
-            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
+            kit::panel(ui, |ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text(format!("通知列表残留（系统设置 → 通知 里残留的名字）— 共 {} 条", app.notif_orphans.len())).font_semibold().text_size(14);
+                    ui.text(format!("通知列表残留（系统设置 → 通知 里残留的名字）— 共 {} 条", app.notif_orphans.len())).font_medium().text_size(14);
                     let all_n = app.notif_orphans.len();
                     let sel_n = app.notif_checked.len();
                     ui.row().gap(6).children(|ui| {
@@ -225,10 +225,10 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         }
                     });
                 });
-                ui.text("已卸载软件留在通知设置里的残留项，清理前会先自动备份，不影响其他软件通知").text_sm().muted().w_fill();
+                ui.text("已卸载软件留在通知设置里的残留项，清理前会先自动备份，不影响其他软件通知").text_size(12).muted().w_fill();
 
                 if app.notif_orphans.is_empty() {
-                    ui.text(if app.priv_loading { "正在扫描通知记录…" } else { "通知列表很干净，没有发现已卸载软件残留条目。" }).text_sm().muted();
+                    ui.text(if app.priv_loading { "正在扫描通知记录…" } else { "通知列表很干净，没有发现已卸载软件残留条目。" }).text_size(12).muted();
                 }
 
                 let items = app.notif_orphans.clone();
@@ -240,18 +240,17 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     ui.row().w_fill().gap(10).items_center().py(2).children(|ui| {
                         ui.checkbox(&mut c, "");
                         ui.text(&bid).text_sm().mono().w(280).truncate();
-                        ui.text(path).text_sm().muted().truncate().w_fill();
+                        ui.text(path).text_size(12).muted().truncate().w_fill();
                     });
                     if c { app.notif_checked.insert(idx); } else { app.notif_checked.remove(&idx); }
                 }
-                hairline(ui);
             });
 
             // ===== 2. TCC 隐私权限残留（完全磁盘访问/屏幕录制/辅助功能等） =====
-            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
+            kit::panel(ui, |ui| {
                 let fda_ok = app.priv_fda_ok;
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text(if fda_ok { format!("隐私权限库残留记录 — 检出 {} 条", app.tcc_rows.len()) } else { "隐私权限库残留记录（完全磁盘访问 / 屏幕录制 / 辅助功能…）".to_string() }).font_semibold().text_size(14);
+                    ui.text(if fda_ok { format!("隐私权限库残留记录 — 检出 {} 条", app.tcc_rows.len()) } else { "隐私权限库残留记录（完全磁盘访问 / 屏幕录制 / 辅助功能…）".to_string() }).font_medium().text_size(14);
                     if fda_ok && !app.tcc_rows.is_empty() {
                         if ui.button("清理勾选的授权残留").small().danger().disabled(app.tcc_checked.is_empty() || app.priv_busy).clicked() {
                             let sel: Vec<TccOrphanRow> = app.tcc_rows.iter().filter(|r| app.tcc_checked.contains(&tcc_key(r))).cloned().collect();
@@ -261,9 +260,9 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 });
 
                 if fda_ok {
-                    ui.text("已获完全磁盘访问权限；清理时会先备份数据库，再请求一次密码授权").text_sm().muted();
+                    ui.text("已获完全磁盘访问权限；清理时会先备份数据库，再请求一次密码授权").text_size(12).muted();
                     if app.tcc_rows.is_empty() && !app.priv_loading {
-                        ui.text("未发现已卸载软件遗留的隐私权限授权记录。").text_sm().muted();
+                        ui.text("未发现已卸载软件遗留的隐私权限授权记录。").text_size(12).muted();
                     }
                     let rows = app.tcc_rows.clone();
                     for r in rows.iter().take(200) {
@@ -274,18 +273,17 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                             ui.checkbox(&mut c, "");
                             ui.text(&r.client).text_sm().mono().w(320).truncate();
                             ui.badge(&r.auth_label);
-                            if r.source_db == "system" { ui.text("系统级").text_sm().muted(); } else { ui.text("用户级").text_sm().muted(); }
+                            if r.source_db == "system" { ui.text("系统级").text_size(12).muted(); } else { ui.text("用户级").text_size(12).muted(); }
                         });
                         if c { app.tcc_checked.insert(k_clone); } else { app.tcc_checked.remove(&k_clone); }
                     }
                 } else {
-                    ui.text("按上方步骤开启完全磁盘访问后点「授权后立即生效」，即可查看残留权限").text_sm().muted().w_fill();
+                    ui.text("按上方步骤开启完全磁盘访问后点「授权后立即生效」，即可查看残留权限").text_size(12).muted().w_fill();
                 }
 
-                hairline(ui);
 
                 // 手动清理输入框（无需 FDA 权限即可用！）
-                ui.text("直接点名清理（不用等权限开启，输入已卸载软件的 Bundle ID 即可）：").text_sm().font_medium();
+                ui.text("直接点名清理（不用等权限开启，输入已卸载软件的 Bundle ID 即可）：").text_size(13).font_medium();
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.text_input(&mut app.tcc_manual_bid).placeholder("例如 com.example.oldapp（勿填仍在使用的软件）").w_fill();
                     if ui.button("清理它的全部权限记录").small().primary().disabled(app.tcc_manual_bid.trim().is_empty() || app.priv_busy).clicked() {
@@ -297,7 +295,7 @@ fn render_privacy_clean_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 let hints: Vec<String> = app.notif_orphans.iter().take(4).map(|o| o.bundle_id.clone()).collect();
                 if !hints.is_empty() {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text("已检出已卸载软件：").text_sm().muted();
+                        ui.text("已检出已卸载软件：").text_size(12).muted();
                         for h in hints {
                             let hv = h.clone();
                             if ui.button(&h).small().ghost().clicked() {
@@ -342,9 +340,9 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.scroll().w_fill().h_fill().children(|ui| {
         ui.column().w_fill().gap(14).children(|ui| {
             // 0. 系统隐私权限开关直达（使用苹果官方准确锚点，直接跳到对应开关列表）
-            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
-                ui.text("系统隐私权限开关直达（macOS 系统级开关）").font_semibold().text_size(14);
-                ui.text("点击直达系统设置对应开关页：").text_sm().muted().w_fill();
+            kit::panel(ui, |ui| {
+                ui.text("系统隐私权限开关直达（macOS 系统级开关）").font_medium().text_size(14);
+                ui.text("点击直达系统设置对应开关页：").text_size(12).muted().w_fill();
                 ui.row().w_fill().gap(6).children(|ui| {
                     for (label, anchor, _desc) in fxcore::macos::privacy_quick_links().into_iter().take(5) {
                         if ui.button(label).small().outline().clicked() {
@@ -362,8 +360,8 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             // 1. 系统安全 Gatekeeper（根据 macOS 版本能力自适应）
-            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
-                ui.text("应用安全（Gatekeeper 隔离保护）").font_semibold().text_size(14);
+            kit::panel(ui, |ui| {
+                ui.text("应用安全（Gatekeeper 隔离保护）").font_medium().text_size(14);
                 if app.tweaks_gk_anywhere {
                     ui.badge("当前：Gatekeeper 已被关闭（ assessments disabled ）").warning();
                 } else {
@@ -372,7 +370,7 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
                 if app.tweaks_gk_supported {
                     // macOS 14 及更早：支持全局「允许任何来源」开关
-                    ui.text("你的系统支持全局「允许任何来源」开关（修改需输入一次管理员密码）。").text_sm().muted().w_fill();
+                    ui.text("你的系统支持全局「允许任何来源」开关（修改需输入一次管理员密码）。").text_size(12).muted().w_fill();
                     ui.row().w_fill().justify_end().children(|ui| {
                         if ui.button(if app.tweaks_gk_anywhere { "恢复默认保护" } else { "开启允许任何来源…" }).small().danger().disabled(app.priv_busy).clicked() {
                             set_gk = Some(!app.tweaks_gk_anywhere);
@@ -380,10 +378,10 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     });
                 } else {
                     // macOS 15+：全局开关已被 Apple 官方移除，提供按 App 解除隔离放行
-                    ui.text("新版 macOS 已取消全局「任何来源」开关，可改为按单个 App 放行（效果等同右键「打开」）").text_sm().muted().w_fill();
+                    ui.text("新版 macOS 已取消全局「任何来源」开关，可改为按单个 App 放行（效果等同右键「打开」）").text_size(12).muted().w_fill();
 
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text("扫描下载目录中带隔离标记的 App：").text_sm().font_medium();
+                        ui.text("扫描下载目录中带隔离标记的 App：").text_size(13).font_medium();
                         ui.spacer();
                         if ui.button("选择其他 App 放行…").small().outline().clicked() {
                             ui.show_file_dialog("fxclear_dequarantine_pick", cpui::FileDialog::open_file().title("选择要放行的 .app 应用"));
@@ -391,14 +389,14 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     });
 
                     if app.quarantined_apps.is_empty() {
-                        ui.text("当前在「下载」「桌面」「应用程序」目录中未检测到带隔离属性的 .app（都已正常放行）。").text_sm().muted();
+                        ui.text("当前在「下载」「桌面」「应用程序」目录中未检测到带隔离属性的 .app（都已正常放行）。").text_size(12).muted();
                     }
                     let q_list = app.quarantined_apps.clone();
                     for (name, path) in q_list {
                         let mut do_dq = false;
                         ui.row().w_fill().gap(8).items_center().py(3).children(|ui| {
                             ui.column().w_fill().gap(1).children(|ui| {
-                                ui.text(&name).text_sm().font_medium().w_fill().truncate();
+                                ui.text(&name).text_size(13).font_medium().w_fill().truncate();
                                 ui.text(&path).text_sm().mono().muted().truncate();
                             });
                             if ui.button("解除隔离并放行").small().primary().disabled(app.dequarantine_running).clicked() {
@@ -413,15 +411,15 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             // 2. 系统颜色（强调色 + 深色）
-            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
-                ui.text("系统关键色与外观").font_semibold().text_size(14);
+            kit::panel(ui, |ui| {
+                ui.text("系统关键色与外观").font_medium().text_size(14);
                 let mut dark = app.tweaks_dark;
                 ui.checkbox(&mut dark, "深色模式（系统全局深色外观）");
                 if dark != app.tweaks_dark {
                     set_dark = Some(dark);
                 }
 
-                ui.text("系统强调色（按钮、勾选框、焦点框颜色）：").text_sm().muted();
+                ui.text("系统强调色（按钮、勾选框、焦点框颜色）：").text_size(12).muted();
                 let accents: [(&str, i32, u32); 8] = [
                     ("蓝（默认）", 0, 0x0A84FF),
                     ("紫", 1, 0xBF5AF2),
@@ -442,32 +440,32 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                                 p.rounded(cpui::Rect::new(0.0, 0.0, w, h), 4.0, c);
                             });
                             if is_cur {
-                                ui.text("✓ 当前").text_sm().font_semibold();
+                                ui.text("✓ 当前").text_size(13).font_medium();
                             } else if ui.button(name).small().ghost().clicked() {
                                 set_accent = Some(idx);
                             }
                         });
                     }
                 });
-                ui.text("颜色写入系统全局偏好立即保存，个别已打开的 App 窗口重开后完全变色。").text_sm().muted();
+                ui.text("颜色写入系统全局偏好立即保存，个别已打开的 App 窗口重开后完全变色。").text_size(12).muted();
             });
 
             // 3. 日常实用开关分组（原地更新 simple_toggles 中的 is_on 状态，修复拨动后回弹 bug）
-            let cats = ["Finder 与桌面", "Dock 栏", "其他应用"];
+            let cats = ["Finder 与桌面", "Dock 栏", "菜单栏与实时活动", "其他应用"];
             for cat in cats {
-                ui.column().w_fill().bordered().rounded_md().p(12).gap(6).children(|ui| {
-                    ui.text(cat).font_semibold().text_size(14);
+                let p_surf = ui.theme().surface;
+            ui.column().w_fill().bg(p_surf).rounded(14).p(12).gap(6).children(|ui| {
+                    ui.text(cat).font_medium().text_size(14);
                     for tg in app.simple_toggles.iter_mut().filter(|t| t.category == cat) {
                         let id = tg.id.clone();
                         let before = tg.is_on;
-                        ui.row().w_fill().gap(10).items_center().py(3).children(|ui| {
-                            ui.column().w_fill().gap(2).children(|ui| {
-                                ui.text(&tg.title).text_sm().font_medium();
-                                ui.text(&tg.detail).text_sm().muted().w_fill();
+                        ui.row().w_fill().gap(12).items_center().py(5).children(|ui| {
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.text(&tg.title).text_size(13).font_medium().line_height(19);
+                                ui.text(&tg.detail).text_size(12).muted().line_clamp(1).w_fill().tooltip(&tg.detail);
                             });
                             ui.switch(&mut tg.is_on, "");
                         });
-                        hairline(ui);
                         if tg.is_on != before {
                             toggle_changes.push((id, tg.is_on));
                         }
@@ -475,7 +473,7 @@ fn render_tweaks_tab(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 });
             }
 
-            ui.text(format!("系统完整性保护（SIP）：{}", app.tweaks_csr_text)).text_sm().muted();
+            ui.text(format!("系统完整性保护（SIP）：{}", app.tweaks_csr_text)).text_size(12).muted();
         });
     });
 
@@ -585,7 +583,7 @@ fn draw_fda_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.request_repaint_after(std::time::Duration::from_millis(800));
 
     let eff = app.fda_effective;
-    ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
+    kit::panel(ui, |ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.row().gap(8).items_center().children(|ui| {
                 ui.text("完全磁盘访问权限（Full Disk Access）").font_bold().text_size(15);
@@ -595,14 +593,14 @@ fn draw_fda_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     ui.badge("未开启或未生效").warning();
                 }
             });
-            ui.text("自动检测中").text_sm().muted();
+            ui.text("自动检测中").text_size(12).muted();
         });
 
-        ui.text("开启后可深度扫描系统隐私权限库与受保护的沙盒目录，清理更彻底").text_sm().muted().w_fill();
+        ui.text("开启后可深度扫描系统隐私权限库与受保护的沙盒目录，清理更彻底").text_size(12).muted().w_fill();
 
         if eff {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
-                ui.text(format!("当前可直接读取隐私授权库，已检出 {} 条 TCC 残留授权记录。", app.tcc_rows.len())).text_sm().muted();
+                ui.text(format!("当前可直接读取隐私授权库，已检出 {} 条 TCC 残留授权记录。", app.tcc_rows.len())).text_size(12).muted();
                 if ui.button("重新扫描隐私权限残留").small().outline().clicked() {
                     app.start_privacy_scan_all();
                 }
@@ -624,7 +622,7 @@ fn draw_fda_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 }
             });
 
-            ui.text("三步授权：① 打开列表 ② 把「澄净.app」拖进列表并勾选 ③ 回来点「立即生效」（若勾了仍无效，先点「修复假授权」再重加一次）").text_sm().muted().w_fill();
+            ui.text("三步授权：① 打开列表 ② 把「澄净.app」拖进列表并勾选 ③ 回来点「立即生效」（若勾了仍无效，先点「修复假授权」再重加一次）").text_size(12).muted().w_fill();
         }
     });
 

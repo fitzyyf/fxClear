@@ -17,7 +17,7 @@ use cpui::{Options};
 
 fn main() -> Result<(), cpui::Error> {
     let args: Vec<String> = std::env::args().collect();
-    let mut page = 0usize;
+    let mut page = 20usize;
     let mut select_query: Option<String> = None;
     let mut git_init_path: Option<String> = None;
     let mut restore_state: Option<std::path::PathBuf> = None;
@@ -26,6 +26,8 @@ fn main() -> Result<(), cpui::Error> {
         match args[i].as_str() {
             "--page" if i + 1 < args.len() => {
                 page = match args[i + 1].as_str() {
+                    "home" | "dashboard" => 20,
+                    "scan" | "scan-hub" => 19,
                     "apps" => 0,
                     "updates" => 1,
                     "dev" => 2,
@@ -45,7 +47,7 @@ fn main() -> Result<(), cpui::Error> {
                     "launch" => 11,
                     "privacy" => 12,
                     "social" => 13,
-                    n => n.parse::<usize>().unwrap_or(0).min(18),
+                    n => n.parse::<usize>().unwrap_or(20).min(20),
                 };
                 i += 1;
             }

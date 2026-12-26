@@ -1,7 +1,8 @@
 use cpui::{Color, Sizing, Ui};
 
 use crate::state::FxClearApp;
-use crate::views::shell::{bay_container, top_beam};
+use crate::views::kit;
+use crate::views::shell::top_beam;
 
 const ACCENTS: [(&str, u32); 8] = [
     ("冰蓝紫", 0xA5B4FC),
@@ -17,17 +18,18 @@ const ACCENTS: [(&str, u32); 8] = [
 pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     
 
-    top_beam(ui, "", "设置", "", |ui| {
-        ui.text(format!("当前版本 v{}", fxcore::self_update::CURRENT_VERSION)).text_sm().muted().mono();
+    top_beam(ui, "", "偏好设置", "", |ui| {
+        ui.text(format!("当前版本 v{}", fxcore::self_update::CURRENT_VERSION)).text_size(12).muted().mono();
     });
 
-    bay_container(ui, |ui| {
+    ui.scroll().w_fill().h_fill().children(|ui| {
+        ui.column().w_fill().px(26).pt(4).pb(32).gap(22).children(|ui| {
         // ===== 主题结构梁 =====
-        ui.column().w_fill().bordered().rounded_md().p(16).gap(12).children(|ui| {
+        kit::panel(ui, |ui| {
             ui.text("主题配色").font_bold().text_size(15);
 
             ui.row().w_fill().items_center().gap(12).children(|ui| {
-                ui.text("基础主题预设").text_sm().muted().w(150);
+                ui.text("基础主题预设").text_size(13).muted().w(130);
                 let mut t_idx = match app.config.theme_preset.as_str() {
                     "warm" => 0usize,
                     "tundra" => 1,
@@ -46,7 +48,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             ui.row().w_fill().items_center().gap(12).children(|ui| {
-                ui.text("深浅外观模式").text_sm().muted().w(150);
+                ui.text("深浅外观模式").text_size(13).muted().w(130);
                 let mut m = app.config.theme_mode as usize;
                 ui.tabs(&mut m, &[(0usize, "跟随系统"), (1, "浅色"), (2, "深色")]);
                 if m as u8 != app.config.theme_mode {
@@ -56,7 +58,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 }
             });
 
-            ui.text("强调色（用于主按钮与选中高亮）").text_sm().muted();
+            ui.text("强调色（用于主按钮与选中高亮）").text_size(12).muted();
             let mut use_custom = app.config.use_custom_accent;
             ui.checkbox(&mut use_custom, "自定义强调色（覆盖预设默认色）");
             if use_custom != app.config.use_custom_accent {
@@ -79,7 +81,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                                 p.rounded(cpui::Rect::new(0.0, 0.0, w, h), 4.0, c);
                             });
                             if active {
-                                ui.text("● 使用中").text_sm().font_semibold();
+                                ui.text("● 使用中").text_size(13).font_medium();
                             } else if ui.button(name).small().ghost().clicked() {
                                 app.config.accent_hex = hex;
                                 app.save_cfg();
@@ -92,7 +94,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
 
         // ===== 字体排版梁 =====
-        ui.column().w_fill().bordered().rounded_md().p(16).gap(12).children(|ui| {
+        kit::panel(ui, |ui| {
             ui.text("字体排版").font_bold().text_size(15);
 
             // 延迟加载系统字体列表（仅在进入字体设置时后台扫描一次）
@@ -109,7 +111,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
 
             ui.row().w_fill().gap(12).items_center().children(|ui| {
-                ui.text("界面字体").text_sm().muted().w(150);
+                ui.text("界面字体").text_size(13).muted().w(130);
                 if ui.button(if app.font_preset_is_builtin() { "内置黑体（默认）" } else { "当前使用系统字体" }).small().outline().clicked() {
                     app.config.font_preset = "source_han".to_string();
                     app.save_cfg();
@@ -173,11 +175,11 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     }
                 });
                 let loading_txt = if app.system_fonts_loading && app.system_fonts.is_empty() { "正在加载系统字体目录…" } else { "选择后点「应用字体」立即切换，当前页面与扫描结果自动保留，无需手动重启" };
-                ui.text(loading_txt).text_sm().muted();
+                ui.text(loading_txt).text_size(12).muted();
             });
 
             ui.row().w_fill().items_center().gap(12).children(|ui| {
-                ui.text("字体大小缩放").text_sm().muted().w(150);
+                ui.text("字体大小缩放").text_size(13).muted().w(130);
                 let mut s_idx = match app.config.font_scale {
                     85 => 0usize, 90 => 1, 110 => 3, 120 => 4, _ => 2,
                 };
@@ -191,7 +193,7 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             ui.row().w_fill().items_center().gap(12).children(|ui| {
-                ui.text("基准字号").text_sm().muted().w(150);
+                ui.text("基准字号").text_size(13).muted().w(130);
                 let mut b_idx = match app.config.font_base_size {
                     12 => 0usize, 14 => 2, 15 => 3, _ => 1,
                 };
@@ -205,17 +207,17 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             ui.column().w_fill().bg_muted().rounded_md().p(12).gap(4).children(|ui| {
-                ui.text("字体实时预览：Mac 深度卸载与开发清理 · 历史大文件清理 49.0 MB · 版本 v0.2.0").text_sm().w_fill();
-                ui.text("晨光落在干净的桌面上，把杂乱收好，心情也亮堂堂的。").text_sm().muted().w_fill();
+                ui.text("字体实时预览：Mac 深度卸载与开发清理 · 历史大文件清理 49.0 MB · 版本 v0.2.0").text_size(13).w_fill();
+                ui.text("晨光落在干净的桌面上，把杂乱收好，心情也亮堂堂的。").text_size(12).muted().w_fill();
             });
         });
 
         // ===== 温馨动效开关卡 =====
-        ui.column().w_fill().bordered().rounded_md().p(16).gap(8).children(|ui| {
+        kit::panel(ui, |ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.column().w_fill().gap(3).children(|ui| {
                     ui.text("温馨动效").font_bold().text_size(15);
-                    ui.text("开启后清理完成有柔和祝福动效；关闭则完全安静省电").text_sm().muted().w_fill();
+                    ui.text("开启后清理完成有柔和祝福动效；关闭则完全安静省电").text_size(12).muted().w_fill();
                 });
                 let mut w_on = app.config.warm_animations;
                 ui.switch(&mut w_on, "");
@@ -230,10 +232,10 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
 
         // ===== 升级卡 =====
-        ui.column().w_fill().bordered().rounded_md().p(16).gap(10).children(|ui| {
+        kit::panel(ui, |ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.text("升级").font_bold().text_size(15);
-                ui.text(format!("当前版本：v{}", fxcore::self_update::CURRENT_VERSION)).font_semibold().text_sm().mono();
+                ui.text(format!("当前版本：v{}", fxcore::self_update::CURRENT_VERSION)).font_medium().text_size(13).mono();
             });
 
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -243,23 +245,23 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 if app.update_checking {
                     ui.spinner();
                 }
-                ui.text(&app.update_msg).text_sm().muted().w_fill();
+                ui.text(&app.update_msg).text_size(13).muted().w_fill();
             });
 
             if let Some(rel) = app.update_info.clone() {
                 if rel.is_newer_than_current() {
                     ui.column().w_fill().bg_muted().rounded_md().p(10).gap(6).children(|ui| {
-                        ui.text(format!("新版本 {} 可用 · 发布于 {}", rel.tag_name, rel.published_at.chars().take(10).collect::<String>())).font_semibold().text_sm();
+                        ui.text(format!("新版本 {} 可用 · 发布于 {}", rel.tag_name, rel.published_at.chars().take(10).collect::<String>())).font_medium().text_size(13);
                         let notes: String = rel.body.chars().take(360).collect();
                         if !notes.trim().is_empty() {
-                            ui.text(notes).text_sm().muted().line_clamp(5).w_fill();
+                            ui.text(notes).text_size(12).muted().line_clamp(5).w_fill();
                         }
-                        ui.text("只下载新旧版本变化的部分，打补丁快速完成更新，无需本机编译。").text_sm().font_medium().w_fill();
+                        ui.text("只下载新旧版本变化的部分，打补丁快速完成更新，无需本机编译。").text_size(13).font_medium().w_fill();
                         let has_delta = rel.find_delta_asset_for().is_some();
                         if let Some(da) = rel.find_delta_asset_for() {
-                            ui.text(format!("增量包：{} · 约 {:.1} KB", da.name, da.size as f64 / 1024.0)).text_sm().muted().mono();
+                            ui.text(format!("增量包：{} · 约 {:.1} KB", da.name, da.size as f64 / 1024.0)).text_size(12).muted().mono();
                         } else {
-                            ui.text("注意：当前 Release 暂未提供 .cxdelta 增量包，请等发布者上传后再升级").text_sm().font_medium();
+                            ui.text("注意：当前 Release 暂未提供 .cxdelta 增量包，请等发布者上传后再升级").text_size(13).font_medium();
                         }
                         ui.row().w_fill().justify_end().gap(8).children(|ui| {
                             if ui.button(format!("下载增量包并升级到 {}", rel.tag_name)).small().primary().disabled(app.update_running || !has_delta).clicked() {
@@ -275,12 +277,12 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     if app.update_running {
                         ui.row().gap(6).items_center().children(|ui| {
                             ui.spinner();
-                            ui.text("正在执行升级，请稍候（请勿关闭窗口）…").text_sm().font_medium();
+                            ui.text("正在执行升级，请稍候（请勿关闭窗口）…").text_size(13).font_medium();
                         });
                     }
                     ui.scroll().w_fill().h(140).children(|ui| {
                         for line in app.update_logs.iter().rev().take(25).rev() {
-                            ui.text(line).text_sm().mono().muted().w_fill();
+                            ui.text(line).text_size(13).mono().muted().w_fill();
                         }
                     });
                 });
@@ -294,10 +296,10 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         });
 
         // ===== 默认清理模式与其他配置 =====
-        ui.column().w_fill().bordered().rounded_md().p(16).gap(12).children(|ui| {
+        kit::panel(ui, |ui| {
             ui.text("默认行为与权限").font_bold().text_size(15);
             ui.row().w_fill().items_center().gap(12).children(|ui| {
-                ui.text("默认处理模式").text_sm().muted().w(150);
+                ui.text("默认处理模式").text_size(13).muted().w(130);
                 let mut mi = (app.config.default_mode).min(2) as usize;
                 ui.tabs(&mut mi, &[(0usize, "保险箱暂存（推荐）"), (1, "移到废纸篓"), (2, "直接彻底删除")]);
                 if mi as u8 != app.config.default_mode {
@@ -330,6 +332,6 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 }
             });
         });
+        });
     });
-
 }

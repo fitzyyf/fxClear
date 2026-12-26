@@ -423,6 +423,19 @@ pub fn available_disk_bytes() -> u64 {
     }
 }
 
+/// 磁盘总容量（与 available_disk_bytes 同一挂载点，用于计算真实已用/可用比例）
+pub fn total_disk_bytes() -> u64 {
+    let path = CStringPath::new(&home_dir().to_string_lossy());
+    unsafe {
+        let mut buf: libc::statfs = std::mem::zeroed();
+        if libc::statfs(path.0.as_ptr(), &mut buf) == 0 {
+            (buf.f_blocks as u64) * (buf.f_bsize as u64)
+        } else {
+            0
+        }
+    }
+}
+
 struct CStringPath(std::ffi::CString);
 impl CStringPath {
     fn new(s: &str) -> Self {
@@ -630,5 +643,139 @@ mod run_process_group_tests {
         let r = run_process("/bin/bash", &["-c", &script], 5);
         let _ = t0;
         assert!(r.stdout.contains("fxc_unique_marker_123"), "必须保留子进程已输出的内容: {}", r.stdout);
+    }
+}
+
+/// App 大体积阈值（256 MB）：大于等于此值归入「大空间」象限
+pub const APP_QUADRANT_LARGE_BYTES: u64 = 256 * 1024 * 1024;
+/// 使用频率分界阈值（freshness >= 0.57 约等于近 14 天内打开过）
+pub const APP_QUADRANT_FRESH_THRESHOLD: f32 = 0.57;
+
+/// 计算使用频率新鲜度分数（0.0 = 极冷吃灰，1.0 = 刚刚打开过）。纯函数可测。
+pub fn app_usage_freshness(now_unix: i64, last_used_unix: Option<i64>, use_count: u64) -> f32 {
+    if last_used_unix.map(|ts| ts <= 0).unwrap_or(true) {
+        return 0.02; // 从未打开过：固定在极左端冷宫
+    }
+    let ts = last_used_unix.unwrap_or(0);
+    let days = ((now_unix - ts).max(0) as f64) / 86400.0;
+    let base = 1.0 / (1.0 + (days / 25.0).powf(0.85));
+    let count_boost = if use_count >= 80 { 0.05 } else if use_count >= 20 { 0.03 } else { 0.0 };
+    ((base as f32) + count_boost).clamp(0.0, 1.0)
+}
+
+/// 四象限分类（按使用频率 × 占用体积）：
+/// - 0 = 左上「大空间吃灰」（体积 ≥ 256MB，频率低）——卸载收益最高
+/// - 1 = 右上「高频大户」（体积 ≥ 256MB，频率高）——别卸本体，只清缓存
+/// - 2 = 右下「常用轻骑兵」（体积 < 256MB，频率高）——保持就好
+/// - 3 = 左下「冷宫小件」（体积 < 256MB，频率低）——留着也不占地
+pub fn classify_app_quadrant(size_bytes: u64, freshness: f32) -> u8 {
+    let big = size_bytes >= APP_QUADRANT_LARGE_BYTES;
+    let fresh = freshness >= APP_QUADRANT_FRESH_THRESHOLD;
+    match (big, fresh) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+/// 批量读取 App 最后打开 Unix 时间戳与打开次数：Spotlight (mdls) 优先，回退 Mach-O 可执行文件 atime。
+/// 只读元数据、不读取文件内容，返回 path -> (last_used_unix 或 0, use_count)。
+pub fn scan_app_usage_info(paths: &[String]) -> std::collections::HashMap<String, (i64, u64)> {
+    let mut out = std::collections::HashMap::with_capacity(paths.len());
+    for chunk in paths.chunks(100) {
+        if chunk.is_empty() { continue; }
+        let mut cmd = std::process::Command::new("/usr/bin/mdls");
+        cmd.arg("-name").arg("kMDItemLastUsedDate").arg("-name").arg("kMDItemUseCount");
+        for p in chunk { cmd.arg(p); }
+        let parsed = cmd.output().ok().and_then(|o| String::from_utf8(o.stdout).ok());
+        if let Some(text) = parsed {
+            let mut lines = text.lines().filter(|l| l.starts_with("kMDItem"));
+            for p in chunk {
+                let l_date = lines.next().unwrap_or("");
+                let l_cnt = lines.next().unwrap_or("");
+                let ts = l_date.split("= ").nth(1).and_then(parse_spotlight_utc_to_unix).unwrap_or(0);
+                let cnt: u64 = l_cnt.split("= ").nth(1).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+                let final_ts = if ts > 0 { ts } else { app_executable_atime(p) };
+                out.insert(p.clone(), (final_ts, cnt));
+            }
+        } else {
+            for p in chunk {
+                out.insert(p.clone(), (app_executable_atime(p), 0));
+            }
+        }
+    }
+    out
+}
+
+fn app_executable_atime(app_path: &str) -> i64 {
+    let macos_dir = std::path::Path::new(app_path).join("Contents/MacOS");
+    if let Ok(rd) = std::fs::read_dir(&macos_dir) {
+        let exts: Vec<_> = rd.flatten().filter(|e| e.path().is_file()).map(|e| e.path()).collect();
+        for ep in exts {
+            if let Ok(meta) = std::fs::metadata(&ep) {
+                if let Ok(d) = meta.accessed().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(|_| std::io::Error::other("bad"))) {
+                    if d.as_secs() > 946_684_800 { return d.as_secs() as i64; }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// 把 Spotlight 的 UTC 时间串 `"2026-12-26 08:37:58 +0000"` 转为 Unix 秒（纯算术公历转 Julian day，不依赖 chrono）。
+fn parse_spotlight_utc_to_unix(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 19 { return None; }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    // days from civil (Howard Hinnant algorithm)
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+#[cfg(test)]
+mod app_usage_quad_tests {
+    use super::*;
+
+    #[test]
+    fn spotlight_utc_parser_matches_known_epoch() {
+        assert_eq!(parse_spotlight_utc_to_unix("1970-01-01 00:00:00 +0000"), Some(0));
+        // 2026-12-26 08:37:58 UTC
+        assert_eq!(parse_spotlight_utc_to_unix("2026-12-26 08:37:58 +0000"), Some(1798274278));
+        assert_eq!(parse_spotlight_utc_to_unix("(null)"), None);
+    }
+
+    #[test]
+    fn freshness_and_quadrant_classification_align_with_user_intuition() {
+        let now = 1_800_000_000i64;
+        let today_ts = now - 3600; // 1 小时前
+        let long_ago_ts = now - 180 * 86400; // 180 天前
+        let never = None;
+
+        let f_today = app_usage_freshness(now, Some(today_ts), 100);
+        let f_old = app_usage_freshness(now, Some(long_ago_ts), 2);
+        let f_never = app_usage_freshness(now, never, 0);
+
+        assert!(f_today > 0.9, "今天打开的应接近 1，实得 {f_today}");
+        assert!(f_old < 0.2, "半年没开的应接近 0，实得 {f_old}");
+        assert!(f_never < 0.05, "从未打开应极低，实得 {f_never}");
+
+        let big = 2 * 1024 * 1024 * 1024u64; // 2 GB
+        let small = 80 * 1024 * 1024u64; // 80 MB
+        assert_eq!(classify_app_quadrant(big, f_old), 0, "2GB 半年没用 → 左上大空间吃灰");
+        assert_eq!(classify_app_quadrant(big, f_today), 1, "2GB 天天用 → 右上高频大户");
+        assert_eq!(classify_app_quadrant(small, f_today), 2, "80MB 天天用 → 右下常用轻骑兵");
+        assert_eq!(classify_app_quadrant(small, f_never), 3, "80MB 从没打开 → 左下冷宫小件");
     }
 }

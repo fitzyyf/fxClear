@@ -1,0 +1,791 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>澄净 UI 排版审核 · 对照 Cuvii《字体排版》</title>
+<style>
+  :root {
+    --bg:#171614; --bg-elev:#1f1e1c; --card:#242220; --card-hover:#2b2926;
+    --text:#f2efe9; --text-2:#c9c3b8; --text-3:#9d968b;
+    --accent:#f2a44e; --accent-ink:#1f1406;
+    --mint:#8fd6a0; --sky:#8ab8f5; --lilac:#b9a7f2; --peach:#f29b85; --pink:#ec8bb4;
+    --good:#8fd6a0; --warn:#f2c56b; --bad:#f28078; --radius:14px;
+  }
+  *{box-sizing:border-box} html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:"SF Pro SC","PingFang SC",-apple-system,BlinkMacSystemFont,sans-serif;font-size:14px;line-height:1.62;-webkit-font-smoothing:antialiased}
+  .mono{font-family:"SF Mono",Menlo,monospace;font-size:.9em}
+  header{position:sticky;top:0;z-index:50;backdrop-filter:blur(18px);background:rgba(23,22,20,.86);padding:14px 32px}
+  .topbar{max-width:1080px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:20px}
+  .brand{display:flex;align-items:baseline;gap:12px;white-space:nowrap}
+  .brand b{font-size:15px;font-weight:600;letter-spacing:-.01em}.brand span{font-size:12px;color:var(--text-3)}
+  nav{display:flex;gap:4px;background:var(--card);padding:4px;border-radius:999px}
+  nav button{border:0;background:transparent;color:var(--text-2);font:inherit;font-size:13px;font-weight:500;padding:7px 16px;border-radius:999px;cursor:pointer;transition:background .2s,color .2s}
+  nav button:hover{color:var(--text)} nav button.active{background:var(--accent);color:var(--accent-ink);font-weight:600}
+  main{max-width:1080px;margin:0 auto;padding:22px 32px 96px}
+  .page{display:none;animation:pageIn .34s cubic-bezier(.2,.7,.2,1)} .page.active{display:block}
+  @keyframes pageIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+  .h-page{font-size:28px;line-height:1.18;letter-spacing:-.02em;font-weight:600;margin:0 0 10px}
+  .h-sec{font-size:20px;line-height:1.25;letter-spacing:-.015em;font-weight:600;margin:44px 0 14px}
+  .h-card{font-size:15px;line-height:1.35;font-weight:600;margin:0}
+  .sub{font-size:14px;color:var(--text-2);margin:0;max-width:40em}.meta{font-size:12px;color:var(--text-3)}
+  .hero{padding:24px 0 30px;max-width:46em}
+  .verdict-strip{display:inline-flex;align-items:center;gap:10px;padding:6px 14px;border-radius:999px;background:rgba(242,164,78,.12);color:var(--accent);font-size:12px;font-weight:500;margin-bottom:22px}
+  .verdict-strip i{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+  .kpi-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}
+  .kpi{background:var(--card);border-radius:var(--radius);padding:20px 18px 18px;cursor:pointer;transition:background .2s,transform .2s}
+  .kpi:hover{background:var(--card-hover);transform:translateY(-2px)}
+  .kpi .num{font-size:32px;line-height:1.1;font-weight:600;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+  .kpi .lbl{font-size:13px;font-weight:500;margin-top:12px}.kpi .hint{font-size:12px;color:var(--text-3);margin-top:3px}
+  .kpi.bad .num{color:var(--bad)}.kpi.warn .num{color:var(--warn)}.kpi.info .num{color:var(--sky)}
+  .lights{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+  .light{display:flex;align-items:center;gap:10px;background:var(--bg-elev);border-radius:12px;padding:12px 14px;cursor:pointer;transition:background .2s,transform .15s}
+  .light:hover{background:var(--card-hover);transform:translateX(2px)}
+  .dot{width:8px;height:8px;border-radius:50%;flex:none}.dot.g{background:var(--good)}.dot.y{background:var(--warn)}.dot.r{background:var(--bad)}
+  .light .t{font-size:13px;font-weight:500;white-space:nowrap}.light .s{font-size:12px;color:var(--text-3);margin-left:auto;white-space:nowrap}
+  .good-list{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+  .good-card{background:var(--bg-elev);border-radius:12px;padding:18px}.good-card p{font-size:13px;color:var(--text-2);margin:8px 0 0;line-height:1.6}
+  .acc-list{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+  .acc{background:var(--card);border-radius:var(--radius);overflow:hidden}
+  .acc-head{display:flex;align-items:center;gap:12px;padding:16px 20px;cursor:pointer;user-select:none;transition:background .18s}
+  .acc-head:hover{background:var(--card-hover)}
+  .acc-head .title{font-size:14px;font-weight:500;white-space:nowrap}
+  .acc-head .one{font-size:13px;color:var(--text-3);margin-left:auto;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .acc-head .chev{color:var(--text-3);font-size:12px;transition:transform .28s;width:16px;text-align:center;flex:none}
+  .acc.open .acc-head .chev{transform:rotate(90deg)}
+  .acc-body{display:none;padding:4px 22px 24px}.acc.open .acc-body{display:block;animation:fadeUp .26s ease}
+  @keyframes fadeUp{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+  .evidence-grid{display:grid;grid-template-columns:1fr 1.3fr;gap:26px;margin-top:14px}
+  .ev-block h4{font-size:13px;font-weight:600;color:var(--accent);margin:0 0 10px}
+  .ev-block p,.ev-block li{font-size:14px;color:var(--text-2);margin:0 0 10px;line-height:1.68}
+  .ev-block ul{padding-left:18px;margin:0 0 12px}.ev-block li{margin-bottom:6px}
+  code{font-family:"SF Mono",Menlo,monospace;font-size:12px;background:rgba(255,255,255,.07);color:var(--text);padding:1px 6px;border-radius:5px}
+  .demo-pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px}
+  .mini-box{background:#1b1a18;border-radius:12px;padding:16px 18px}
+  .mini-tag{font-size:12px;margin-bottom:12px;display:inline-block;padding:2px 8px;border-radius:6px}
+  .mini-tag.no{color:var(--bad);background:rgba(242,128,120,.12)}.mini-tag.ok{color:var(--good);background:rgba(143,214,160,.12)}
+  .panel{background:var(--card);border-radius:var(--radius);padding:24px;margin-top:14px}
+  .bar-row{display:grid;grid-template-columns:110px 1fr 60px;align-items:center;gap:14px;margin-bottom:10px}
+  .bar-track{height:18px;background:#1a1917;border-radius:6px;overflow:hidden}
+  .bar-fill{height:100%;border-radius:6px;width:0;transition:width .8s cubic-bezier(.2,.7,.2,1)}
+  .bar-val{font-size:12px;text-align:right;color:var(--text-2);font-family:"SF Mono",Menlo,monospace}
+  .matrix{width:100%;border-collapse:separate;border-spacing:6px;font-size:12px}
+  .matrix th{font-weight:500;color:var(--text-3);text-align:center;padding:4px}
+  .cell{border-radius:9px;padding:11px 6px;text-align:center;font-family:"SF Mono",Menlo,monospace;font-weight:600}
+  .cell small{display:block;font-weight:400;font-size:11px;opacity:.82;margin-top:2px}
+  .demo-switch{display:flex;gap:12px;align-items:center;margin-bottom:18px;flex-wrap:wrap}
+  .seg{display:inline-flex;background:var(--card);padding:4px;border-radius:999px;gap:4px}
+  .seg button{border:0;background:transparent;color:var(--text-2);font:inherit;font-size:13px;padding:7px 16px;border-radius:999px;cursor:pointer;transition:all .2s}
+  .seg button.on{background:var(--text);color:#1a1917;font-weight:600}
+  .btn-line{background:transparent;color:var(--text-2);font:inherit;font-size:13px;padding:7px 14px;border-radius:999px;cursor:pointer;transition:background .2s,color .2s;border:0}
+  .btn-line:hover{background:var(--card);color:var(--text)}
+  .btn-pill{border:0;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:14px;font-weight:600;padding:10px 22px;border-radius:999px;cursor:pointer;transition:transform .18s,filter .2s;box-shadow:0 6px 24px rgba(242,164,78,.22)}
+  .btn-pill:hover{filter:brightness(1.06);transform:translateY(-1px)}.btn-pill:active{transform:scale(.96)}.btn-pill:disabled{opacity:.38;box-shadow:none}
+  .mock-window{background:#1e1c1b;border-radius:20px;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,.42);position:relative;color:#f1f3f7}
+  .nx-wrap{padding:22px 32px 28px}.nx-top{display:flex;align-items:center;justify-content:space-between}
+  .nx-title{font-size:20px;font-weight:600;letter-spacing:-.015em;line-height:1.25;margin:0}
+  .nx-stage{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px 0 14px;min-height:560px}
+  .ring-stage{width:380px;height:380px;position:relative}
+  .orbit-node{position:absolute;width:52px;height:52px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#2a2826;color:#9d968b;transform:translate(-50%,-50%);transition:all .45s cubic-bezier(.2,.9,.3,1.2);font-size:20px}
+  .orbit-node.active{background:#3a332a;color:var(--accent);box-shadow:0 0 0 6px rgba(242,164,78,.12),0 0 26px rgba(242,164,78,.28);scale:1.15}
+  .orbit-node.done{background:#2e3a31;color:#9fe0ab}
+  .ring-center{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;width:230px;pointer-events:none}
+  .rc-label{font-size:13px;color:var(--text-2);min-height:20px}
+  .rc-big{font-size:48px;font-weight:600;letter-spacing:-.035em;line-height:1.12;margin:8px 0 6px;font-variant-numeric:tabular-nums}
+  .rc-sub{font-size:12px;color:var(--text-3)}
+  .nx-hero{display:flex;align-items:center;gap:34px;padding:12px 4px 22px}
+  .nx-sum-lbl{font-size:13px;color:var(--text-2)}
+  .nx-sum-num{font-size:42px;line-height:1.1;font-weight:600;letter-spacing:-.03em;margin:6px 0 16px;font-variant-numeric:tabular-nums}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;max-width:520px}
+  .chip{display:inline-flex;align-items:center;gap:7px;background:#2a2825;color:var(--text-2);padding:6px 12px;border-radius:999px;font-size:12px;cursor:pointer;border:0;font-family:inherit}
+  .chip:hover{background:#35322e;color:var(--text)}.chip.sel{background:#3d352b;color:#ffd29a}
+  .chip i{width:7px;height:7px;border-radius:50%;display:inline-block}
+  .list-head{display:flex;align-items:center;justify-content:space-between;padding:4px 4px 8px}
+  .list-title{font-size:15px;font-weight:600;letter-spacing:-.01em}.list-tools{display:flex;gap:2px}.list-tools button{font-size:12px;padding:5px 10px}
+  .clean-list{display:flex;flex-direction:column;gap:2px}
+  .row-card{border-radius:11px;transition:background .18s}.row-card:hover{background:rgba(255,255,255,.04)}
+  .row-main{display:flex;align-items:center;gap:12px;padding:9px 12px;cursor:pointer}
+  .ck{width:18px;height:18px;border-radius:5px;flex:none;display:flex;align-items:center;justify-content:center;font-size:12px;color:transparent;border:1.5px solid #6e685e;transition:all .18s}
+  .ck.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+  .row-name{font-size:14px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+  .risk-dot{width:6px;height:6px;border-radius:50%;flex:none}
+  .row-size{font-family:"SF Mono",Menlo,monospace;font-size:12px;color:var(--text-2);min-width:78px;text-align:right;font-variant-numeric:tabular-nums}
+  .more-btn{background:transparent;border:0;color:var(--text-3);cursor:pointer;font-size:13px;padding:2px 6px;transition:transform .25s}
+  .row-card.exp .more-btn{transform:rotate(90deg);color:var(--text)}
+  .row-detail{display:none;padding:0 14px 14px 42px}.row-card.exp .row-detail{display:block;animation:fadeUp .22s ease}
+  .row-detail p{margin:0 0 6px;font-size:13px;color:var(--text-2);max-width:42em;line-height:1.6}
+  .row-detail .path{font-family:"SF Mono",Menlo,monospace;font-size:12px;color:var(--text-3)}
+  .show-more-wrap{padding:6px 12px 0}
+  .dock-bar{position:sticky;bottom:14px;margin:24px auto 0;width:fit-content;max-width:100%;background:rgba(46,43,39,.94);backdrop-filter:blur(16px);border-radius:999px;padding:8px 10px 8px 22px;display:flex;align-items:center;gap:20px;box-shadow:0 12px 36px rgba(0,0,0,.42)}
+  .dock-est{font-size:14px;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
+  .dock-modes{display:flex;gap:2px;background:#23211f;border-radius:999px;padding:3px}
+  .dock-modes button{font-size:12px;padding:5px 12px;background:transparent;border:0;color:var(--text-2);border-radius:999px;cursor:pointer;font-family:inherit}
+  .dock-modes button.on{background:#3c3935;color:var(--text)}
+  .done-stage{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:520px;text-align:center;animation:pageIn .4s ease}
+  .done-circle{width:108px;height:108px;border-radius:50%;background:rgba(143,214,160,.14);display:flex;align-items:center;justify-content:center;font-size:46px;color:#9fe0ab;animation:popIn .6s cubic-bezier(.2,1.3,.35,1);position:relative}
+  .done-circle:before{content:"";position:absolute;inset:-14px;border-radius:50%;border:2px solid rgba(143,214,160,.4);animation:doneWave 1.6s ease-out infinite}
+  @keyframes popIn{from{transform:scale(.3);opacity:0}to{transform:scale(1);opacity:1}}
+  @keyframes doneWave{from{transform:scale(.8);opacity:1}to{transform:scale(1.35);opacity:0}}
+  .done-big{font-size:36px;font-weight:600;letter-spacing:-.025em;margin-top:28px;line-height:1.15}
+  .done-sub{font-size:14px;color:var(--text-2);margin-top:12px}
+  .old-wrap{padding:20px 22px;font-size:11px;line-height:1.45;color:#a5acb8;background:#1e1c1b}
+  .old-cards{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}
+  .old-c{background:#27282e;border:1px solid #343946;border-radius:8px;padding:10px}.old-c b{color:#f1f3f7;font-size:12px;display:block;margin-bottom:3px}
+  .old-strip{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:10px 0}
+  .old-s{background:#27282e;border:1px solid #343946;border-radius:8px;padding:10px}.old-s strong{display:block;font-size:17px;color:#f1f3f7;margin-top:3px}
+  .old-item{background:#27282e;border:1px solid #343946;border-radius:8px;padding:10px 12px;margin-top:10px}
+  .old-row{padding:6px 0;border-bottom:1px solid #343946;color:#a5acb8;font-size:11px}
+  .note-line{font-size:13px;color:var(--text-2);margin-top:18px;max-width:44em}
+  @media(max-width:900px){.evidence-grid,.demo-pair{grid-template-columns:1fr}.kpi-grid{grid-template-columns:repeat(2,1fr)}.lights,.good-list{grid-template-columns:repeat(2,1fr)}.nx-hero{flex-direction:column}.nx-wrap{padding:18px}.brand span{display:none}}
+</style>
+</head>
+<body>
+<header><div class="topbar">
+  <div class="brand"><b>澄净 UI 排版审核</b><span>对照 Cuvii《字体排版》中文版</span></div>
+  <nav id="nav">
+    <button class="active" data-page="overview">一眼看懂</button>
+    <button data-page="evidence">体检数据</button>
+    <button data-page="rules">逐项对照 · 8</button>
+    <button data-page="demo">改版原型 · 可动</button>
+  </nav>
+</div></header>
+<main>
+  <section class="page active" id="page-overview">
+    <div class="hero">
+      <div class="verdict-strip"><i></i> 总体判断：底子稳，输在小灰字、碎间距和没有视觉焦点</div>
+      <h1 class="h-page">眯起眼睛看界面，<br/>还能分出主次才算及格。</h1>
+      <p class="sub" style="margin-top:14px">Cuvii 这篇《字体排版》的及格线很朴素：不用逐字读，只看块面的深浅和留白就能找到结构。澄净的暗色配色和字体缩放底子是好的，但近六成说明文字被压成了「11px + 灰色」，组内组外又几乎全是 8px 间距，最后只能靠描边和分割线硬切——这正是「文字密级恐惧」的来源。</p>
+    </div>
+    <div class="kpi-grid">
+      <div class="kpi bad" onclick="jumpRule(2)"><div class="num">11px</div><div class="lbl">text_sm() 的真实字号</div><div class="hint">全项目用了 456 次</div></div>
+      <div class="kpi bad" onclick="jumpRule(1)"><div class="num">59%</div><div class="lbl">小字又叠了灰色</div><div class="hint">269 / 456 处 text_sm+muted</div></div>
+      <div class="kpi bad" onclick="jumpRule(5)"><div class="num">2.18:1</div><div class="lbl">暖浅主题警示字对比度</div><div class="hint">及格线应为 4.5:1</div></div>
+      <div class="kpi warn" onclick="jumpRule(3)"><div class="num">0 次</div><div class="lbl">显式设置行高</div><div class="hint">大标题也按 ~1.45 行距松排</div></div>
+      <div class="kpi info" onclick="jumpRule(4)"><div class="num">8px</div><div class="lbl">最扎堆的间距值</div><div class="hint">164 次 gap(8)，24px+ 为 0</div></div>
+    </div>
+    <h2 class="h-sec">八项原则速览 · 点卡片直达证据</h2>
+    <div class="lights">
+      <div class="light" onclick="jumpRule(0)"><span class="dot g"></span><span class="t">底子与框架护栏</span><span class="s">做得好</span></div>
+      <div class="light" onclick="jumpRule(1)"><span class="dot r"></span><span class="t">层级与版面灰度</span><span class="s">需重点改</span></div>
+      <div class="light" onclick="jumpRule(2)"><span class="dot r"></span><span class="t">字号梯度</span><span class="s">11px 泛滥</span></div>
+      <div class="light" onclick="jumpRule(3)"><span class="dot r"></span><span class="t">行高与字距</span><span class="s">零调校</span></div>
+      <div class="light" onclick="jumpRule(4)"><span class="dot r"></span><span class="t">间距与分隔线</span><span class="s">正中 AI slop</span></div>
+      <div class="light" onclick="jumpRule(5)"><span class="dot y"></span><span class="t">对比度与状态色</span><span class="s">暖浅色踩雷</span></div>
+      <div class="light" onclick="jumpRule(6)"><span class="dot y"></span><span class="t">字重与中英文字体</span><span class="s">600 假加粗</span></div>
+      <div class="light" onclick="jumpRule(7)"><span class="dot y"></span><span class="t">中英混排与截断</span><span class="s">细节漏网</span></div>
+    </div>
+    <h2 class="h-sec">已经做对的事，别改丢了</h2>
+    <div class="good-list">
+      <div class="good-card"><div class="h-card" style="color:var(--good)">三套深色主题配色扎实</div><p>暖炭、混凝土、Tundra 深色正文对比度 13~14.6:1，状态色都在 6.1:1 以上。主按钮 <code>with_accent</code> 也会自动按对比度配黑/白字。</p></div>
+      <div class="good-card"><div class="h-card" style="color:var(--good)">Badge 组件自带保护</div><p>框架的 <code>ui.badge()</code> 内部调了 <code>readable()</code> 自动校准字色。踩雷的都是业务代码绕过 badge 手写 <code>text_color</code>。</p></div>
+      <div class="good-card"><div class="h-card" style="color:var(--good)">中文字形与缩放到位</div><p>指定了 <code>zh-CN</code> 避免日文字形混入，做了字体子集化，并开放了基准字号 11~18 与整体缩放 80%~140%。</p></div>
+    </div>
+  </section>
+
+  <section class="page" id="page-evidence">
+    <div class="hero" style="padding-bottom:6px">
+      <h2 class="h-page">实测体检数据</h2>
+      <p class="sub">全部数字来自源码统计、WCAG 相对亮度计算和 cpui-render 字体解析源码核对，不是凭肉眼估的。</p>
+    </div>
+    <h3 class="h-sec">1 · 五套主题对比度矩阵（在卡片底色上的比值，≥ 4.5 才及格）</h3>
+    <div class="panel" style="overflow-x:auto">
+      <table class="matrix">
+        <thead><tr><th style="text-align:left;width:136px">主题</th><th>正文基准</th><th>弱灰字 muted</th><th>accent 强调</th><th>success 绿</th><th>warning 黄</th><th>danger 红</th></tr></thead>
+        <tbody id="matrix-body"></tbody>
+      </table>
+      <p class="meta" style="margin-top:12px;line-height:1.6">数值是「直接把状态色当文字颜色放在白卡/卡片底色上」的结果。Badge 内部走了 <code>readable()</code> 保护不受影响；但业务代码直接写 <code>ui.text().text_color(theme.warning)</code> 时，在晨光暖纸浅色主题下就是 2.18:1。另外浅色主题的 muted 在页面底 background 上为 4.44:1（Tundra 浅）和 4.32:1（暖纸浅），11px 小字略低于 4.5。</p>
+    </div>
+    <h3 class="h-sec">2 · 字号分布：11px 被当成主力正文，还散落 19/21 等孤立值</h3>
+    <div class="panel">
+      <div id="size-bars"></div>
+      <p class="meta" style="margin-top:10px">条形长度按次数等比。<code>text_sm()</code> 在 cpui macOS 的 TYPE_SCALE 下就是 11px（已实测确认），高达 456 次；而 12px 硬编码为 0 次——标签和元信息没有中间档，直接从 11 跳 13。</p>
+    </div>
+    <h3 class="h-sec">3 · 间距节奏：全挤在 6~10px，没有「内紧外松」的落差</h3>
+    <div class="panel">
+      <div id="gap-bars"></div>
+      <p class="meta" style="margin-top:10px">绿条（16~20px）代表适合组间的间距，只有 7 次；24px 及以上为 0 次。图标与字的距离（8px）和卡片与卡片的距离（8~10px）一样大，眼睛只能靠 43 处边框和 24 条线来找分组。</p>
+    </div>
+    <h3 class="h-sec">4 · 字重请求 vs 实际打包字体</h3>
+    <div class="panel">
+      <div style="display:grid;grid-template-columns:1fr 1.2fr;gap:28px;align-items:center" class="evidence-grid">
+        <div>
+          <div class="h-card">界面最常用的是 Semibold (600)</div>
+          <p style="font-size:14px;color:var(--text-2);margin-top:10px"><code>font_semibold</code> 用了 <b style="color:var(--warn)">99 次</b>，<code>font_bold</code> 50 次，<code>font_medium</code> 41 次。</p>
+          <p style="font-size:14px;color:var(--text-2);margin:0">但内嵌的思源黑体只打包了 400、500、700 三个 TTF 文件——<b>偏偏没有 600</b>。</p>
+        </div>
+        <div style="background:#1b1a18;border-radius:12px;padding:18px 20px">
+          <div style="font-size:13px;color:var(--text-2)">内置字体仅有 400 / 500 / 700（各约 3.8 MB）</div>
+          <div style="margin-top:14px;display:flex;flex-direction:column;gap:12px;font-size:14px">
+            <div style="font-weight:400">400 Regular → 原生 Regular 字形</div>
+            <div style="font-weight:500">500 Medium → 原生 Medium 字形</div>
+            <div style="font-weight:600;color:var(--warn)">600 Semibold → 命中 Medium 后人工描边加粗</div>
+            <div style="font-weight:700">700 Bold → 原生 Bold 字形</div>
+          </div>
+        </div>
+      </div>
+      <p class="meta" style="margin-top:12px;line-height:1.6">依据：cpui-render <code>font/face.rs</code> 的 <code>open_at</code> 与 <code>font/weight.rs</code> 的 <code>sibling</code>：非可变字体缺 600 档时，从 400 偏移 +200 在兄弟文件里找最近者（命中 500，实到 +100），剩余 +100 用 <code>embolden</code> 轮廓外扩补齐。11px 小字经描边后字腔变窄、边缘发闷。</p>
+    </div>
+  </section>
+
+  <section class="page" id="page-rules">
+    <div class="hero" style="padding-bottom:10px">
+      <h2 class="h-page">八项原则，逐条对照代码</h2>
+      <p class="sub">默认全部收起，一眼扫完 8 行结论；对哪条好奇再点开看证据、代码行号和改法。</p>
+    </div>
+    <div style="display:flex;gap:8px">
+      <button class="btn-line" onclick="toggleAll(true)">全部展开</button>
+      <button class="btn-line" onclick="toggleAll(false)">全部收起</button>
+    </div>
+    <div class="acc-list" id="rules-acc"></div>
+  </section>
+
+  <section class="page" id="page-demo">
+    <div class="hero" style="padding-bottom:16px">
+      <h2 class="h-page">「扫描清理」改版原型</h2>
+      <p class="sub">同时回应你上一条的要求：<b>有动感、不要一上来那么多信息</b>，并严格套用文章的排版尺度。切换开关可以对比现状。</p>
+    </div>
+    <div class="demo-switch">
+      <div class="seg" id="demo-seg">
+        <button class="on" data-mode="new">改版后</button>
+        <button data-mode="old">澄净现状</button>
+      </div>
+      <button class="btn-line" onclick="startDemoScan()">↻ 重新演示扫描</button>
+      <span class="meta">在结果里点任意一行的「›」可展开后果说明与路径</span>
+    </div>
+    <div class="mock-window" id="mock-new">
+      <div class="nx-wrap" id="nx-scan-view">
+        <div class="nx-top"><h3 class="nx-title">扫描清理</h3><button class="btn-line" onclick="skipScan()">跳过动画</button></div>
+        <div class="nx-stage">
+          <div class="ring-stage">
+            <svg width="380" height="380" viewBox="0 0 380 380" style="position:absolute;inset:0">
+              <defs><radialGradient id="haloGrad">
+                <stop offset="0%" stop-color="#f2a44e" stop-opacity="0.22" />
+                <stop offset="60%" stop-color="#f2a44e" stop-opacity="0.05" />
+                <stop offset="100%" stop-color="#f2a44e" stop-opacity="0" />
+              </radialGradient></defs>
+              <circle cx="190" cy="190" r="172" fill="url(#haloGrad)" />
+              <circle cx="190" cy="190" r="118" fill="none" stroke="#2c2a27" stroke-width="8" />
+              <circle cx="190" cy="190" r="131" fill="none" stroke="#2a2825" stroke-width="1.5" stroke-dasharray="2 7" />
+              <circle id="progRing" cx="190" cy="190" r="118" fill="none" stroke="#f2a44e" stroke-width="7" stroke-linecap="round" stroke-dasharray="741.4" stroke-dashoffset="741.4" transform="rotate(-90 190 190)" />
+              <g id="spinArcs" style="transform-origin:190px 190px">
+                <circle cx="190" cy="190" r="118" fill="none" stroke="#ffd29a" stroke-width="4" stroke-linecap="round" stroke-dasharray="44 697.4" opacity=".9" />
+                <circle cx="190" cy="190" r="102" fill="none" stroke="#8fd6a0" stroke-width="3" stroke-linecap="round" stroke-dasharray="28 612.7" opacity=".7" />
+              </g>
+            </svg>
+            <div id="orbit-nodes"></div>
+            <div class="ring-center">
+              <div class="rc-label" id="rc-label">正在准备</div>
+              <div class="rc-big" id="rc-big">0 B</div>
+              <div class="rc-sub" id="rc-sub">0 / 6</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="nx-wrap" id="nx-result-view" style="display:none">
+        <div class="nx-top"><h3 class="nx-title">扫描清理</h3><button class="btn-line" onclick="startDemoScan()">↻ 重新扫描</button></div>
+        <div class="nx-hero">
+          <svg width="196" height="196" viewBox="0 0 196 196" style="flex:none;cursor:pointer" onclick="filterCat('all')" title="点击圆环回到推荐总览">
+            <g id="donut-group" transform="rotate(-90 98 98)"></g>
+            <text x="98" y="93" text-anchor="middle" fill="#9d968b" font-size="11" id="donut-cap">已勾选</text>
+            <text x="98" y="120" text-anchor="middle" fill="#f2efe9" font-size="19" font-weight="600" id="donut-val">1.9 GB</text>
+          </svg>
+          <div style="flex:1">
+            <div class="nx-sum-lbl">勾选了纯缓存与日志，保险箱可一键还原</div>
+            <div class="nx-sum-num" id="res-sel-num">0 B</div>
+            <div class="chips" id="cat-chips"></div>
+          </div>
+        </div>
+        <div class="list-head">
+          <div class="list-title" id="list-title">推荐清理（已为你勾好）</div>
+          <div class="list-tools">
+            <button class="btn-line" onclick="setVisibleAll(true)">全选本组</button>
+            <button class="btn-line" onclick="setVisibleAll(false)">清空本组</button>
+          </div>
+        </div>
+        <div class="clean-list" id="clean-list"></div>
+        <div class="show-more-wrap" id="show-more-wrap"></div>
+        <div class="dock-bar">
+          <div class="dock-est" id="dock-est">已选 0 B</div>
+          <div class="dock-modes" id="dock-modes">
+            <button class="on" data-m="保险箱">保险箱</button><button data-m="废纸篓">废纸篓</button><button data-m="彻底删">彻底删</button>
+          </div>
+          <button class="btn-pill" id="btn-clean-now" onclick="runDemoClean()">清理</button>
+        </div>
+      </div>
+      <div class="nx-wrap" id="nx-done-view" style="display:none">
+        <div class="done-stage">
+          <div class="done-circle">✓</div>
+          <div class="done-big" id="done-big">清爽了 1.9 GB</div>
+          <div class="done-sub" id="done-sub">已放进保险箱，随时可以一键还原</div>
+          <button class="btn-line" style="margin-top:28px" onclick="backFromDone()">继续整理剩余项目</button>
+        </div>
+      </div>
+    </div>
+    <div class="mock-window old-wrap" id="mock-old" style="display:none">
+      <div style="display:flex;justify-content:space-between;align-items:center;color:#f1f3f7">
+        <span style="font-size:20px;font-weight:bold">扫描清理</span>
+        <span style="background:#f2a44e;color:#1f1406;padding:6px 14px;border-radius:6px;font-size:12px;font-weight:600">重新扫描</span>
+      </div>
+      <div style="font-size:12px;margin-top:4px">一次扫遍缓存垃圾、卸载残留和闲置构建，统一勾选、一次清完；含用户数据的项目仍会留给专页精细处理</div>
+      <div class="old-cards">
+        <div class="old-c"><b>☑ AI 助手缓存</b>Claude / Cursor 等工具的纯缓存与日志<div>2 项 · 已选 2 项</div></div>
+        <div class="old-c"><b>☑ 社交纯缓存</b>企业微信 / 微信 / QQ 等纯缓存，不含聊天数据<div>35 项 · 已选 33 项</div></div>
+        <div class="old-c"><b>☑ 开发缓存</b>npm / pip / cargo 等包管理器与工具链缓存<div>15 项 · 已选 6 项</div></div>
+        <div class="old-c"><b>☑ 卸载残留与失效项</b>已卸载软件的残留文件、死账本与 Dock 问号图标<div>13 项 · 已选 0 项</div></div>
+        <div class="old-c"><b>☑ 闲置工程构建</b>30 天未动且未被占用的 target / node_modules<div>15 项 · 已选 0 项</div></div>
+        <div class="old-c"><b>☑ 闲置依赖版本</b>90 天以上未使用的 Maven / Cargo 旧版本依赖<div>1355 项 · 已选 0 项</div></div>
+      </div>
+      <div class="old-strip">
+        <div class="old-s">已发现可整理空间<strong>13.3 GB</strong></div>
+        <div class="old-s">当前已勾选大小<strong>1.9 GB</strong></div>
+        <div class="old-s">已选 / 已发现项数<strong>41 / 1435</strong></div>
+        <div class="old-s">磁盘当前可用<strong>250.7 GB</strong></div>
+      </div>
+      <div>扫描完成：共发现 1435 项可整理内容　　[ 过滤名称、路径或软件名… ]　[ 只勾推荐项 ]　[ 全不选 ]</div>
+      <div class="old-item">
+        <div style="color:#f1f3f7;font-size:14px;font-weight:600;margin-bottom:6px">▾ AI 助手缓存　[含安全推荐]　共 2 项 · 已选 2 项 · 4.2 KB <span style="float:right;font-size:12px;font-weight:400">全选　推荐　清空</span></div>
+        <div class="old-row">☑ [运行日志] OpenCode · OpenCode 运行日志　　　　　　[ 定位 ]　4.1 KB<br/><span style="padding-left:20px">~/.local/share/opencode/log 运行日志目录（不含数据库）</span><br/><span style="padding-left:20px;font-family:Menlo,monospace">~/.local/share/opencode/log</span></div>
+        <div class="old-row" style="border-bottom:0">☑ [纯缓存] OpenCode · 运行缓存　　　　　　　　　　[ 定位 ]　160 B<br/><span style="padding-left:20px">~/.cache/opencode 纯缓存目录，绝不触碰 opencode.db 数据库</span><br/><span style="padding-left:20px;font-family:Menlo,monospace">~/.cache/opencode</span></div>
+      </div>
+      <p class="note-line" style="margin:12px 0 0">↑ 现状：6 张说明卡 + 4 张统计卡 + 每行 3 行小灰字，一屏塞了近 30 行文字，字还是 11px 灰色。切回「改版后」感受一下差别。</p>
+    </div>
+  </section>
+</main>
+<script>
+const matrixData = [
+  { name: "暖炭炉火（深色）", surf: "#27282E", fg: "#F1F3F7", fgRatio: "13.2:1", vals: [6.43,7.13,8.91,9.66,6.15] },
+  { name: "Tundra（深色）", surf: "#1a2130", fg: "#F3F4F6", fgRatio: "14.6:1", vals: [6.34,8.08,11.6,11.1,8.48] },
+  { name: "混凝土（深色）", surf: "#1E1E1E", fg: "#EDEDEA", fgRatio: "14.2:1", vals: [6.59,8.36,12.0,11.5,8.78] },
+  { name: "Tundra（浅色）", surf: "#FFFFFF", fg: "#1E293B", fgRatio: "14.6:1", vals: [4.76,4.47,5.02,5.02,4.83] },
+  { name: "晨光暖纸（浅色）", surf: "#FFFFFF", fg: "#1E222B", fgRatio: "15.9:1", vals: [4.83,2.97,2.76,2.18,3.26] },
+];
+matrixData.forEach(row => {
+  let trHtml = `<tr><th style="text-align:left;color:var(--text-2);font-weight:500;padding-left:4px">${row.name}</th><td class="cell" style="background:${row.surf};color:${row.fg}">${row.fgRatio}<small>正文基准</small></td>`;
+  row.vals.forEach(r => {
+    const style = r >= 4.5 ? "background:rgba(143,214,160,.14);color:#9fe0ab" : (r >= 4.3 ? "background:rgba(242,197,107,.16);color:#f2c56b" : "background:rgba(242,128,120,.18);color:#f7948c");
+    trHtml += `<td class="cell" style="${style}">${r.toFixed(2)}:1<small>${r >= 4.5 ? "合格" : (r >= 4.3 ? "贴线慎用小字" : "不达标 <4.5")}</small></td>`;
+  });
+  document.getElementById("matrix-body").insertAdjacentHTML("beforeend", trHtml + "</tr>");
+});
+[["11 (text_sm)",456,"var(--bad)"],["15",21,"var(--sky)"],["14",14,"var(--sky)"],["16",8,"var(--sky)"],["22",4,"var(--lilac)"],["18",4,"var(--lilac)"],["20",3,"var(--lilac)"],["21",3,"var(--warn)"],["13",1,"var(--text-3)"],["19",1,"var(--warn)"],["12",0,"var(--bad)"]].forEach(([lbl,v,col]) => {
+  document.getElementById("size-bars").insertAdjacentHTML("beforeend", `<div class="bar-row"><span class="mono" style="color:var(--text-2)">${lbl}</span><div class="bar-track"><div class="bar-fill" data-w="${(v/456*100).toFixed(1)}" style="background:${col}"></div></div><span class="bar-val">${v} 次</span></div>`);
+});
+[[8,164],[6,72],[10,58],[2,39],[4,34],[12,27],[3,20],[16,6],[14,6],[20,1],[24,0]].forEach(([g,v]) => {
+  const col = g >= 16 ? "var(--good)" : (g <= 4 ? "var(--accent)" : "var(--sky)");
+  document.getElementById("gap-bars").insertAdjacentHTML("beforeend", `<div class="bar-row"><span class="mono" style="color:var(--text-2)">${g}px</span><div class="bar-track"><div class="bar-fill" data-w="${(v/164*100).toFixed(1)}" style="background:${col}"></div></div><span class="bar-val">${v} 次</span></div>`);
+});
+function animateBars() {
+  document.querySelectorAll(".page.active .bar-fill").forEach(el => {
+    el.style.width = "0%";
+    requestAnimationFrame(() => requestAnimationFrame(() => { el.style.width = el.dataset.w + "%"; }));
+  });
+}
+
+const rules = [
+  {
+    tone:"g", title:"底子与框架护栏", one:"暗色配色、Badge 保护、缩放开关做得好",
+    how:"好设计不靠每个页面各自补救，而是框架底层先兜住底线（对比度、字形、缩放），让业务代码很难写错。",
+    facts:[
+      "暖炭炉火、混凝土、Tundra 三套深色主题正文对比度 13.2~14.6:1，状态色都在 6.1:1 以上。",
+      "框架 <code>ui.badge()</code> 调了 <code>theme::readable()</code> 自动校准字色；<code>Theme::with_accent()</code> 自动选黑/白按钮字（实测自定义 #525252 配白字达 7.81:1）。",
+      "指定了 <code>cjk_language = zh-CN</code>（避免「骨」「门」显示成日文字形），做了中文字体子集化，开放了 11~18 基准字号与 80%~140% 缩放。"
+    ],
+    fix:[
+      "这些机制全部保留。",
+      "把「不用 text_sm 写长句说明」「不裸写 text_color(状态色)」写进澄净的 <code>AGENTS.md</code>，像 Cuvii 禁用分隔线一样用规则守底线。"
+    ]
+  },
+  {
+    tone:"r", title:"层级与版面灰度", one:"59% 小字叠灰，满眼灰雾，主次拉不开",
+    how:"Cuvii 说：一块黑字远看是一块灰。调行高、字距、字重就能改变灰的浓淡，而不是把字缩小、变灰。字号、字重、颜色、空间四个杠杆不要一次全拉——处处强调等于没重点。",
+    facts:[
+      "全项目 <code>.text_sm()</code> 共 <b>456 次</b>，其中 <b>269 次（59%）</b>是 <code>.text_sm().muted()</code>。",
+      "这些 11px 灰字装的不是边角脚注，而是<b>安全后果说明</b>（「旧图片可能过期无法再看」「绝不触碰聊天库」）——最需要读懂的话被弱化得最狠。",
+      "同时 <code>font_semibold</code>（99 次）和 <code>font_bold</code>（50 次）到处都是：标题粗、徽章粗、数值也粗，眼睛不知道该停在哪。"
+    ],
+    fix:[
+      "字重收敛到 3 档：正文 <b>400</b>、条目名/关键词 <b>500</b>、页面主标题与大数字才用粗体（极少数几处）。",
+      "后果说明用正常字号 13~14px + 正文色/次级亮色；只有纯路径、时间戳才允许用 12px 次级灰。",
+      "验收方法：眯眼退远看屏幕，只能看到 1~2 块深色焦点（大数字/主按钮）和成片的浅色呼吸留白。"
+    ],
+    demo:"gray"
+  },
+  {
+    tone:"r", title:"字号体系（Type scale）", one:"11px 泛滥，还混进 19/21 等孤立尺寸",
+    how:"Cuvii 引用他喜欢的桌面应用 Craft Agents 和 Linear：高密度桌面 UI 在小字号段要 <b>1px 步进</b>——11、12、13、14、15、16 各管一件事；往上只需 20px（设置页标题）和 30px（特大展示标题）。他自己起步用 11 / 13 / 14 / 15 四档。",
+    facts:[
+      "cpui 在 macOS 的 TYPE_SCALE 是 <code>[13, 11, 17, 22]</code>。澄净默认 <code>font_base_size=13</code>，算出 <b>font_size_sm = 11px</b>（已实测确认）。",
+      "于是 11px 用了 456 次，而 12px 硬编码 <b>0 次</b>——标签和元信息缺了中间档，直接 11 跳 13。",
+      "显式 <code>.text_size()</code> 有 9 种碎值（13、14、15、16、18、19、20、21、22）：侧栏品牌写 21、页面标题有的 20 有的 22 有的 18，没有统一 Token。"
+    ],
+    fix:[
+      "统一成澄净的 6 档字号 Token：",
+      "<b>12px</b> 标签/路径/元信息｜<b>13px</b> 列表正文与辅助说明｜<b>14px</b> 重点正文与面板强调｜<b>15px</b> 子模块标题｜<b>20px</b> 页面大标题（全统一）｜<b>30~32px</b> 只给 Hero 主数字。11px 仅留给快捷键角标。",
+      "在公共组件封装 <code>text_body()</code> / <code>text_label()</code> / <code>text_meta()</code>，替换各页面手写的 <code>.text_size(15)</code> / <code>.text_sm()</code>。"
+    ],
+    demo:"scale"
+  },
+  {
+    tone:"r", title:"行高与字距（Leading & Tracking）", one:"0 次显式行高，大标题按正文 1.45 倍松排",
+    how:"Cuvii 指出：正文用 1.5 倍行高很舒服，换成两行大标题同样 1.5 倍就「显得有点散」。他把标题行高降到 <b>1.06</b>、字距收到 <code>-0.03em</code>（全大写小标签反而拉到 <code>0.09em</code>）。反之，行高压得太紧 + <code>overflow:hidden</code> 会裁掉字母下伸部分（g、y、p、q）。",
+    facts:[
+      "整个 <code>crates/fxapp/src/</code> 非测试代码里，<b><code>.line_height()</code> 显式调用为 0 次</b>。",
+      "cpui 不设行高时取字体自身 hhea 的 ascent+descent（思源黑体约 1.45~1.48 倍）。所有 20~22px 标题和多行标题都按这个行距松排，跟下面正文的归属关系被拉远。",
+      "路径和日志里大量 <code>g</code>、<code>y</code>、<code>p</code>（如 <code>/Library/</code>），行高再被人为压小就会贴线。"
+    ],
+    fix:[
+      "标题按字号单独给行高：20px 页面标题给 <code>.line_height(25)</code>（1.25 倍），32px 大数字给 <code>.line_height(36)</code>。",
+      "正文行高保持 <b>1.5~1.6</b>：13px 给 20px，14px 给 22px。宁愿删掉一行废话，也不要把行高压到 14px 硬挤。",
+      "文案标题末尾不带句号「。」——全角句号右半空白，居中时会拉偏视觉重心（文章「中英混排」专门提过）。"
+    ]
+  },
+  {
+    tone:"r", title:"空间分组 vs 分隔线", one:"间距全挤在 8px，靠 43 个框 + 24 条线硬切",
+    how:"Cuvii 中文版原文：「截至 2026 年 12 月，AI 写页面时还是喜欢大量用分隔线，算是典型的 AI slop。我在自己的 AGENTS.md 里禁用了分隔线，要求用间距来区分。」他的示范：标签与说明隔 <b>4px</b>，两项设置隔 <b>24px</b>；标题上方 <b>22px</b>、下方仅 <b>6px</b>。",
+    facts:[
+      "澄净 <code>.gap()</code> 分布：<b>8px 用了 164 次</b>、6px 72 次、10px 58 次；而 <b>20px 只有 1 次、24px 及以上 0 次</b>。",
+      "图标和字的间距是 8px，卡片和卡片的间距也是 8~10px——组内组外距离一样，大脑无法按距离分组。",
+      "于是只能堆 <b>43 处 <code>.bordered()</code> 边框卡</b>、<b>24 处 separator/hairline</b>，还有卡套卡。每一行明细又印 3 行字加 1 条线，看起来就像一张密不透风的 Excel 表。"
+    ],
+    fix:[
+      "把间距对比拉大到 4 倍以上：<b>组内 4~6px，列表项之间 2px（不加线），组与组之间 24~28px</b>。",
+      "去掉列表逐行分割线，用 11px 圆角行 + 悬停浅底色做反馈（macOS 原生列表的做法）。",
+      "去掉卡套卡，靠底色微差（背景 → 面板底 → 悬停态）分层，最多两层底，不再到处描边。",
+      "把「列表行不加分割线，一律用间距分组」写进项目 <code>AGENTS.md</code>。"
+    ],
+    demo:"proximity"
+  },
+  {
+    tone:"y", title:"对比度与状态色", one:"深色全合格；暖浅主题裸用状态色低至 2.18:1",
+    how:"颜色是层级杠杆，但小字号文字对比度必须达到 WCAG AA 的 <b>4.5:1</b>。浅黄、浅薄荷绿在浅底上做小字天然对比不够。",
+    facts:[
+      "<code>warm_light</code>（晨光暖纸）白卡上的实测：<b>warning 2.18:1、success 2.76:1、accent 2.97:1、danger 3.26:1</b>，全军覆没。",
+      "Badge 自带 <code>readable()</code> 不会踩坑，但业务代码多处直接写 <code>text_color(theme.warning/success)</code>：",
+      "<code>threads.rs:197</code>（11px 占用率）、<code>threads.rs:433/451</code>（15px 诊断结论）、<code>ports.rs:62-63</code>（11px 流量数值）、<code>dev.rs:181</code>（11px 警告提示）。",
+      "坦白认账：我刚写的 <code>scan_hub.rs:183</code>「正在扫描此类…」也用了 <code>text_color(accent)</code>，在暖浅主题下同样只有 2.97:1，得一起修。"
+    ],
+    fix:[
+      "把「文字色」和「徽章/图形色」拆开：新增 <code>warning_text</code> / <code>success_text</code> / <code>danger_text</code>。浅色下用深琥珀 #92400E、深绿 #15803D、深红 #B91C1C（对比度均 >5:1），徽章底色继续用亮色。",
+      "封装公共组件 <code>text_warning()</code> 内部走 <code>readable()</code>，禁止业务侧直接摸 <code>theme.warning</code> 当字色。",
+      "浅色主题 <code>muted_foreground</code> 略调深（如 #64748B → #586478），让页面底色上的灰字稳过 4.5:1。"
+    ]
+  },
+  {
+    tone:"y", title:"字重与中西文字体", one:"99 次 Semibold 实际是 Medium + 人工描边",
+    how:"Cuvii 的「字号与视觉大小」指出：同样 16px，Inter 的 x 字高 8.7px，Halant 只有 7.3px；行内代码/等宽字体混在正文里会显大显重（他把 16px Inter 旁的代码调成 <b>14px</b>）。「挑选字体」强调 UI 字体要小字号辨识度好（I、l、1 不分，rn 看成 m）。",
+    facts:[
+      "内置思源黑体只打包了 Regular(400)、Medium(500)、Bold(700) 三个 TTF（每个约 <b>3.8 MB</b>，合计约 11.5 MB 编进二进制），<b>没有 Semibold(600)</b>。",
+      "但 <code>font_semibold()</code>（weight 600）用了 <b>99 次</b>，是最高频强调字重！阅读 cpui-render <code>face.rs:open_at</code> + <code>weight.rs:sibling</code> 确认：600 会匹配到 <b>500 Medium 字体，再加 <code>embolden</code> 轮廓外扩描边补齐 100 字重差</b>——不是原生 600 字形，小字笔画间隙被挤窄。",
+      "默认 <code>font_preset = source_han</code> 把思源黑体放在苹方前面。思源黑体字面率大、笔画偏满，在 11px 小字下比苹方更「胀」、更黑。",
+      "<code>build_fontset</code> 没设置 <code>fonts.mono</code>，mono 走系统回退后再落回思源黑体——路径混排中文时中西文宽度节奏不一致。"
+    ],
+    fix:[
+      "二选一：要么把打包的第 2 个字重从 Medium 换成 <b>Semibold(600)</b>（正文 400 + 强调 600 + 大标题 700，层级更分明），要么界面少用 600、把常规强调收敛到 500。",
+      "把字重约定简化为：<code>font_medium</code> 给条目名，<code>font_bold</code> 只给大数字和页面主标题，减少 600 描边假粗。",
+      "考虑默认 UI 字体优先用 <b>PingFang SC（苹方）</b>（macOS 原生、小字号屏幕优化好），思源黑体作为非 macOS/缺字兜底。",
+      "等宽字体显式指定 <code>Menlo</code> 或 <code>SF Mono</code> 进 <code>fonts.mono</code>，且字号比旁边正文小一档（如正文 13px、路径 12px）。"
+    ]
+  },
+  {
+    tone:"y", title:"中英混排与文本截断", one:"空格大体好但有漏网；91 处截断藏了安全说明",
+    how:"中文版独有的「中英混排」一章给了几条实操规矩：汉字与英文/数字之间留 <b>≤ 1/4 汉字宽</b>的空隙（Apple 中文官网也是敲空格）；数值与单位别拆开（<b>128 GB</b> 用不换行空格，防止 GB 单独掉到下一行）；全角句号会让居中文字偏左。行宽上，中文一行约 <b>40 个汉字</b>（40ic）最舒服，太长容易串行。",
+    facts:[
+      "好的方面：澄净多数文案有空格意识（「已选 {} 项」「{} 个生态」），比很多项目强。漏网点有 <code>apps.rs:264</code>「pkg注销」、<code>dev.rs:85</code>「IDE构建」「SDK与版本」「AI模型」，以及 4 处 <code>{}</code> 紧贴汉字（<code>social.rs:404</code>「确认整组重置{}本机聊天…」）。",
+      "<code>format_bytes()</code>（<code>models.rs</code>）返回的是普通半角空格（<code>\"1.9 GB\"</code>）：放进窄卡片/折行文本里，数字可能留行尾、<code>GB</code> 单独掉到下一行。",
+      "行宽两极分化：大段说明 <code>.w_fill()</code> 铺满 1150px（一行 60~75 个汉字，远超 40 字舒适区）；列表行反过来靠 <code>.truncate()</code>（<b>91 次</b>）+ <code>.line_clamp()</code>（20 次）把后果说明砍成省略号，塞进 <code>.tooltip()</code>（52 次）里让用户悬停才看全。"
+    ],
+    fix:[
+      "<code>format_bytes</code> 把单位前空格改成不换行空格（如 <code>1.9 GB</code>），全局一次性杜绝单位折行孤儿。",
+      "补上漏掉的 8 处空格（开发分组名「IDE 构建」「SDK 与版本」「AI 模型」「pkg 注销」，以及 social.rs 的 4 处模板）。",
+      "长段后果说明加最大阅读宽度（如 40 个汉字宽约 520px）；不要靠省略号砍掉安全警告——默认收起详情、点击就地舒展开，比截断既安全又干净。"
+    ]
+  }
+];
+
+function buildRuleDemo(kind) {
+  if (kind === "gray") return `<div class="demo-pair">
+    <div class="mini-box"><span class="mini-tag no">现状：text_sm + muted</span>
+      <div style="font-size:11px;color:#a5acb8;line-height:1.45">仅清除已缓存的聊天图片：文字聊天记录完整保留；旧图若服务端已过期将无法再查看。<br/>~/Library/Containers/com.tencent.../Images</div>
+    </div>
+    <div class="mini-box"><span class="mini-tag ok">改后：正文分级，不加灰</span>
+      <div style="font-size:13px;color:#c9c3b8;line-height:1.58">文字聊天记录会保留；已清理的旧图片若服务器已过期，可能无法再次查看。</div>
+      <div style="font-size:12px;color:#9d968b;margin-top:6px" class="mono">~/Library/Containers/.../Images</div>
+    </div></div>`;
+  if (kind === "scale") return `<div class="demo-pair">
+    <div class="mini-box"><span class="mini-tag no">现状：11 直跳 13，标题乱写</span>
+      <div><span style="font-size:11px;color:#a5acb8">11px 小灰字</span>　<span style="font-size:13px">13px 正文</span>　<span style="font-size:19px;font-weight:bold">19px 标题?</span></div>
+      <div style="margin-top:6px"><span style="font-size:21px;font-weight:bold">21px 标题?</span>　<span style="font-size:22px;font-weight:bold">22px 标题?</span></div>
+    </div>
+    <div class="mini-box"><span class="mini-tag ok">改后：12 / 13 / 14 / 15 / 20 各司其职</span>
+      <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap"><span style="font-size:12px;color:#9d968b">12 标签</span><span style="font-size:13px">13 正文</span><span style="font-size:14px;font-weight:500">14 强调</span><span style="font-size:15px;font-weight:600">15 子标题</span><span style="font-size:20px;font-weight:600">20 页标题</span></div>
+    </div></div>`;
+  if (kind === "proximity") return `<div class="demo-pair">
+    <div class="mini-box"><span class="mini-tag no">现状：等距 + 每行分割线</span>
+      <div style="padding:5px 8px;border-bottom:1px solid #343946;font-size:12px">自动保存草稿</div>
+      <div style="padding:5px 8px;border-bottom:1px solid #343946;font-size:12px;color:#a5acb8">在访问其他设备时保留本地副本</div>
+      <div style="padding:5px 8px;border-bottom:1px solid #343946;font-size:12px">桌面通知</div>
+      <div style="padding:5px 8px;font-size:12px;color:#a5acb8">文档收到新评论或提及你时通知我</div>
+    </div>
+    <div class="mini-box"><span class="mini-tag ok">改后：内紧外松，零分割线</span>
+      <div>
+        <div style="font-size:13px;font-weight:500">自动保存草稿</div>
+        <div style="font-size:12px;color:#9d968b;margin-top:4px;margin-bottom:22px">在访问其他设备时保留本地副本</div>
+        <div style="font-size:13px;font-weight:500">桌面通知</div>
+        <div style="font-size:12px;color:#9d968b;margin-top:4px">文档收到新评论或提及你时通知我</div>
+      </div>
+    </div></div>`;
+  return "";
+}
+
+function renderRules() {
+  const box = document.getElementById("rules-acc");
+  rules.forEach((r, i) => {
+    const factsLi = r.facts.map(x => `<li>${x}</li>`).join("");
+    const fixLi = r.fix.map(x => `<li>${x}</li>`).join("");
+    box.insertAdjacentHTML("beforeend", `
+      <div class="acc" id="rule-${i}">
+        <div class="acc-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="dot ${r.tone}"></span><span class="title">${r.title}</span>
+          <span class="one">${r.one}</span><span class="chev">▸</span>
+        </div>
+        <div class="acc-body">
+          <div class="evidence-grid">
+            <div class="ev-block"><h4>文章怎么说</h4><p>${r.how}</p></div>
+            <div class="ev-block"><h4>澄净实测证据</h4><ul>${factsLi}</ul></div>
+          </div>
+          <div class="ev-block" style="margin-top:6px"><h4>怎么改</h4><ul>${fixLi}</ul></div>
+          ${buildRuleDemo(r.demo)}
+        </div>
+      </div>`);
+  });
+}
+renderRules();
+
+function toggleAll(open) { document.querySelectorAll("#rules-acc .acc").forEach(el => el.classList.toggle("open", open)); }
+function jumpRule(i) {
+  showPage("rules");
+  document.querySelectorAll("#rules-acc .acc").forEach((el, idx) => el.classList.toggle("open", idx === i));
+  setTimeout(() => document.getElementById("rule-" + i).scrollIntoView({ behavior:"smooth", block:"start" }), 60);
+}
+function showPage(key) {
+  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.page === key));
+  document.querySelectorAll(".page").forEach(p => p.classList.toggle("active", p.id === "page-" + key));
+  if (key === "evidence") setTimeout(animateBars, 30);
+  if (key !== "demo") stopDemoTimer();
+  else if (demoState === "init") startDemoScan();
+}
+document.querySelectorAll("#nav button").forEach(b => b.addEventListener("click", () => showPage(b.dataset.page)));
+
+/* ==================== 扫描清理可交互原型 ==================== */
+const CATS = [
+  { key:"agent", short:"助手", full:"AI 助手缓存", icon:"✦", color:"#8ab8f5" },
+  { key:"social", short:"社交", full:"社交纯缓存", icon:"☺", color:"#b9a7f2" },
+  { key:"dev", short:"开发", full:"开发缓存", icon:"⌘", color:"#f2a44e" },
+  { key:"orphan", short:"残留", full:"卸载残留", icon:"◌", color:"#8fd6a0" },
+  { key:"zombie", short:"构建", full:"闲置构建", icon:"▣", color:"#f29b85" },
+  { key:"dep", short:"依赖", full:"闲置依赖", icon:"≡", color:"#ec8bb4" },
+];
+const TOTAL_GB = 13.3;
+let items = [], checked = new Set(), curFilter = "all", showAllList = false;
+let demoState = "init", scanTimer = null, expandedRows = new Set();
+let lastMode = "保险箱";
+
+function fmtGB(gb) {
+  if (gb >= 1) return gb.toFixed(1).replace(/\.0$/, "") + " GB";
+  const mb = gb * 1024;
+  if (mb >= 1) return (mb >= 10 ? Math.round(mb) : mb.toFixed(1)) + " MB";
+  return Math.max(1, Math.round(mb * 1024)) + " KB";
+}
+function fmtLive(gb) {
+  if (gb < 0.05) return Math.max(1, Math.round(gb * 1024 * 1024)) + " KB";
+  if (gb < 1) return Math.round(gb * 1024) + " MB";
+  return gb.toFixed(2) + " GB";
+}
+function initDemoData() {
+  items = [
+    { id:"c1", cat:"dev", name:"npm 包下载缓存", size:4.6, rec:true, detail:"纯下载缓存，清理后下次安装依赖时按需重新下载，不影响已装好的项目。", path:"~/.npm/_cacache" },
+    { id:"c2", cat:"dev", name:"Homebrew 下载缓存 (brew cleanup)", size:2.4, rec:true, detail:"已下载的安装包与旧版本缓存，调用官方 brew cleanup 清理。", path:"~/Library/Caches/Homebrew" },
+    { id:"c3", cat:"dev", name:"pip 缓存目录", size:1.3, rec:true, detail:"Python 安装包缓存，可随时重新下载。", path:"~/Library/Caches/pip" },
+    { id:"c4", cat:"social", name:"企业微信 · 离线网页资源缓存", size:0.85, rec:true, detail:"微盘/文档/小程序页面的离线加速包，下次打开自动重新加载，不影响登录态。", path:"~/Library/Containers/com.tencent.WeWorkMac/Data/Documents/cefcache" },
+    { id:"c5", cat:"social", name:"企业微信 · 网页与界面缓存", size:0.57, rec:true, detail:"内嵌网页渲染缓存，不影响聊天文字和登录状态。", path:"~/Library/Containers/com.tencent.WeWorkMac/Data/Documents/cefcache/Cache" },
+    { id:"c6", cat:"social", name:"Telegram · 云端媒体本地缓存", size:1.2, rec:false, detail:"服务器保留的云端媒体，清理后再次查看会重新下载（首次加载稍慢）。", path:"~/Library/Application Support/Telegram Desktop/tdata" },
+    { id:"c7", cat:"zombie", name:"fxClear · target 构建目录", size:2.8, rec:false, detail:"30 天未使用且当前无进程占用。源码完整保留，下次 cargo build 可重新编译。", path:"~/projects/fxClear/target" },
+    { id:"c8", cat:"orphan", name:"ToDesk 卸载残留配置", size:0.0002, rec:false, detail:"软件已经卸载，这是留下的偏好配置与日志。放保险箱可随时还原。", path:"~/Library/Application Support/ToDesk" },
+    { id:"c9", cat:"dep", name:"闲置 Maven 旧依赖版本", size:0.45, rec:false, detail:"超过 90 天未被编译使用的旧版本 jar 包，同库新版本完整保留。", path:"~/.m2/repository/..." },
+  ];
+  checked = new Set(items.filter(i => i.rec).map(i => i.id));
+}
+function buildOrbitNodes() {
+  const wrap = document.getElementById("orbit-nodes");
+  wrap.innerHTML = "";
+  CATS.forEach((c, i) => {
+    const angle = (-90 + i * 60 - 30) * Math.PI / 180, r = 152;
+    const el = document.createElement("div");
+    el.className = "orbit-node"; el.id = "orb-" + i;
+    el.style.left = (190 + Math.cos(angle) * r) + "px";
+    el.style.top = (190 + Math.sin(angle) * r) + "px";
+    el.textContent = c.icon; el.title = c.full;
+    wrap.appendChild(el);
+  });
+}
+function startDemoScan() {
+  stopDemoTimer();
+  demoState = "scanning";
+  document.getElementById("nx-scan-view").style.display = "";
+  document.getElementById("nx-result-view").style.display = "none";
+  document.getElementById("nx-done-view").style.display = "none";
+  buildOrbitNodes();
+  const t0 = performance.now(), DUR = 3600;
+  const spin = document.getElementById("spinArcs"), prog = document.getElementById("progRing");
+  const label = document.getElementById("rc-label"), big = document.getElementById("rc-big"), sub = document.getElementById("rc-sub");
+  function tick(now) {
+    if (demoState !== "scanning") return;
+    const el = now - t0, p = Math.min(1, el / DUR);
+    spin.style.transform = `rotate(${(el * 0.22) % 360}deg)`;
+    prog.style.strokeDashoffset = String(741.4 * (1 - p));
+    const doneCats = Math.min(6, Math.floor(p * 6)), activeIdx = p < 1 ? Math.min(5, Math.floor(p * 6)) : 0;
+    for (let i = 0; i < 6; i++) {
+      const node = document.getElementById("orb-" + i);
+      node.classList.toggle("done", i < doneCats);
+      node.classList.toggle("active", i === activeIdx && p < 1);
+    }
+    label.textContent = p < 1 ? "正在扫 · " + CATS[activeIdx].short : "扫描完成";
+    big.textContent = fmtLive(TOTAL_GB * (1 - Math.pow(1 - p, 2.4)));
+    sub.textContent = doneCats + " / 6";
+    if (p < 1) scanTimer = requestAnimationFrame(tick);
+    else setTimeout(() => { if (demoState === "scanning") showDemoResult(); }, 320);
+  }
+  scanTimer = requestAnimationFrame(tick);
+}
+function stopDemoTimer() { if (scanTimer) cancelAnimationFrame(scanTimer); scanTimer = null; }
+function skipScan() { showDemoResult(); }
+function animateNum(el, from, to, fmtFn, ms = 520) {
+  const t0 = performance.now();
+  function step(now) {
+    const p = Math.min(1, (now - t0) / ms), e = 1 - Math.pow(1 - p, 3);
+    el.textContent = fmtFn(from + (to - from) * e);
+    if (p < 1) requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+}
+function showDemoResult() {
+  stopDemoTimer();
+  initDemoData();
+  curFilter = "all"; showAllList = false; expandedRows.clear();
+  demoState = "result";
+  document.getElementById("nx-scan-view").style.display = "none";
+  document.getElementById("nx-done-view").style.display = "none";
+  document.getElementById("nx-result-view").style.display = "";
+  renderResult(true);
+}
+
+function selGB() { return items.filter(i => checked.has(i.id)).reduce((s, i) => s + i.size, 0); }
+function renderDonut() {
+  const R = 74, C = 2 * Math.PI * R;
+  const tot = Math.max(0.001, items.reduce((s, i) => s + i.size, 0));
+  let html = `<circle cx="98" cy="98" r="${R}" fill="none" stroke="#2b2926" stroke-width="16"/>`;
+  let offset = 0;
+  CATS.forEach(c => {
+    const s = items.filter(i => i.cat === c.key).reduce((sum, i) => sum + i.size, 0);
+    const frac = s / tot, len = Math.max(0, frac * C - 3);
+    if (len > 1) {
+      const isSel = curFilter === c.key;
+      html += `<circle cx="98" cy="98" r="${R}" fill="none" stroke="${c.color}" stroke-opacity="${curFilter === "all" || isSel ? 0.92 : 0.3}" stroke-width="${isSel ? 20 : 15}" stroke-dasharray="${len} ${C - len}" stroke-dashoffset="${-offset}" style="transition:all .5s ease"/>`;
+    }
+    offset += frac * C;
+  });
+  document.getElementById("donut-group").innerHTML = html;
+}
+function renderResult(animateFromZero = false) {
+  const curSel = selGB();
+  document.getElementById("res-sel-num").textContent = fmtGB(curSel);
+  if (animateFromZero) animateNum(document.getElementById("res-sel-num"), 0, curSel, fmtGB, 750);
+  document.getElementById("donut-val").textContent = fmtGB(curSel);
+  document.getElementById("dock-est").textContent = "已选 " + fmtGB(curSel);
+  const btn = document.getElementById("btn-clean-now");
+  btn.textContent = "清理 " + fmtGB(curSel);
+  btn.disabled = checked.size === 0;
+  renderDonut();
+
+  const chips = document.getElementById("cat-chips");
+  chips.innerHTML = `<button class="chip ${curFilter === "all" ? "sel" : ""}" onclick="filterCat('all')"><i style="background:var(--accent)"></i>推荐</button>`;
+  CATS.forEach(c => {
+    const list = items.filter(i => i.cat === c.key);
+    if (!list.length) return;
+    const sz = list.reduce((s, i) => s + i.size, 0);
+    chips.innerHTML += `<button class="chip ${curFilter === c.key ? "sel" : ""}" onclick="filterCat('${c.key}')"><i style="background:${c.color}"></i>${c.short} ${fmtGB(sz)}</button>`;
+  });
+
+  const visible = curFilter === "all" ? items.filter(i => i.rec) : items.filter(i => i.cat === curFilter);
+  document.getElementById("list-title").textContent = curFilter === "all" ? "推荐清理（已为你勾好）" : (CATS.find(c => c.key === curFilter).full);
+  const limit = showAllList ? visible.length : 6;
+  const box = document.getElementById("clean-list");
+  box.innerHTML = "";
+  visible.slice(0, limit).forEach(e => {
+    const exp = expandedRows.has(e.id);
+    box.insertAdjacentHTML("beforeend", `
+      <div class="row-card ${exp ? "exp" : ""}">
+        <div class="row-main" onclick="toggleCk('${e.id}')">
+          <div class="ck ${checked.has(e.id) ? "on" : ""}">✓</div>
+          <span class="row-name">${e.name}</span>
+          ${!e.rec ? `<span class="risk-dot" style="background:#f2c56b" title="按需勾选"></span>` : ""}
+          <span class="row-size">${fmtGB(e.size)}</span>
+          <button class="more-btn" title="展开后果说明与路径" onclick="event.stopPropagation();toggleExp('${e.id}')">›</button>
+        </div>
+        <div class="row-detail">
+          <p>${e.detail}</p>
+          <div class="path">${e.path}</div>
+        </div>
+      </div>`);
+  });
+  document.getElementById("show-more-wrap").innerHTML = visible.length > 6
+    ? `<button class="btn-line" style="font-size:12px" onclick="showAllList=!showAllList;renderResult(false)">${showAllList ? "收起列表 ▴" : `展开全部 ${visible.length} 项 ▾`}</button>` : "";
+}
+function filterCat(k) { curFilter = k; showAllList = false; renderResult(false); }
+function toggleCk(id) { if (checked.has(id)) checked.delete(id); else checked.add(id); renderResult(false); }
+function toggleExp(id) { if (expandedRows.has(id)) expandedRows.delete(id); else expandedRows.add(id); renderResult(false); }
+function setVisibleAll(on) {
+  const visible = curFilter === "all" ? items.filter(i => i.rec) : items.filter(i => i.cat === curFilter);
+  visible.forEach(e => { if (on) checked.add(e.id); else checked.delete(e.id); });
+  renderResult(false);
+}
+function runDemoClean() {
+  const selItems = items.filter(i => checked.has(i.id));
+  if (!selItems.length) return;
+  const bytes = selGB();
+  lastMode = document.querySelector("#dock-modes button.on").dataset.m;
+  items = items.filter(i => !checked.has(i.id));
+  checked.clear();
+  demoState = "done";
+  document.getElementById("nx-result-view").style.display = "none";
+  document.getElementById("nx-done-view").style.display = "";
+  document.getElementById("done-big").textContent = "清爽了 " + fmtGB(bytes);
+  document.getElementById("done-sub").textContent = lastMode === "保险箱" ? "已放进保险箱，随时可以一键还原" : (lastMode === "废纸篓" ? "已放进系统废纸篓" : "已彻底删除");
+  setTimeout(() => { if (demoState === "done") backFromDone(); }, 3200);
+}
+function backFromDone() {
+  if (!items.length) initDemoData();
+  curFilter = "all";
+  checked = new Set(items.filter(i => i.rec).map(i => i.id));
+  demoState = "result";
+  document.getElementById("nx-done-view").style.display = "none";
+  document.getElementById("nx-result-view").style.display = "";
+  renderResult(false);
+}
+document.querySelectorAll("#demo-seg button").forEach(b => {
+  b.addEventListener("click", () => {
+    document.querySelectorAll("#demo-seg button").forEach(x => x.classList.toggle("on", x === b));
+    const isNew = b.dataset.mode === "new";
+    document.getElementById("mock-new").style.display = isNew ? "" : "none";
+    document.getElementById("mock-old").style.display = isNew ? "none" : "";
+    if (isNew && demoState === "init") startDemoScan();
+  });
+});
+document.querySelectorAll("#dock-modes button").forEach(b => {
+  b.addEventListener("click", () => {
+    document.querySelectorAll("#dock-modes button").forEach(x => x.classList.toggle("on", x === b));
+  });
+});
+</script>
+</body>
+</html>

@@ -329,3 +329,50 @@ fn idempotent_settings_and_docker_context_readonly_verification() {
         println!("✓ [7] Docker 多 Context 指定查询与默认 context 不变性实测通过（当前默认仍为 {}）", after_ctx);
     }
 }
+
+/// 真机开启→恢复闭环验证（会短暂修改真实 com.apple.liveactivitiesd 偏好并完整还原）。
+/// 默认跳过，避免日常并发测试触碰用户真实开关；手动验收用：
+/// FXC_LIVE_AX_TOGGLE_TEST=1 cargo test -p fxcore --test sandbox_feature_e2e ax_menu_indicator_live_roundtrip_opt_in -- --nocapture
+#[test]
+fn ax_menu_indicator_live_roundtrip_opt_in() {
+    if std::env::var("FXC_LIVE_AX_TOGGLE_TEST").ok().as_deref() != Some("1") {
+        return;
+    }
+    let _proc_lock = CrossProcHomeLock::acquire();
+    let _lock = HOME_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+
+    let before_list = fxcore::launch_tweaks::list_simple_toggles();
+    let before_on = before_list.iter().find(|t| t.id == "ax-hide-menu-indicator").expect("开关存在").is_on;
+    let before_live_dump = fxcore::fsutil::run_process("/usr/bin/defaults", &["read", "com.apple.liveactivitiesd"], 5).stdout;
+    let had_auth_dict = fxcore::fsutil::run_process("/usr/bin/defaults", &["read", "com.apple.liveactivitiesd", "AppAuthorizationRecords"], 5).ok();
+
+    // 1. 开启隐藏：两条 defaults 均生效，is_on 变为 true
+    let r_on = fxcore::launch_tweaks::apply_simple_toggle("ax-hide-menu-indicator", true);
+    assert!(r_on.is_ok(), "开启隐藏应成功: {:?}", r_on);
+    let after_on = fxcore::launch_tweaks::list_simple_toggles();
+    assert!(after_on.iter().find(|t| t.id == "ax-hide-menu-indicator").unwrap().is_on, "开启后 is_on 必须为 true");
+    let auth_txt = fxcore::fsutil::run_process("/usr/bin/defaults", &["read", "com.apple.liveactivitiesd", "AppAuthorizationRecords"], 5).stdout;
+    assert!(auth_txt.contains("com.apple.accessibility.AXVisualSupportAgent") && auth_txt.contains("= 0"), "授权字典应写入 0: {auth_txt}");
+    let vis_txt = fxcore::fsutil::run_process("/usr/bin/defaults", &["-currentHost", "read", "com.apple.accessibility.AXVisualSupportAgent", "NSStatusItem VisibleCC Item-0"], 5);
+    assert!(vis_txt.ok() && vis_txt.stdout.trim() == "0", "状态栏隐藏键应为 0: {}", vis_txt.stdout);
+
+    // 2. 关闭恢复：两条键全部清除，is_on 回到 false
+    let r_off = fxcore::launch_tweaks::apply_simple_toggle("ax-hide-menu-indicator", false);
+    assert!(r_off.is_ok(), "恢复默认应成功: {:?}", r_off);
+    let after_off = fxcore::launch_tweaks::list_simple_toggles();
+    assert!(!after_off.iter().find(|t| t.id == "ax-hide-menu-indicator").unwrap().is_on, "恢复后 is_on 必须为 false");
+    let vis_after = fxcore::fsutil::run_process("/usr/bin/defaults", &["-currentHost", "read", "com.apple.accessibility.AXVisualSupportAgent", "NSStatusItem VisibleCC Item-0"], 5);
+    assert!(!vis_after.ok(), "恢复后 NSStatusItem VisibleCC Item-0 必须不存在");
+
+    // 3. 若原先干净，验证整个 liveactivitiesd 域逐字节零残留还原
+    if !before_on && !had_auth_dict {
+        let after_live_dump = fxcore::fsutil::run_process("/usr/bin/defaults", &["read", "com.apple.liveactivitiesd"], 5).stdout;
+        assert_eq!(after_live_dump, before_live_dump, "恢复后 liveactivitiesd 域必须与测试前完全一致（零残留）");
+    }
+
+    // 若测试前原本就是开，还原测试前的开启状态
+    if before_on {
+        assert!(fxcore::launch_tweaks::apply_simple_toggle("ax-hide-menu-indicator", true).is_ok());
+    }
+    println!("✓ 菜单栏「系统与 App 保护覆盖」隐藏开关 开→关→零残留 真机实测通过");
+}

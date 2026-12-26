@@ -46,7 +46,7 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
         let Some(pid) = app.threads.target_pid else {
             ui.column().w_fill().bg_muted().rounded_md().p(20).items_center().children(|ui| {
-                ui.text("请在上方输入进程名或 PID 选择一个你要分析的进程").font_semibold().text_sm();
+                ui.text("请在上方输入进程名或 PID 选择一个你要分析的进程").font_medium().text_sm();
             });
             return;
         };
@@ -56,7 +56,7 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         // ===== 第 2 行：工具栏（刷新 / 抓栈 / 死锁侦探扫描） =====
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.row().gap(8).items_center().children(|ui| {
-                ui.text(format!("正在分析：{} (PID {})", target_name, pid)).font_semibold().text_size(14).w_fill().truncate();
+                ui.text(format!("正在分析：{} (PID {})", target_name, pid)).font_medium().text_size(14).w_fill().truncate();
                 if let Some(pi) = &current_proc_info {
                     ui.text(format!("总 CPU {:.1}% · 内存 {}", pi.cpu_percent, fxcore::models::format_bytes(pi.mem_bytes))).text_sm().muted();
                 } else if !app.threads.live_list.is_empty() {
@@ -103,7 +103,7 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         if app.threads.diag_loading {
             ui.row().w_fill().bg_muted().rounded_md().px(12).py(8).gap(8).items_center().children(|ui| {
                 ui.spinner();
-                ui.text(&app.threads.diag_stage).text_sm().font_semibold().w_fill();
+                ui.text(&app.threads.diag_stage).text_sm().font_medium().w_fill();
             });
         } else if app.threads.stacks_loading {
             ui.row().w_fill().bg_muted().rounded_md().px(12).py(6).gap(8).items_center().children(|ui| {
@@ -128,16 +128,17 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             draw_deadlock_report_card(app, ui, &diag, &mut copy_toast);
         } else if !app.threads.diag_loading {
             ui.row().w_fill().bg_muted().rounded_md().px(12).py(7).gap(8).items_center().children(|ui| {
-                ui.text("点「死锁侦探扫描」会自动比对多轮调用栈找出死锁线程（正常睡眠不会误报，全程不暂停程序）").text_sm().muted().w_fill();
+                ui.text("点「死锁侦探扫描」多轮抓栈比对找死锁，正常睡眠不误报").text_size(12).muted().w_fill();
             });
         }
 
         // ===== 第 4 部分：左侧实时线程列表 + 右侧选中线程调用栈详情 =====
         ui.row().w_fill().h_fill().gap(12).children(|ui| {
             // 左：实时线程表
-            ui.column().w_fill().h_fill().bordered().rounded_md().p(10).gap(8).children(|ui| {
+            let tsurf = ui.theme().surface;
+            ui.column().w_fill().h_fill().bg(tsurf).rounded(14.0).p(12).gap(8).children(|ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text(format!("实时线程列表（{} 个）", app.threads.live_list.len())).font_semibold().text_sm();
+                    ui.text(format!("实时线程（{}）", app.threads.live_list.len())).font_medium().text_size(13);
                     ui.checkbox(&mut app.threads.only_active, "只看活跃/锁等待");
                 });
                 // 表头
@@ -191,10 +192,10 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                             ui.container(cpui::Style::row().w_fill().bg(row_bg).rounded(6.0).px(8).py(6).items_center().gap(8))
                                 .children(|ui| {
                                     ui.column().w_fill().gap(2).children(|ui| {
-                                        ui.text(name).font_semibold().text_sm().truncate().w_fill();
+                                        ui.text(name).font_medium().text_sm().truncate().w_fill();
                                         ui.text(tid_str).text_sm().mono().muted();
                                     });
-                                    { let cc = if *cpu_val >= 50.0 { ui.theme().warning } else { ui.theme().muted_foreground }; ui.text(cpu_txt).text_sm().mono().w(48).text_color(cc); }
+                                    { let cc = if *cpu_val >= 50.0 { crate::theme::status_text_on_panels(ui.theme().warning, ui.theme()) } else { ui.theme().muted_foreground }; ui.text(cpu_txt).text_sm().mono().w(48).text_color(cc); }
                                     if ui.button(if selected { "查看中" } else { "看栈" }).small().ghost().clicked() {
                                         do_inspect = true;
                                     }
@@ -216,9 +217,10 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             // 右：调用栈与锁分析详情面板（选择列表项的方式：上方下拉/分段或从线程列表按钮触发）
-            ui.column().w_fill().h_fill().bordered().rounded_md().p(10).gap(8).children(|ui| {
+            let tsurf = ui.theme().surface;
+            ui.column().w_fill().h_fill().bg(tsurf).rounded(14.0).p(12).gap(8).children(|ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text("线程调用栈分析").font_semibold().text_size(14);
+                    ui.text("线程调用栈分析").font_medium().text_size(14);
                     if app.threads.stacks_at.is_some() {
                         ui.badge("已抓栈快照");
                     } else {
@@ -266,10 +268,10 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     if let Some(st) = sampled {
                         let stack_snapshot = st.clone();
                                                 ui.column().w_fill().h_fill().bg_muted().rounded_md().p(8).gap(4).children(|ui| {
-                            ui.text(format!("线程 {} · 共 {} 帧", st.display_name(), st.frames.len())).text_sm().font_semibold().w_fill().truncate();
+                            ui.text(format!("线程 {} · 共 {} 帧", st.display_name(), st.frames.len())).text_sm().font_medium().w_fill().truncate();
                             ui.row().w_fill().justify_between().items_center().children(|ui| {
                                 ui.text("业务位置：").text_sm().muted();
-                                ui.text(st.business_location()).text_sm().font_semibold().w_fill().truncate().tooltip(&st.business_location());
+                                ui.text(st.business_location()).text_sm().font_medium().w_fill().truncate().tooltip(&st.business_location());
                             });
                             ui.separator();
                             ui.scroll().w_fill().h_fill().children(|ui| {
@@ -283,7 +285,7 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                                             format!("#{}  {}  ({}: {})", idx, f.symbol, f.binary, f.source_loc)
                                         };
                                         if is_biz {
-                                            ui.text(frame_txt).text_sm().font_semibold().w_fill();
+                                            ui.text(frame_txt).text_sm().font_medium().w_fill();
                                         } else {
                                             ui.text(frame_txt).text_sm().mono().muted().w_fill();
                                         }
@@ -301,7 +303,7 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         }
                                             } else {
                         ui.column().w_fill().h_fill().bg_muted().rounded_md().p(16).gap(8).items_center().justify_center().children(|ui| {
-                            ui.text("尚未抓取此进程的调用栈").font_semibold().text_sm();
+                            ui.text("尚未抓取此进程的调用栈").font_medium().text_sm();
                             ui.text("点「抓调用栈」或「死锁侦探扫描」即可查看完整调用链（约 0.2 秒）").text_sm().muted().w_fill();
                             if ui.button("立即抓调用栈").small().primary().disabled(app.threads.stacks_loading || app.threads.diag_loading).clicked() {
                                 do_stacks_once = true;
@@ -355,7 +357,7 @@ pub fn render_threads_analysis(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 fn draw_target_picker(app: &mut FxClearApp, ui: &mut Ui<'_>, do_pick: &mut Option<(i32, String)>) {
     ui.column().w_fill().bordered().rounded_md().p(10).gap(8).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("选择目标进程").text_sm().font_semibold().muted();
+            ui.text("选择目标进程").text_sm().font_medium().muted();
             ui.text_input(&mut app.threads.search).placeholder("输入进程名或 PID 快速定位（如 java、python、node 或 PID）…").icon(cpui::IconName::Search).w_fill();
             if !app.threads.search.is_empty() && ui.button("✕").small().ghost().clicked() {
                 app.threads.search.clear();
@@ -420,7 +422,7 @@ fn draw_deadlock_report_card(app: &mut FxClearApp, ui: &mut Ui<'_>, diag: &Deadl
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.badge("死锁警报").danger();
-                        { let dc = ui.theme().danger; ui.text(diag.verdict.label()).font_bold().text_size(16).text_color(dc); }
+                        { let dc = crate::theme::status_text_on_panels(ui.theme().danger, ui.theme()); ui.text(diag.verdict.label()).font_bold().text_size(15).text_color(dc); }
                         ui.badge(format!("{} 个线程在死锁环中", diag.ring_tids.len())).warning();
                     });
                     ui.text(format!("比对窗口 {:.1}s · {} 轮采样", diag.window_secs, diag.sample_count_rounds)).text_sm().muted();
@@ -430,7 +432,7 @@ fn draw_deadlock_report_card(app: &mut FxClearApp, ui: &mut Ui<'_>, diag: &Deadl
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.badge("疑似死锁").warning();
-                        { let dc = ui.theme().warning; ui.text(diag.verdict.label()).font_bold().text_size(15).text_color(dc); }
+                        { let dc = crate::theme::status_text_on_panels(ui.theme().warning, ui.theme()); ui.text(diag.verdict.label()).font_bold().text_size(15).text_color(dc); }
                     });
                     ui.text(format!("窗口 {:.1}s", diag.window_secs)).text_sm().muted();
                 });
@@ -448,7 +450,7 @@ fn draw_deadlock_report_card(app: &mut FxClearApp, ui: &mut Ui<'_>, diag: &Deadl
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.badge("运行健康").success();
-                        { let dc = ui.theme().success; ui.text("未发现死锁").font_bold().text_size(15).text_color(dc); }
+                        { let dc = crate::theme::status_text_on_panels(ui.theme().success, ui.theme()); ui.text("未发现死锁").font_bold().text_size(15).text_color(dc); }
                     });
                     ui.text(format!("窗口 {:.1}s · {} 轮采样比对", diag.window_secs, diag.sample_count_rounds)).text_sm().muted();
                 });
@@ -479,9 +481,9 @@ fn draw_deadlock_report_card(app: &mut FxClearApp, ui: &mut Ui<'_>, diag: &Deadl
             }
             let ring_rows: Vec<_> = diag.rows.iter().filter(|r| r.in_deadlock_ring).collect();
             if !ring_rows.is_empty() {
-                ui.text("锁等待环 / 停滞链（点击右侧「看栈」查看完整栈）").text_sm().font_semibold().muted();
+                ui.text("锁等待环 / 停滞链（点击右侧「看栈」查看完整栈）").text_sm().font_medium().muted();
                 for (i, r) in ring_rows.iter().enumerate() {
-                    let danger_c = ui.theme().danger;
+                    let danger_c = crate::theme::status_text_on_panels(ui.theme().danger, ui.theme());
                     ui.row().w_fill().bg_muted().rounded_md().px(10).py(6).gap(8).items_center().children(|ui| {
                         ui.badge(format!("环 #{}", i + 1)).danger();
                         ui.column().w_fill().gap(1).children(|ui| {

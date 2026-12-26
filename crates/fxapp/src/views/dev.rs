@@ -4,7 +4,8 @@ use cpui::{IconName, Ui};
 use fxcore::models::{format_bytes, DevCleanItem, DevGroup};
 
 use crate::state::FxClearApp;
-use crate::views::common::{draw_risk_badge, shorten_home};
+use crate::views::common::shorten_home;
+use crate::views::kit;
 use crate::worker::{ExecKind, PendingExec};
 
 pub fn render_dev_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
@@ -74,25 +75,36 @@ pub fn render_dev_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
         }
 
-        ui.text("绿标缓存默认勾选 · 橙标依赖与模型按需勾选 · 密钥与凭证永不清理").text_sm().muted()
-            .tooltip("绿标为纯缓存可直接清理；橙标为依赖仓库、SDK 或模型（重下较慢）默认不勾选；.npmrc、.ssh、密钥与 Token 永不列出。官方命令项直接调用工具自身命令清理，立即生效。");
-
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text_input(&mut app.dev.search).placeholder("搜索清理项，如 npm、gradle、Node…").icon(IconName::Search).w_fill();
+        ui.row().w_fill().px(22).py(4).gap(10).items_center().children(|ui| {
+            ui.text_input(&mut app.dev.search).placeholder("搜索 npm、pip、cargo…").icon(IconName::Search).w_fill();
             ui.checkbox(&mut app.dev.only_recommended, "只看推荐");
         });
-        ui.tabs(&mut app.dev.group_filter, &[
-            (0usize, "全部分组"), (1, "包管理器"), (2, "语言仓库"), (3, "IDE构建"), (4, "SDK与版本"), (5, "容器虚拟化"), (6, "AI模型"),
-        ]);
+        ui.column().w_fill().px(22).children(|ui| {
+            ui.tabs(&mut app.dev.group_filter, &[
+                (0usize, "全部分组"), (1, "包管理器"), (2, "语言仓库"), (3, "IDE 构建"), (4, "SDK 与版本"), (5, "容器虚拟化"), (6, "AI 模型"),
+            ]);
+        });
+
+        // 图形：6 大组体积占比条（显示当前整体构成，不受筛选影响）
+        let all_items_ref = &app.dev.items;
+        let seg_colors = [0x2FBF8F, 0x4E9AF5, 0xE09138, 0xA78BFA, 0x34C79A, 0xEC6A5E];
+        let segs: Vec<(u64, cpui::Color)> = DevGroup::all().iter().enumerate().map(|(i, g)| {
+            let sz: u64 = all_items_ref.iter().filter(|it| it.group == *g).map(|it| it.size_bytes).sum();
+            (sz, kit::hue_on(seg_colors[i], ui.theme().surface))
+        }).collect();
+        ui.column().w_fill().px(22).pt(8).pb(2).children(|ui| {
+            kit::stacked_bar(ui, &segs, 7.0);
+        });
 
         let mut pick_rec = false;
         let mut none = false;
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.row().gap(6).children(|ui| {
+        ui.row().w_fill().px(22).pt(6).pb(2).justify_between().items_center().children(|ui| {
+            ui.row().gap(8).children(|ui| {
                 if ui.button("勾选推荐").small().outline().clicked() { pick_rec = true; }
                 if ui.button("全不选").small().ghost().clicked() { none = true; }
             });
-            ui.text(format!("当前筛选显示 {} 项", count_filtered(app))).text_sm().muted();
+            let mc = ui.theme().muted_foreground;
+            ui.text(format!("显示 {} 项 · 密钥与凭证永不清理", count_filtered(app))).text_size(12).text_color(mc);
         });
 
         if pick_rec {
@@ -108,88 +120,71 @@ pub fn render_dev_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         let mut grouped: BTreeMap<u32, (DevGroup, Vec<DevCleanItem>)> = BTreeMap::new();
         for it in app.dev.items.iter().cloned() {
             if let Some(fg) = filter_group {
-                if it.group != fg {
-                    continue;
-                }
+                if it.group != fg { continue; }
             }
-            if only_rec && (!it.default_selected || !it.enabled) {
-                continue;
-            }
+            if only_rec && (!it.default_selected || !it.enabled) { continue; }
             if !q.is_empty() {
                 let hit = it.title.to_lowercase().contains(&q)
                     || it.detail.to_lowercase().contains(&q)
                     || it.paths.iter().any(|p| p.to_lowercase().contains(&q));
-                if !hit {
-                    continue;
-                }
+                if !hit { continue; }
             }
             grouped.entry(it.group as u32).or_insert_with(|| (it.group, Vec::new())).1.push(it);
         }
 
-        ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
-            if grouped.is_empty() && !app.dev.loading {
-                ui.text("当前筛选条件下没有可清理的开发项目").muted().mt(12);
-            }
-            for (_, (group, gitems)) in grouped {
-                let sel_bytes: u64 = gitems.iter().filter(|i| app.dev.checked.contains(&i.id)).map(|i| i.size_bytes).sum();
-                ui.text(format!("{}（组内已选大小约 {}）", group.title(), format_bytes(sel_bytes))).font_semibold().mt(6);
-                ui.card().w_fill().p(10).gap(8).children(|ui| {
-                    for (idx, it) in gitems.iter().enumerate() {
-                        if idx > 0 {
-                            ui.separator();
-                        }
-                        let mut c = app.dev.checked.contains(&it.id) && it.enabled;
+        ui.scroll().w_fill().h_fill().children(|ui| {
+            ui.column().w_fill().px(20).pt(2).pb(14).gap(2).children(|ui| {
+                if grouped.is_empty() && !app.dev.loading {
+                    let mc = ui.theme().muted_foreground;
+                    ui.text("当前筛选下没有可清理项").text_size(13).text_color(mc).mt(20);
+                }
+                for (_, (group, gitems)) in grouped {
+                    let g_bytes: u64 = gitems.iter().map(|i| i.size_bytes).sum();
+                    kit::section_title(ui, &format!("{} · {}", group.title(), format_bytes(g_bytes)));
+                    for it in gitems {
                         let iid = it.id.clone();
-                        let paths_line = if !it.paths.is_empty() {
-                            let show: Vec<String> = it.paths.iter().take(2).map(|p| shorten_home(p)).collect();
-                            let more = if it.paths.len() > 2 { format!(" 等 {} 个目录", it.paths.len()) } else { String::new() };
-                            format!("{}{}", show.join("  ·  "), more)
-                        } else if let Some(cmd) = &it.command {
-                            format!("$ {}", cmd.join(" "))
+                        let mut c = app.dev.checked.contains(&it.id) && it.enabled;
+                        let row_key = format!("dev:{}", it.id);
+                        let surface = ui.theme().surface;
+                        let g_idx = groups.iter().position(|g| *g == it.group).unwrap_or(0);
+                        let gcol = kit::hue_on(seg_colors[g_idx], surface);
+                        let (badge_txt, badge_tone): (&str, u8) = if !it.enabled {
+                            ("未启用", 4)
+                        } else if it.command.is_some() && it.use_owner_command {
+                            ("官方命令", 1)
                         } else {
-                            String::new()
+                            (it.risk.label(), match it.risk { fxcore::models::RiskLevel::Safe => 0, fxcore::models::RiskLevel::Standard => 1, fxcore::models::RiskLevel::Caution => 2, fxcore::models::RiskLevel::Sensitive => 3 })
                         };
-                        let cmd_badge = it.command.is_some() && it.use_owner_command;
                         let size_txt = if it.command.is_some() && it.paths.is_empty() {
-                            "命令后释放".to_string()
+                            "命令释放".to_string()
                         } else if it.size_known {
                             format_bytes(it.size_bytes)
                         } else {
-                            "计算中…".to_string()
+                            "计算中".to_string()
                         };
+                        let detail_full = if let Some(r) = &it.disabled_reason {
+                            format!("{}（{}）", it.detail, r)
+                        } else if it.paths.is_empty() {
+                            format!("{}\n$ {}", it.detail, it.command.as_ref().map(|c| c.join(" ")).unwrap_or_default())
+                        } else {
+                            let ps: Vec<String> = it.paths.iter().map(|p| shorten_home(p)).collect();
+                            format!("{}\n{}", it.detail, ps.join("\n"))
+                        };
+                        let first_path = it.paths.first().map(|s| s.as_str());
+                        let spec = kit::RowSpec::new(IconName::Package, gcol, &it.title)
+                            .badge(badge_txt, badge_tone)
+                            .size(size_txt)
+                            .detail(&detail_full, first_path);
 
-                        ui.column().w_fill().gap(4).disabled(!it.enabled).children(|ui| {
-                            ui.row().w_fill().gap(10).items_center().children(|ui| {
-                                ui.checkbox(&mut c, "");
-                                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                    ui.text(&it.title).font_medium().truncate();
-                                    draw_risk_badge(ui, it.risk);
-                                    if cmd_badge {
-                                        ui.badge("官方命令").primary();
-                                    }
-                                });
-                                ui.text(size_txt).text_sm().mono().w(96).text_align(cpui::Align::End);
-                            });
-                            ui.row().w_fill().pl(28).children(|ui| {
-                                ui.column().w_fill().gap(2).children(|ui| {
-                                    ui.text(&it.detail).text_sm().muted().line_clamp(2);
-                                    if !paths_line.is_empty() {
-                                        ui.text(&paths_line).text_sm().muted().mono().truncate().selectable();
-                                    }
-                                    if let Some(r) = &it.disabled_reason {
-                                        let warn = ui.theme().warning;
-                                        ui.text(r).text_sm().text_color(warn);
-                                    }
-                                });
-                            });
+                        ui.column().w_fill().disabled(!it.enabled).children(|ui| {
+                            kit::info_row(ui, &row_key, &mut app.expanded_rows, &mut c, true, &spec);
                         });
-                        if c { app.dev.checked.insert(iid); } else { app.dev.checked.remove(&iid); }
+                        if c && it.enabled { app.dev.checked.insert(iid); } else { app.dev.checked.remove(&iid); }
                     }
-                });
-            }
+                }
+            });
         });
 
-        ui.separator();
         let selected: Vec<DevCleanItem> = app.dev.items.iter().filter(|i| app.dev.checked.contains(&i.id) && i.enabled).cloned().collect();
         let est: u64 = selected.iter().map(|i| i.size_bytes).sum();
         let has_cmd = selected.iter().any(|i| i.command.is_some() && (i.use_owner_command || i.paths.is_empty()));
@@ -197,9 +192,9 @@ pub fn render_dev_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
         ui.row().w_fill().justify_between().items_center().gap(12).children(|ui| {
             ui.column().w_fill().gap(2).children(|ui| {
-                ui.text(format!("已选 {} 项（约 {}）", selected.len(), format_bytes(est))).font_semibold();
+                ui.text(format!("已选 {} 项（约 {}）", selected.len(), format_bytes(est))).font_medium();
                 let note = if has_cmd { "官方命令项立即生效，释放量以命令实际清理为准" } else if app.dev.mode_idx == 0 { "目录项将移入保险箱暂存（可在清理记录一键还原）" } else if app.dev.mode_idx == 1 { "目录项将移入废纸篓（清倒后释放空间）" } else { "目录项将直接永久删除" };
-                ui.text(note).text_sm().muted();
+                ui.text(note).text_size(12).muted();
             });
             let mut mode_val = app.dev.mode_idx;
             ui.tabs(&mut mode_val, &[(0usize, "保险箱暂存"), (1, "移废纸篓"), (2, "彻底删除")]);

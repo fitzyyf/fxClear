@@ -40,19 +40,20 @@ pub fn tundra_theme(font_size: f32) -> Theme {
         radius_sm: 4.0,                          // 建筑构件截面：方正微倒角（6px 规范）
         radius: 6.0,
         radius_lg: 8.0,
+        font_size_sm: 12.0,
         ..Theme::dark().with_font_size(font_size)
     }
 }
 
 /// Alma Tundra 同源的浅色混凝土配色（冷调混凝土灰白 + Indigo 结构钢蓝）
 pub fn tundra_light_theme(font_size: f32) -> Theme {
-    let accent = Color::hex(0x6366F1);
+    let accent = Color::hex(0x5457D6);
     Theme {
         background: Color::hex(0xF6F7FA),
         foreground: Color::hex(0x1E293B),
         surface: Color::hex(0xFFFFFF),
         muted: Color::hex(0xEEF1F6),
-        muted_foreground: Color::hex(0x64748B),
+        muted_foreground: Color::hex(0x586478),
         border: Color::hex(0xE2E7F0),
         border_strong: Color::hex(0xCBD5E1),
         accent,
@@ -79,6 +80,7 @@ pub fn tundra_light_theme(font_size: f32) -> Theme {
         radius_sm: 4.0,
         radius: 6.0,
         radius_lg: 8.0,
+        font_size_sm: 12.0,
         ..Theme::light().with_font_size(font_size)
     }
 }
@@ -102,20 +104,20 @@ pub fn concrete_dark_theme(font_size: f32) -> Theme {
 pub fn warm_light_theme(font_size: f32) -> Theme {
     let accent = Color::hex(0xD97745);
     Theme {
-        background: Color::hex(0xF3F2F0),
-        foreground: Color::hex(0x1E222B),
-        surface: Color::hex(0xFFFFFF),
-        muted: Color::hex(0xECEEF2),
-        muted_foreground: Color::hex(0x6B7280),
-        border: Color::hex(0xDEE1E7),
-        border_strong: Color::hex(0xC7CCD6),
-        accent: Color::hex(0xE07B39),
-        accent_hover: Color::hex(0xEB8B4E),
-        accent_active: Color::hex(0xC9682B),
-        accent_foreground: Color::hex(0xFFFFFF),
+        background: Color::hex(0xF4F2EE),
+        foreground: Color::hex(0x26221E),
+        surface: Color::hex(0xFCFBF8),
+        muted: Color::hex(0xEDE9E2),
+        muted_foreground: Color::hex(0x585349),
+        border: Color::hex(0xE3DED5),
+        border_strong: Color::hex(0xCFC8BC),
+        accent: Color::hex(0xEC9440),
+        accent_hover: Color::hex(0xF4A655),
+        accent_active: Color::hex(0xD98330),
+        accent_foreground: Color::hex(0x241404),
         switch_thumb_off: Color::hex(0xFFFFFF),
-        secondary: Color::hex(0xE7EAF0),
-        secondary_foreground: Color::hex(0x1E222B),
+        secondary: Color::hex(0xE8E2D8),
+        secondary_foreground: Color::hex(0x26221E),
         danger: Color::hex(0xDF6C5C),
         danger_hover: Color::hex(0xE88374),
         danger_active: Color::hex(0xC95747),
@@ -135,6 +137,7 @@ pub fn warm_light_theme(font_size: f32) -> Theme {
         radius_lg: 8.0,
         row_height: 36.0,
         motion: 0.2,
+        font_size_sm: 12.0,
         ..Theme::light().with_font_size(font_size)
     }
 }
@@ -143,20 +146,20 @@ pub fn warm_light_theme(font_size: f32) -> Theme {
 pub fn warm_dark_theme(font_size: f32) -> Theme {
     let accent = Color::hex(0xF2A65A);
     Theme {
-        background: Color::hex(0x1E1C1B),
-        foreground: Color::hex(0xF1F3F7),
-        surface: Color::hex(0x27282E),
-        muted: Color::hex(0x2E323D),
-        muted_foreground: Color::hex(0xA5ACB8),
-        border: Color::hex(0x343946),
-        border_strong: Color::hex(0x4B5263),
+        background: Color::hex(0x1C1A19),
+        foreground: Color::hex(0xF5F2EC),
+        surface: Color::hex(0x272422),
+        muted: Color::hex(0x2F2B28),
+        muted_foreground: Color::hex(0xABA499),
+        border: Color::hex(0x38332E),
+        border_strong: Color::hex(0x524B43),
         accent: Color::hex(0xF2A44E),
         accent_hover: Color::hex(0xF6B56E),
         accent_active: Color::hex(0xDC903B),
         accent_foreground: Color::hex(0x1F1406),
-        switch_thumb_off: Color::hex(0xF8FAFC),
-        secondary: Color::hex(0x2F3440),
-        secondary_foreground: Color::hex(0xF1F3F7),
+        switch_thumb_off: Color::hex(0xFAF7F2),
+        secondary: Color::hex(0x322D28),
+        secondary_foreground: Color::hex(0xF5F2EC),
         danger: Color::hex(0xF28B82),
         danger_hover: Color::hex(0xF6A099),
         danger_active: Color::hex(0xDB756C),
@@ -176,6 +179,7 @@ pub fn warm_dark_theme(font_size: f32) -> Theme {
         radius_lg: 8.0,
         row_height: 36.0,
         motion: 0.2,
+        font_size_sm: 12.0,
         ..Theme::dark().with_font_size(font_size)
     }
 }
@@ -257,8 +261,58 @@ pub fn build_fontset(cfg: &AppConfig) -> cpui::FontSet {
     ui_list.extend(bundled);
     ui_list.push(FontSpec::Name("PingFang SC".to_string()));
     fonts.ui = ui_list;
+    // 等宽字体显式使用 macOS 原生 SF Mono / Menlo，中文路径回落思源黑体，避免 mono 字体栈过宽不齐
+    fonts.mono = vec![
+        FontSpec::Name("SF Mono".to_string()),
+        FontSpec::Name("Menlo".to_string()),
+        FontSpec::Bytes(include_bytes!("../assets/fonts/SourceHanSansSC-Regular.ttf")),
+    ];
     fonts.cjk_language = Some("zh-CN".to_string());
     fonts
+}
+
+
+
+fn linear_channel(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// WCAG 2.x 相对亮度对比度（1.0 ~ 21.0）
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| 0.2126 * linear_channel(c.r) + 0.7152 * linear_channel(c.g) + 0.0722 * linear_channel(c.b);
+    let (l1, l2) = (lum(a), lum(b));
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// 将前景色校准到在背景上满足 WCAG AA（≥ 4.6:1）的文字色：深底提亮、浅底压暗，保留原有色相。
+pub fn readable_text(fg: Color, bg: Color) -> Color {
+    if contrast_ratio(fg, bg) >= 4.6 {
+        return fg;
+    }
+    let target = if contrast_ratio(Color::hex(0xFFFFFF), bg) >= contrast_ratio(Color::hex(0x000000), bg) {
+        Color::hex(0xFFFFFF)
+    } else {
+        Color::hex(0x000000)
+    };
+    let mut out = fg;
+    for i in 1..=20 {
+        out = fg.mix(target, (i as f32) * 0.05);
+        if contrast_ratio(out, bg) >= 4.6 {
+            return out;
+        }
+    }
+    out
+}
+
+/// 在卡片 surface 与页面 background 两种常见底色上都满足 AA 的状态文字色（取更保守方向）。
+pub fn status_text_on_panels(fg: Color, ui_theme: cpui::Theme) -> Color {
+    let a = readable_text(fg, ui_theme.surface);
+    if contrast_ratio(a, ui_theme.background) >= 4.5 {
+        a
+    } else {
+        readable_text(a, ui_theme.background)
+    }
 }
 
 
@@ -274,6 +328,37 @@ mod warm_theme_tests {
         assert!(w.accent.r > w.accent.b + 0.3, "暖琥珀强调色保持温暖");
         let wl = warm_light_theme(13.0);
         assert!(wl.surface.r > wl.background.r && wl.surface.b > wl.background.b, "浅色纯白卡片应比浅灰暖底更亮，形成悬浮分层");
+    }
+
+    #[test]
+    fn primary_button_text_meets_wcag_aa_in_all_themes() {
+        for (t, name) in [
+            (tundra_theme(13.0), "tundra_dark"), (tundra_light_theme(13.0), "tundra_light"),
+            (warm_light_theme(13.0), "warm_light"), (warm_dark_theme(13.0), "warm_dark"),
+            (concrete_dark_theme(13.0), "concrete_dark"),
+        ] {
+            let r = contrast_ratio(t.accent_foreground, t.accent);
+            assert!(r >= 4.5, "{name} 主按钮字色对比度只有 {r:.2}:1，需 ≥4.5");
+        }
+    }
+
+    #[test]
+    fn status_text_colors_meet_wcag_aa_in_all_themes() {
+        let presets = [
+            (tundra_theme(13.0), "tundra_dark"),
+            (tundra_light_theme(13.0), "tundra_light"),
+            (warm_light_theme(13.0), "warm_light"),
+            (warm_dark_theme(13.0), "warm_dark"),
+            (concrete_dark_theme(13.0), "concrete_dark"),
+        ];
+        for (t, name) in presets {
+            for fg in [t.accent, t.warning, t.success, t.danger, t.muted_foreground] {
+                let c = status_text_on_panels(fg, t.clone());
+                assert!(contrast_ratio(c, t.surface) >= 4.5, "{name} surface 状态字对比度不足: {}", contrast_ratio(c, t.surface));
+                assert!(contrast_ratio(c, t.background) >= 4.5, "{name} background 状态字对比度不足: {}", contrast_ratio(c, t.background));
+            }
+            assert!(contrast_ratio(t.muted_foreground, t.background) >= 4.5, "{name} muted_foreground 在页面底不达标");
+        }
     }
 
     #[test]

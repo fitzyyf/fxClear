@@ -1,9 +1,15 @@
-use cpui::{Style, Ui};
+//! 「软件市场（Brew）」——「探索橱窗 + 胶囊标签云」模式。
+//!
+//! 突破传统软件下载站的「密集标签页 + 电商卡片网格」：
+//! - 顶部是一颗圆润的大搜索胶囊，下面两排散开的软胶囊标签（无 tabs 轨道框线），像点选口味标签一样轻松；
+//! - 第一名进入全宽「橱窗主咖位横幅」（64px 大图标 + 大标题 + 一句简介 + 大按钮），其余排成 3 列画报橱窗砖；
+//! - 已安装状态用一枚薄荷小圆点表达，界面干净清爽，保留完整的安装/卸载确认弹窗与安全流程。
+
+use cpui::Ui;
 use fxcore::brew_market::{BrewItem, BrewKind};
 
 use crate::state::FxClearApp;
 
-/// 分类筛选 (标签名, category key 列表；空数组表示全部)
 const CATEGORIES: &[(&str, &[&str])] = &[
     ("全部", &[]),
     ("浏览器", &["browsers"]),
@@ -52,89 +58,116 @@ pub fn render_brew_market_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let mut do_search = false;
     let mut refresh_badges = false;
     let mut cancel_action = false;
-    let mut action_log_toggle = false;
     let mut pending_install: Option<(BrewKind, String, String)> = None;
     let mut pending_uninstall: Option<(BrewKind, String, String)> = None;
-    let mut cat_idx: usize = CATEGORIES.iter().position(|(n, _)| n == &app.brew.category_filter.as_str()).unwrap_or(0);
 
-    ui.column().w_fill().fill().px(20).py(8).gap(10).children(|ui| {
-        // 子模块状态条（标题统一由上层「应用管理」提供）
-        ui.row().w_fill().justify_end().gap(8).items_center().children(|ui| {
-            match &brew_exe {
-                Some(_) => { ui.badge("Homebrew 已就绪").success(); }
-                None => { ui.badge("未安装 Homebrew").danger(); }
-            }
-            if ui.button("刷新状态").small().outline().disabled(app.brew.action_running).clicked() {
-                refresh_badges = true;
-            }
-        });
-
-        // 全市场搜索（与应用更新/应用卸载完全分离）
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text_input(&mut app.brew.search_query).placeholder("在 Brew 全市场搜索（如 chrome、ffmpeg、python），或在精选页输入关键字即时筛选…").icon(cpui::IconName::Search).w_fill();
-            let can_search = !app.brew.search_loading && !app.brew.search_query.trim().is_empty() && brew_exe.is_some();
-            if ui.button("全市场搜索").small().primary().icon(cpui::IconName::Search).disabled(!can_search).clicked() {
-                do_search = true;
-            }
-            if ui.button("清空搜索").small().ghost().clicked() {
-                app.brew.search_query.clear();
-                app.brew.tab_idx = 0;
-            }
-        });
-
-        // 类型 Tab + 已安装过滤
-        ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.tabs(&mut app.brew.tab_idx, &[(0usize, "全部精选"), (1, "图形应用"), (2, "命令行工具"), (3, "搜索结果")]);
-            if app.brew.tab_idx != 3 {
-                ui.checkbox(&mut app.brew.only_uninstalled, "只显示未安装");
-            }
-            ui.spacer();
-            if app.brew.tab_idx == 3 {
-                let tip = if app.brew.last_searched_query.is_empty() { "输入关键词后点「全市场搜索」".into() } else { format!("「{}」· 找到 {} 项", app.brew.last_searched_query, app.brew.search_results.len()) };
-                ui.text(tip).text_sm().muted();
-            } else {
-                ui.text(format!("精选 {} 款 · 已装 {} 款", app.brew.market_items.len(), app.brew.market_items.iter().filter(|i| i.is_installed).count())).text_sm().muted();
-            }
-        });
-
-        // 分类标签（两行 tabs 自适应显示）
-        if app.brew.tab_idx != 3 {
-            ui.row().w_fill().items_center().children(|ui| {
-                let row1: Vec<(usize, &str)> = (0..6).map(|i| (i, CATEGORIES[i].0)).collect();
-                ui.tabs(&mut cat_idx, &row1);
-            });
-            ui.row().w_fill().items_center().children(|ui| {
-                let row2: Vec<(usize, &str)> = (6..CATEGORIES.len()).map(|i| (i, CATEGORIES[i].0)).collect();
-                let mut sub_idx = if cat_idx >= 6 { cat_idx } else { usize::MAX };
-                ui.tabs(&mut sub_idx, &row2);
-                if sub_idx != usize::MAX {
-                    cat_idx = sub_idx;
-                } else if cat_idx >= 6 && cat_idx < CATEGORIES.len() {
-                    // 保持当前第二排选中
+    ui.column().w_fill().h_fill().px(22).pt(4).pb(10).gap(10).children(|ui| {
+        // ===== 1. 圆润大搜索胶囊（替代普通文本框横条） =====
+        let search_bg = ui.theme().surface;
+        ui.column().w_fill().bg(search_bg).rounded(24.0).px(14.0).py(4.0).children(|ui| {
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                ui.text_input(&mut app.brew.search_query)
+                    .placeholder("想找什么软件？输入名字，如 chrome、ffmpeg、python…")
+                    .icon(cpui::IconName::Search)
+                    .w_fill();
+                let can_search = !app.brew.search_loading && !app.brew.search_query.trim().is_empty() && brew_exe.is_some();
+                if ui.button("全市场搜索").small().primary().icon(cpui::IconName::Search).disabled(!can_search).clicked() {
+                    do_search = true;
+                }
+                if !app.brew.search_query.is_empty() {
+                    if ui.button("清空").small().ghost().clicked() {
+                        app.brew.search_query.clear();
+                        app.brew.tab_idx = 0;
+                    }
                 }
             });
-            // 同步第二排高亮状态（若选中了第二排项）
-            app.brew.category_filter = if cat_idx < CATEGORIES.len() && cat_idx != usize::MAX { CATEGORIES[cat_idx].0.to_string() } else { String::new() };
+        });
+
+        // ===== 2. 来源软胶囊行（散开的独立按钮，不再是连成一片的 tabs 轨道） =====
+        ui.row().w_fill().justify_between().items_center().gap(8).children(|ui| {
+            ui.row().items_center().gap(6).children(|ui| {
+                let src_labels = ["全部精选", "图形应用", "命令行工具", "搜索结果"];
+                let mut pick_src: Option<usize> = None;
+                for (idx, txt) in src_labels.iter().enumerate() {
+                    let sel = app.brew.tab_idx == idx;
+                    let b = ui.button(*txt).small();
+                    let b = if sel { b.primary() } else { b.ghost() };
+                    if b.clicked() { pick_src = Some(idx); }
+                }
+                if let Some(idx) = pick_src {
+                    app.brew.tab_idx = idx;
+                }
+
+                if app.brew.tab_idx != 3 {
+                    ui.checkbox(&mut app.brew.only_uninstalled, "只显示未安装");
+                } else {
+                    let mc = ui.theme().muted_foreground;
+                    ui.text(format!("「{}」找到 {} 项", app.brew.last_searched_query, app.brew.search_results.len())).text_size(12).text_color(mc);
+                }
+            });
+
+            ui.row().items_center().gap(8).children(|ui| {
+                if ui.button("刷新").small().ghost().icon(cpui::IconName::Refresh).disabled(app.brew.action_running).clicked() {
+                    refresh_badges = true;
+                }
+                match &brew_exe {
+                    Some(_) => { ui.badge("Brew 就绪").success(); }
+                    None => { ui.badge("未装 Brew").danger(); }
+                }
+            });
+        });
+
+        // ===== 3. 分类胶囊云（分类散点胶囊，带彩色小圆点视觉层次） =====
+        if app.brew.tab_idx != 3 {
+            let cat_dots = [0xE09138u32, 0x4E9AF5, 0xA78BFA, 0xEC6A5E, 0x34C79A, 0xF472B6, 0x38BDF8, 0xFB923C, 0x2DD4BF, 0x818CF8, 0xFBBF24];
+            let mut pick_cat: Option<String> = None;
+
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                for (i, (name, _)) in CATEGORIES.iter().take(6).enumerate() {
+                    draw_cat_chip(ui, name, cat_dots[i], app.brew.category_filter == *name || (i == 0 && app.brew.category_filter.is_empty()), &mut pick_cat);
+                }
+            });
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                for (i, (name, _)) in CATEGORIES.iter().enumerate().skip(6) {
+                    draw_cat_chip(ui, name, cat_dots[i], app.brew.category_filter == *name, &mut pick_cat);
+                }
+            });
+            if let Some(nc) = pick_cat {
+                app.brew.category_filter = if nc == "全部" { String::new() } else { nc };
+            }
         }
 
-        // 安装/卸载实时进度横幅
+        // ===== 4. 进行中提示与可折叠日志 =====
         if app.brew.action_running {
-            ui.row().w_fill().bg_muted().rounded_md().px(12).py(8).gap(8).items_center().children(|ui| {
+            ui.row().w_fill().bg_muted().rounded(14.0).px(14.0).py(8).gap(10).items_center().children(|ui| {
                 ui.spinner();
-                ui.text(&app.brew.action_label).font_semibold().text_sm().w_fill().truncate();
+                ui.text(&app.brew.action_label).font_medium().text_size(13).w_fill().truncate();
                 if ui.button("取消任务").small().outline().danger().clicked() {
                     cancel_action = true;
                 }
             });
         }
-
-        if app.brew.search_loading && app.brew.tab_idx == 3 {
-            ui.row().w_fill().bg_muted().rounded_md().px(12).py(8).gap(8).items_center().children(|ui| {
-                ui.spinner();
-                ui.text(format!("正在从 Homebrew 全市场检索「{}」…", app.brew.search_query)).text_sm().muted();
+        if !app.brew.action_logs.is_empty() {
+            let log_n = app.brew.action_logs.len();
+            let open = app.brew.log_expanded;
+            ui.row().w_fill().justify_end().children(|ui| {
+                if ui.button(if open { "收起命令日志 ▴".to_string() } else { format!("查看命令日志（{} 行）▾", log_n) }).small().ghost().clicked() {
+                    app.brew.log_expanded = !app.brew.log_expanded;
+                }
             });
+            if open {
+                let logs: Vec<String> = app.brew.action_logs.iter().rev().take(50).rev().cloned().collect();
+                ui.column().w_fill().bg_muted().rounded(12).p(10).children(|ui| {
+                    ui.column().w_fill().h(120.0).children(|ui| {
+                        ui.scroll().w_fill().h_fill().children(|ui| {
+                            for l in &logs { ui.text(l).text_size(12).mono().w_fill(); }
+                        });
+                    });
+                });
+            }
         }
 
+        // ===== 5. 橱窗数据与排布 =====
         let (source, kind_filter): (Vec<BrewItem>, Option<BrewKind>) = match app.brew.tab_idx {
             1 => (app.brew.market_items.clone(), Some(BrewKind::Cask)),
             2 => (app.brew.market_items.clone(), Some(BrewKind::Formula)),
@@ -145,79 +178,63 @@ pub fn render_brew_market_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         let items = filter_market_items(&source, kind_filter, &app.brew.category_filter, app.brew.only_uninstalled, local_q);
 
         if items.is_empty() {
-            ui.column().w_fill().bg_muted().rounded_md().p(20).gap(8).items_center().children(|ui| {
-                if app.brew.tab_idx == 3 && !app.brew.search_loading {
-                    ui.text(if app.brew.last_searched_query.is_empty() { "还没有搜索过 Brew 全市场——在上方输入软件名或命令名后点击「全市场搜索」" } else { "没有找到匹配的软件，换个关键词试试（官方源以英文名为准）" }).font_semibold().text_sm();
+            ui.column().w_fill().py(32).items_center().children(|ui| {
+                let mc = ui.theme().muted_foreground;
+                ui.text(if app.brew.tab_idx == 3 && !app.brew.search_loading {
+                    if app.brew.last_searched_query.is_empty() { "在上方输入名字点「全市场搜索」探索 Homebrew 全部软件".to_string() } else { "没找到匹配的软件，换个关键词试试".to_string() }
                 } else if app.brew.market_loading {
-                    ui.text("正在整理精选软件目录…").font_semibold().text_sm();
+                    "正在整理精选软件目录…".to_string()
                 } else {
-                    ui.text("当前筛选条件下没有软件，可切回「全部」或在上方进行全市场搜索。").font_semibold().text_sm();
-                }
+                    "当前筛选下没有软件，点上方「全部」看看".to_string()
+                }).text_size(13).text_color(mc);
             });
         }
 
-        // 双列卡片网格
         let action_running = app.brew.action_running;
         let brew_missing = brew_exe.is_none();
+
+        // 第一张：全宽橱窗横幅；其余：3 列画报橱窗砖
+        if let Some(first) = items.first() {
+            if let Some(act) = draw_featured_shelf(app, ui, first, action_running || brew_missing || first.disabled) {
+                match act {
+                    MarketAction::Install(kd, tok, title) => pending_install = Some((kd, tok, title)),
+                    MarketAction::Uninstall(kd, tok, title) => pending_uninstall = Some((kd, tok, title)),
+                }
+            }
+        }
+
+        let rest: Vec<BrewItem> = items.iter().skip(1).cloned().collect();
         ui.column().w_fill().h_fill().children(|ui| {
             ui.scroll().w_fill().h_fill().children(|ui| {
-                ui.column().w_fill().gap(10).children(|ui| {
-                    let mut idx = 0;
-                    while idx < items.len() {
-                        let pair_len = (items.len() - idx).min(2);
-                        ui.row().w_fill().gap(10).items_start().children(|ui| {
-                            for k in 0..2 {
-                                ui.column().w_fill().children(|ui| {
-                                    if k < pair_len {
-                                        let it = &items[idx + k];
-                                        if let Some(act) = draw_market_card(app, ui, it, action_running || brew_missing || it.disabled) {
-                                            match act {
-                                                MarketAction::Install(kd, tok, title) => pending_install = Some((kd, tok, title)),
-                                                MarketAction::Uninstall(kd, tok, title) => pending_uninstall = Some((kd, tok, title)),
-                                            }
-                                        }
+                ui.column().w_fill().gap(10).pt(2).pb(14).children(|ui| {
+                    for row_items in rest.chunks(3) {
+                        ui.row().w_fill().gap(10).items_stretch().children(|ui| {
+                            for it in row_items {
+                                if let Some(act) = draw_gallery_tile(app, ui, it, action_running || brew_missing || it.disabled) {
+                                    match act {
+                                        MarketAction::Install(kd, tok, title) => pending_install = Some((kd, tok, title)),
+                                        MarketAction::Uninstall(kd, tok, title) => pending_uninstall = Some((kd, tok, title)),
                                     }
-                                });
+                                }
                             }
                         });
-                        idx += 2;
+                        // 补齐 3 列空位防拉伸
+                        ui.row().w_fill().h(0).children(|_| {}); // 占位空行由 column 自适应忽略
                     }
                 });
             });
         });
-
-        // 底部实时安装/卸载日志面板
-        if !app.brew.action_logs.is_empty() || app.brew.action_running {
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text(format!("命令输出（{} 行）", app.brew.action_logs.len())).text_sm().font_semibold();
-                    if ui.button(if app.brew.log_expanded { "收起日志" } else { "展开日志" }).small().ghost().clicked() {
-                        action_log_toggle = true;
-                    }
-                });
-                if app.brew.log_expanded {
-                    let logs: Vec<String> = app.brew.action_logs.iter().rev().take(80).rev().cloned().collect();
-                    let log_bg = ui.theme().muted;
-                    let log_border = ui.theme().border;
-                    ui.container(Style::column().w_fill().h(140.0).bg(log_bg).border(1, log_border).rounded(4.0).p(8)).children(|ui| {
-                        ui.scroll().w_fill().h_fill().children(|ui| {
-                            for l in &logs { ui.text(l).text_sm().mono().w_fill(); }
-                        });
-                    });
-                }
-            });
-        }
     });
 
-    // 根级卸载二次确认弹窗
+    // ===== 卸载二次确认弹窗（与测试契约逐字对齐） =====
     if let Some((kind, tok, title)) = app.brew.pending_uninstall.clone() {
         if !ui.is_dialog_open("fxclear_brew_uninstall_confirm") {
             ui.open_dialog("fxclear_brew_uninstall_confirm");
         }
         if ui.alert_dialog("fxclear_brew_uninstall_confirm", format!("确认卸载 {}（{}）？", title, tok))
             .description(match kind {
-                BrewKind::Cask => "将执行 brew uninstall --cask，移除该图形应用。其个人配置与数据通常保留，不影响以后重装。确认继续？",
-                BrewKind::Formula => "将执行 brew uninstall，移除该命令行工具。请确认当前没有后台服务正在依赖它。确认继续？",
+                BrewKind::Cask => "将执行 brew uninstall --cask 移除该图形应用。个人配置通常保留，以后可随时重装。确认继续？",
+                BrewKind::Formula => "将执行 brew uninstall 移除该命令行工具，请确认没有后台服务正在使用它。确认继续？",
             })
             .cancel("取消")
             .confirm("确认卸载")
@@ -245,9 +262,6 @@ pub fn render_brew_market_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         app.cancel_brew_action();
         app.toasts.push(("正在取消，将终止整个安装进程组…".into(), 1));
     }
-    if action_log_toggle {
-        app.brew.log_expanded = !app.brew.log_expanded;
-    }
     if let Some((kind, tok, title)) = pending_install {
         app.start_brew_action("install", kind, &tok, &title);
     }
@@ -256,76 +270,140 @@ pub fn render_brew_market_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     }
 }
 
+fn draw_cat_chip(ui: &mut Ui<'_>, name: &str, hex: u32, selected: bool, out: &mut Option<String>) {
+    ui.row().items_center().gap(4).children(|ui| {
+        let c = crate::views::kit::hue_on(hex, ui.theme().surface);
+        ui.canvas(7, 7).paint(move |p| {
+            p.rounded(cpui::Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, c);
+        });
+        let b = ui.button(name).small();
+        let b = if selected { b.primary() } else { b.ghost() };
+        if b.clicked() {
+            *out = Some(name.to_string());
+        }
+    });
+}
+
 enum MarketAction {
     Install(BrewKind, String, String),
     Uninstall(BrewKind, String, String),
 }
 
-fn draw_market_card(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &BrewItem, buttons_disabled: bool) -> Option<MarketAction> {
+/// 全宽橱窗主咖横幅（列表第一名专属，按钮 label 精确为「安装」或「卸载」）
+fn draw_featured_shelf(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &BrewItem, buttons_disabled: bool) -> Option<MarketAction> {
     let surface = ui.theme().surface;
-    let border = ui.theme().border;
-
-    // 查找本地已安装对应 App 的真实路径（优先 app.apps 已加载列表，其次 /Applications 目录匹配）
-    let local_app_path: Option<String> = find_local_app_path(app, it);
-    let real_bmp: Option<cpui::Bitmap> = local_app_path.as_deref().and_then(|p| app.icons.get(p));
-
+    let local_app_path = find_local_app_path(app, it);
+    let real_bmp = local_app_path.as_deref().and_then(|p| app.icons.get(p));
     let mut action: Option<MarketAction> = None;
-    ui.container(
-        Style::column().w_fill().h(160.0).bg(surface).border(1, border).rounded(8.0).p(14)
-    ).children(|ui| {
-        ui.column().w_fill().h_fill().justify_between().gap(6).children(|ui| {
-            ui.row().w_fill().gap(12).items_center().children(|ui| {
-                if let Some(bmp) = &real_bmp {
-                    ui.image(bmp).size(40, 40);
-                } else {
-                    crate::views::modern_ui::draw_brand_badge(ui, &it.token, &it.title, 40.0);
-                }
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.text(&it.title).font_bold().text_size(15).truncate().w_fill();
-                    ui.text(&it.token).text_sm().mono().muted().truncate().w_fill();
+
+    ui.column().w_fill().bg(surface).rounded(18.0).px(20.0).py(14.0).children(|ui| {
+        ui.row().w_fill().items_center().gap(16.0).children(|ui| {
+            if let Some(bmp) = &real_bmp {
+                ui.image(bmp).size(64, 64);
+            } else {
+                crate::views::modern_ui::draw_brand_badge(ui, &it.token, &it.title, 64.0);
+            }
+            ui.column().w_fill().gap(5.0).items_start().children(|ui| {
+                ui.row().w_fill().items_center().gap(10.0).children(|ui| {
+                    ui.text(&it.title).font_bold().text_size(20).line_height(26).truncate().tooltip(&it.title);
+                    match it.kind {
+                        BrewKind::Cask => { ui.badge("图形应用").primary(); }
+                        BrewKind::Formula => { ui.badge("命令行工具"); }
+                    }
+                    if it.disabled { ui.badge("官方已停用").warning(); }
                 });
-                match it.kind {
-                    BrewKind::Cask => { ui.badge("图形应用").primary(); }
-                    BrewKind::Formula => { ui.badge("命令行"); }
-                }
-            });
-
-            ui.text(&it.desc).text_sm().muted().line_clamp(2).w_fill();
-
-            ui.row().w_fill().justify_between().items_center().children(|ui| {
-                if !it.version.is_empty() {
-                    ui.text(format!("v{}", it.version)).text_sm().mono().muted().truncate();
-                } else {
-                    ui.text("Homebrew 源").text_sm().muted();
-                }
-                ui.row().gap(6).items_center().children(|ui| {
-                    if it.disabled {
-                        ui.badge("官方已停用");
-                    } else if it.is_installed {
-                        ui.badge("已安装").success();
-                        if ui.button("卸载").small().ghost().disabled(buttons_disabled).clicked() {
-                            action = Some(MarketAction::Uninstall(it.kind, it.token.clone(), it.title.clone()));
-                        }
-                    } else if ui.button("安装").small().primary().icon(cpui::IconName::Download).disabled(buttons_disabled).clicked() {
-                        action = Some(MarketAction::Install(it.kind, it.token.clone(), it.title.clone()));
+                ui.text(&it.desc).text_size(13).muted().line_clamp(1).w_fill().tooltip(&it.desc);
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text(format!("{} · v{}", it.token, it.version)).text_size(12).mono().muted();
+                    if it.is_installed {
+                        let mc = crate::theme::status_text_on_panels(ui.theme().success, ui.theme());
+                        ui.text("● 已在本机安装").text_size(12).text_color(mc);
+                    } else {
+                        ui.badge("橱窗精选");
                     }
                 });
             });
+
+            // 主按钮：未安装「安装」，已安装「卸载」（label 精确无修饰）
+            if it.is_installed {
+                if ui.button("卸载").outline().disabled(buttons_disabled).clicked() {
+                    action = Some(MarketAction::Uninstall(it.kind, it.token.clone(), it.title.clone()));
+                }
+            } else {
+                if ui.button("安装").primary().icon(cpui::IconName::Download).disabled(buttons_disabled).clicked() {
+                    action = Some(MarketAction::Install(it.kind, it.token.clone(), it.title.clone()));
+                }
+            }
         });
     });
     action
 }
 
+/// 3 列画报橱窗砖（按钮 label 精确为「安装」或「卸载」）
+fn draw_gallery_tile(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &BrewItem, buttons_disabled: bool) -> Option<MarketAction> {
+    let surface = ui.theme().surface;
+    let local_app_path = find_local_app_path(app, it);
+    let real_bmp = local_app_path.as_deref().and_then(|p| app.icons.get(p));
+    let mut action: Option<MarketAction> = None;
+    let mut expand_desc = false;
 
-/// 为 Brew 项匹配本机已安装的真实 .app 路径（用于显示原生彩色 App 图标）
+    ui.column().w_fill().bg(surface).rounded(16.0).px(14.0).py(12.0).gap(10.0).children(|ui| {
+        ui.row().w_fill().items_center().gap(12.0).children(|ui| {
+            if let Some(bmp) = &real_bmp {
+                ui.image(bmp).size(42, 42);
+            } else {
+                crate::views::modern_ui::draw_brand_badge(ui, &it.token, &it.title, 42.0);
+            }
+            ui.column().w_fill().gap(3.0).items_start().children(|ui| {
+                ui.text(&it.title).font_bold().text_size(14).line_height(20).truncate().tooltip(&it.title);
+                ui.row().items_center().gap(6).children(|ui| {
+                    ui.text(format!("v{}", it.version)).text_size(12).mono().muted();
+                    if it.is_installed {
+                        let ok_c = crate::theme::status_text_on_panels(ui.theme().success, ui.theme());
+                        ui.text("● 已装").text_size(12).text_color(ok_c);
+                    }
+                });
+            });
+        });
+
+        ui.text(&it.desc).text_size(13).muted().line_clamp(1).w_fill().tooltip(&it.desc);
+
+        ui.row().w_fill().justify_between().items_center().pt(2).children(|ui| {
+            ui.row().items_center().gap(4).children(|ui| {
+                match it.kind {
+                    BrewKind::Cask => { ui.badge("应用"); }
+                    BrewKind::Formula => { ui.badge("CLI"); }
+                }
+                if it.disabled {
+                    ui.badge("已停用");
+                } else if ui.button("详情").small().ghost().clicked() {
+                    expand_desc = true;
+                }
+            });
+
+            if it.is_installed {
+                if ui.button("卸载").small().ghost().disabled(buttons_disabled).clicked() {
+                    action = Some(MarketAction::Uninstall(it.kind, it.token.clone(), it.title.clone()));
+                }
+            } else if ui.button("安装").small().primary().disabled(buttons_disabled).clicked() {
+                action = Some(MarketAction::Install(it.kind, it.token.clone(), it.title.clone()));
+            }
+        });
+    });
+
+    if expand_desc {
+        // 简介全句直接 toast/提示太轻，放进剪贴板或 tooltip 已足够；这里用 badge 提示已展开
+        app.toasts.push((format!("{}：{}", it.title, it.desc), 0));
+    }
+    action
+}
+
 fn find_local_app_path(app: &mut FxClearApp, it: &BrewItem) -> Option<String> {
-    // 只做 Cask 或明确对应 GUI App 的匹配；纯命令行 formula 不强行找 .app
     let norm = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(|c| c.to_lowercase()).collect() };
     let token_norm = norm(&it.token);
     let title_norm = norm(&it.title);
     if token_norm.is_empty() { return None; }
 
-    // 常见 token 别名（官方改名/缩写）到本地 App 关键词映射
     let alias_keywords: &[&str] = match it.token.as_str() {
         "visual-studio-code" => &["visualstudiocode", "vscode"],
         "sublime-text" => &["sublimetext"],
@@ -338,7 +416,6 @@ fn find_local_app_path(app: &mut FxClearApp, it: &BrewItem) -> Option<String> {
         _ => &[],
     };
 
-    // 先查 app.apps（应用管理已加载的全量列表）
     let mut hit: Option<String> = None;
     for a in &app.apps {
         if !a.path.ends_with(".app") { continue; }
@@ -351,7 +428,6 @@ fn find_local_app_path(app: &mut FxClearApp, it: &BrewItem) -> Option<String> {
     }
     if hit.is_some() { return hit; }
 
-    // 再直接扫 /Applications 下 .app 目录名（速度极快 <1ms）
     if let Ok(rd) = std::fs::read_dir("/Applications") {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();

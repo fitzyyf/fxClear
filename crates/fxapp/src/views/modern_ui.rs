@@ -28,30 +28,6 @@ pub fn segmented_switch(ui: &mut Ui<'_>, current: &mut usize, items: &[(usize, &
     changed
 }
 
-/// 带左侧琥珀竖条与淡染选中底的现代侧栏菜单项（内部保留标准 Button 无障碍节点）
-pub fn sidebar_nav_item(ui: &mut Ui<'_>, page: &mut usize, val: usize, label: &str, icon: IconName, badge: usize) {
-    let selected = *page == val;
-    let accent = ui.theme().accent;
-    let sel_bg = accent.alpha(0.15);
-    let row_bg = if selected { sel_bg } else { Color::hex(0x000000).alpha(0.0) };
-
-    ui.container(Style::row().w_fill().h(34.0).bg(row_bg).rounded(6.0).items_center().gap(0.0))
-        .children(|ui| {
-            // 左侧选中指示条
-            let bar_bg = if selected { accent } else { Color::hex(0x000000).alpha(0.0) };
-            ui.container(Style::column().w(3.0).h(18.0).bg(bar_bg).rounded(2.0)).children(|_| {});
-            // 主按钮（透明底，文字与图标由主题正常渲染）
-            if ui.button(label).icon(icon).ghost().w_fill().clicked() {
-                *page = val;
-            }
-            if badge > 0 {
-                ui.container(Style::row().px(4.0)).children(|ui| {
-                    ui.badge(badge.to_string()).primary();
-                });
-            }
-        });
-}
-
 /// 品牌色映射：常见软件品牌色实底 + 白字徽章，绝不使用灰扑扑看不清的半透明色
 pub fn brand_badge_color(token_or_name: &str) -> Color {
     let k = token_or_name.to_lowercase();

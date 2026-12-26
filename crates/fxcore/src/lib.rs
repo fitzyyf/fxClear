@@ -42,3 +42,4 @@ pub mod dock_cleaner;
 pub mod thread_analyzer;
 pub mod zombie_projects;
 pub mod dedup_cleaner;
+pub mod scan_hub;

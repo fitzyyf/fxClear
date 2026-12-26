@@ -1,7 +1,4 @@
-//! 孤儿残留页（从零重写 · 单一列表数据源 · 单一勾选集 · 单次确认弹窗）
-//!
-//! 文件残留、pkg 隐藏残留、pkg 死回执、Dock 失效图标全部统一是 `OrphanItem`（由 `action` 区分执行方式），
-//! 按所属软件家族归堆展示，不再为不同类型单独堆卡片与按钮。
+//! 卸载残留页（统一 OrphanItem 模型 · 图形占比 + 家族分组 + 就地展开大白话详情）
 
 use std::collections::BTreeMap;
 
@@ -9,7 +6,10 @@ use cpui::{IconName, Ui};
 use fxcore::models::{format_bytes, OrphanItem, RemovalAction};
 
 use crate::state::FxClearApp;
-use crate::views::common::{fmt_time_ago, mode_from_index, shorten_home};
+use crate::views::common::{fmt_time_ago, mode_from_index};
+
+use crate::views::kit::{self, RowSpec};
+use crate::views::shell::{bay_container, foundation_beam};
 use crate::worker::{ExecKind, PendingExec};
 
 pub fn render_orphans_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
@@ -22,14 +22,20 @@ pub fn render_orphans_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let mut do_submit = false;
     let mut go_excavate = false;
     let mut peek_target: Option<OrphanItem> = None;
-    let mut reveal_path: Option<String> = None;
 
-    ui.column().w_fill().fill().px(16).py(14).gap(10).children(|ui| {
-        // 标题行
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.column().gap(2).children(|ui| {
-                ui.text("孤儿残留 · 软件卸载后的遗留痕迹").font_bold().text_size(18);
-                ui.text("已卸载软件的文件、隐藏驱动、安装账本与 Dock 问号图标，一次归堆看清再清理").text_sm().muted();
+    let source_items: Vec<OrphanItem> = if app.orphan_view.excavate_active { app.orphan_view.excavate_items.clone() } else { app.orphan_view.items.clone() };
+
+    ui.column().w_fill().h_fill().children(|ui| {
+        // 顶部标题与扫描按钮（场景胶囊已标出「卸载残留」，标题简短）
+        ui.row().w_fill().px(22).pt(14).pb(6).justify_between().items_center().children(|ui| {
+            ui.row().items_center().gap(10).children(|ui| {
+                ui.text(if app.orphan_view.excavate_active { "挖掘结果" } else { "卸载残留" }).font_bold().text_size(20).line_height(26);
+                if app.orphan_view.excavate_active {
+                    if ui.button("返回全部").small().ghost().clicked() {
+                        app.orphan_view.excavate_active = false;
+                        if app.orphan_view.items.is_empty() { app.start_orphan_scan(); }
+                    }
+                }
             });
             if ui.button("重新扫描").icon(IconName::Refresh).small().outline().disabled(app.orphan_view.scanning || app.orphan_view.excavating).clicked() {
                 app.orphan_view.excavate_active = false;
@@ -37,37 +43,43 @@ pub fn render_orphans_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
         });
 
-        // 点名挖掘卡
-        ui.card().w_fill().p(10).gap(6).children(|ui| {
-            if app.orphan_view.excavate_active {
-                ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text(format!("正在查看「{}」的挖掘结果", app.orphan_view.excavate_kw)).text_sm().font_semibold();
-                    if ui.button("返回完整扫描列表").small().outline().clicked() {
-                        app.orphan_view.excavate_active = false;
-                        if app.orphan_view.items.is_empty() { app.start_orphan_scan(); }
+        // 点名挖掘：一行无框圆角浅底胶囊条
+        ui.column().w_fill().px(20).pb(6).children(|ui| {
+            let muted_bg = ui.theme().muted;
+            ui.column().w_fill().bg(muted_bg).rounded(12.0).px(10).py(6).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    let submitted = ui.text_input(&mut app.orphan_view.excavate_kw).placeholder("点名挖掘：输入记得卸载过的软件名，如 钉钉 / Sketch").icon(IconName::Search).w_fill().submitted();
+                    if ui.button("挖掘").small().primary().disabled(app.orphan_view.excavating || app.orphan_view.excavate_kw.trim().chars().count() < 2).clicked() || (submitted && !app.orphan_view.excavating) {
+                        go_excavate = true;
+                    }
+                    if app.orphan_view.excavating && ui.button("停止").small().outline().clicked() {
+                        app.orphan_view.excavate_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
-            }
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                let submitted = ui.text_input(&mut app.orphan_view.excavate_kw).placeholder("点名挖掘：输入卸载过的软件名，如 Sketch / 钉钉 / Postman").icon(IconName::Search).w_fill().submitted();
-                if ui.button("挖掘它的遗留痕迹").small().primary().disabled(app.orphan_view.excavating || app.orphan_view.excavate_kw.trim().chars().count() < 2).clicked() || (submitted && !app.orphan_view.excavating) {
-                    go_excavate = true;
-                }
-                if app.orphan_view.excavating && ui.button("取消").small().outline().clicked() {
-                    app.orphan_view.excavate_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
             });
-            if app.orphan_view.excavating {
-                ui.row().w_fill().gap(8).items_center().children(|ui| { ui.spinner(); ui.text(&app.orphan_view.excavate_stage).text_sm().muted().w_fill(); });
-            }
         });
 
-        // 数据源：挖掘模式 or 完整扫描列表
-        let source_items: Vec<OrphanItem> = if app.orphan_view.excavate_active { app.orphan_view.excavate_items.clone() } else { app.orphan_view.items.clone() };
+        // 图形：铁证残留 vs 核对后清 的条数/体积分布堆叠条（有体积时按体积，全 0 时按条数）
+        let v0_bytes: u64 = source_items.iter().filter(|i| i.verdict == 0).map(|i| i.size_bytes).sum();
+        let v1_bytes: u64 = source_items.iter().filter(|i| i.verdict == 1).map(|i| i.size_bytes).sum();
+        let total_sz: u64 = source_items.iter().map(|i| i.size_bytes).sum();
+        let use_count = (v0_bytes + v1_bytes) == 0;
+        let s_v0 = if use_count { source_items.iter().filter(|i| i.verdict == 0).count() as u64 } else { v0_bytes };
+        let s_v1 = if use_count { source_items.iter().filter(|i| i.verdict == 1).count() as u64 } else { v1_bytes };
+        let surface = ui.theme().surface;
+        ui.column().w_fill().px(22).pt(2).pb(4).children(|ui| {
+            kit::stacked_bar(ui, &[(s_v0, kit::hue_on(0x2FBF8F, surface)), (s_v1, kit::hue_on(0x4E9AF5, surface))], 7.0);
+        });
 
-        // 工具行 1：勾选操作 + 结果过滤
+        kit::stat_rail(ui, &[
+            ("铁证残留", format!("{}", source_items.iter().filter(|i| i.verdict == 0).count()), IconName::Check),
+            ("核对后删", format!("{}", source_items.iter().filter(|i| i.verdict == 1).count()), IconName::Search),
+            ("合计体积", format_bytes(total_sz), IconName::HardDrive),
+        ]);
+
+        // 工具行：勾选推荐删 / 清空勾选 + 过滤框
         let src_empty = source_items.is_empty();
-        ui.row().w_fill().justify_between().items_center().gap(8).children(|ui| {
+        ui.row().w_fill().px(22).py(4).justify_between().items_center().gap(8).children(|ui| {
             ui.row().gap(6).items_center().children(|ui| {
                 if ui.button("勾选推荐删").small().primary().disabled(app.orphan_view.scanning || app.exec_running || src_empty).clicked() {
                     do_pick_rec = true;
@@ -76,20 +88,18 @@ pub fn render_orphans_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     do_clear = true;
                 }
             });
-            ui.text_input(&mut app.orphan_view.search).placeholder("在结果中过滤…").icon(IconName::Search).w(210);
+            ui.text_input(&mut app.orphan_view.search).placeholder("过滤残留…").icon(IconName::Search).w(200);
         });
 
-        // 工具行 2：显示活跃/拿不准开关 + 数量摘要
         let mut show_uncertain = app.history_open.contains("orphan_show_uncertain");
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
+        ui.row().w_fill().px(22).pb(4).justify_between().items_center().children(|ui| {
             let before = show_uncertain;
-            ui.checkbox(&mut show_uncertain, "显示「近期仍活跃/拿不准」的项目");
+            ui.checkbox(&mut show_uncertain, "显示近期活跃或拿不准的项");
             if before != show_uncertain {
                 if show_uncertain { app.history_open.insert("orphan_show_uncertain".into()); } else { app.history_open.remove("orphan_show_uncertain"); }
             }
-            let v0 = source_items.iter().filter(|i| i.verdict == 0).count();
-            let v1 = source_items.iter().filter(|i| i.verdict == 1).count();
-            ui.text(format!("推荐清理 {} 项 · 核对后再删 {} 项", v0, v1)).text_sm().muted();
+            let mc = ui.theme().muted_foreground;
+            ui.text(if app.orphan_view.mode_idx == 0 { "默认进保险箱，账本与图标走官方通道" } else { "请核对处理方式" }).text_size(12).text_color(mc);
         });
 
         if do_pick_rec {
@@ -100,7 +110,11 @@ pub fn render_orphans_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         if do_clear { app.orphan_view.checked.clear(); }
 
         if app.orphan_view.scanning && !app.orphan_view.excavate_active {
-            ui.row().w_fill().gap(8).items_center().children(|ui| { ui.spinner(); ui.text(&app.orphan_view.stage).text_sm().muted().w_fill().truncate(); });
+            ui.row().w_fill().px(22).gap(8).items_center().py(4).children(|ui| {
+                ui.spinner();
+                let mc = ui.theme().muted_foreground;
+                ui.text(&app.orphan_view.stage).text_size(12).text_color(mc).w_fill().truncate();
+            });
         }
 
         // 按软件家族分组
@@ -123,87 +137,71 @@ pub fn render_orphans_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             vb.cmp(&va).then(b.1.len().cmp(&a.1.len()))
         });
 
-
-        ui.scroll().w_fill().h_fill().gap(10).children(|ui| {
-            if ordered.is_empty() && !app.orphan_view.scanning && !app.orphan_view.excavating {
-                ui.row().w_fill().py(20).justify_center().children(|ui| {
-                    ui.text(if source_items.is_empty() {
-                        "没有找到已卸载软件的残留。如果你有记得卸载过的软件名，可以直接在上面点名挖掘。"
-                    } else {
-                        "当前过滤条件下没有显示的项目——可勾选上方「显示近期仍活跃/拿不准的项目」查看。"
-                    }).muted().line_clamp(2);
-                });
-            }
-
-            for (family, items) in ordered {
-                let fsize: u64 = items.iter().map(|i| i.size_bytes).sum();
-                let all_checked = items.iter().all(|i| app.orphan_view.checked.contains(&i.id));
-                let mut fam_cb = all_checked;
-                let mut fam_toggled = false;
-                let v0 = items.iter().filter(|i| i.verdict == 0).count();
-                let is_open = app.orphan_view.family_open.contains(&family);
-                let mut kinds: Vec<String> = Vec::new();
-                for it in &items {
-                    if !kinds.contains(&it.kind_label) { kinds.push(it.kind_label.clone()); }
+        bay_container(ui, |ui| {
+            ui.column().w_fill().px(0).pt(0).gap(8).children(|ui| {
+                if ordered.is_empty() && !app.orphan_view.scanning && !app.orphan_view.excavating {
+                    let mc = ui.theme().muted_foreground;
+                    ui.text("当前条件下没有需要显示的残留项").text_size(13).text_color(mc);
                 }
-                let summary = format!("包含 {} 等 {} 处遗留", kinds.iter().take(3).cloned().collect::<Vec<_>>().join("、"), items.len());
+                for (family, items) in ordered {
+                    let fsize: u64 = items.iter().map(|i| i.size_bytes).sum();
+                    let all_checked = items.iter().all(|i| app.orphan_view.checked.contains(&i.id));
+                    let mut fam_cb = all_checked;
+                    let mut fam_toggled = false;
+                    let v0 = items.iter().filter(|i| i.verdict == 0).count();
+                    let is_open = app.orphan_view.family_open.contains(&family);
+                    let mut kinds: Vec<String> = Vec::new();
+                    for it in &items {
+                        if !kinds.contains(&it.kind_label) { kinds.push(it.kind_label.clone()); }
+                    }
 
-                ui.card().w_fill().px(12).py(10).gap(6).children(|ui| {
-                    ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        if ui.checkbox(&mut fam_cb, "").tooltip("勾选/取消这一组全部遗留").clicked() { fam_toggled = true; }
-                        ui.column().w_fill().gap(3).children(|ui| {
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.text(&family).font_bold().text_size(15).w_fill().truncate();
-                                if v0 > 0 { ui.badge(format!("推荐清理 {v0}")).success(); }
+                    kit::panel(ui, |ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            if ui.checkbox(&mut fam_cb, "").tooltip("勾选这一组全部遗留").clicked() { fam_toggled = true; }
+                            ui.text(&family).font_bold().text_size(15).line_height(22).w_fill().truncate();
+                            if v0 > 0 { ui.badge(format!("铁证 {v0}")).success(); }
+                            ui.text(if fsize > 0 { format_bytes(fsize) } else { format!("{} 项", items.len()) }).text_size(13).mono();
+                            let btn_txt = if is_open { "收起".to_string() } else { format!("明细 ({})", items.len()) };
+                            if ui.button(btn_txt).small().ghost().clicked() {
+                                if is_open { app.orphan_view.family_open.remove(&family); } else { app.orphan_view.family_open.insert(family.clone()); }
+                            }
+                        });
+                        if !is_open {
+                            ui.column().w_fill().pl(26).children(|ui| {
+                                let mc = ui.theme().muted_foreground;
+                                ui.text(format!("{} 等 {}", kinds.iter().take(2).cloned().collect::<Vec<_>>().join("、"), items.len())).text_size(12).text_color(mc).truncate();
                             });
-                            ui.text(summary).text_sm().muted().truncate();
-                        });
-                        ui.column().w(100).items_end().children(|ui| {
-                            ui.text(format_bytes(fsize)).font_semibold().text_sm().mono();
-                            if fsize == 0 { ui.text("账本/图标类").text_sm().muted(); }
-                        });
-                    });
-                    ui.row().w_fill().justify_end().children(|ui| {
-                        let txt = if is_open { "收起明细".to_string() } else { format!("展开明细 ({})", items.len()) };
-                        if ui.button(txt).small().outline().clicked() {
-                            if is_open { app.orphan_view.family_open.remove(&family); } else { app.orphan_view.family_open.insert(family.clone()); }
                         }
                     });
 
                     if is_open {
-                        ui.column().w_fill().gap(6).pt(4).children(|ui| {
-                            ui.separator();
+                        ui.column().w_fill().px(6).gap(3).children(|ui| {
                             for it in &items {
-                                draw_item_row(app, ui, it, &mut peek_target, &mut reveal_path);
+                                draw_orphan_info_row(app, ui, it, &mut peek_target);
                             }
                         });
                     }
-                });
 
-                if fam_toggled {
-                    for it in &items {
-                        if fam_cb { app.orphan_view.checked.insert(it.id.clone()); } else { app.orphan_view.checked.remove(&it.id); }
+                    if fam_toggled {
+                        for it in &items {
+                            if fam_cb { app.orphan_view.checked.insert(it.id.clone()); } else { app.orphan_view.checked.remove(&it.id); }
+                        }
                     }
                 }
-            }
+            });
         });
 
-        // 底部固定操作栏
+        // 底部固定操作台
         let selected: Vec<OrphanItem> = if app.orphan_view.excavate_active {
             app.orphan_view.excavate_items.iter().filter(|i| app.orphan_view.checked.contains(&i.id)).cloned().collect()
         } else {
             app.orphan_view.items.iter().filter(|i| app.orphan_view.checked.contains(&i.id)).cloned().collect()
         };
         let est: u64 = selected.iter().map(|i| i.size_bytes).sum();
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.column().gap(2).children(|ui| {
-                ui.text(format!("已选 {} 项 · 涉及大小约 {}", selected.len(), format_bytes(est))).text_sm().font_semibold();
-                ui.text(if app.orphan_view.mode_idx == 0 { "文件先放保险箱可随时还原（账本与 Dock 图标走各自官方通道清理）" }
-                        else if app.orphan_view.mode_idx == 1 { "文件移入废纸篓（含需管理员权限的文件，绝不直接删除）" }
-                        else { "文件将永久删除不可恢复" }).text_sm().muted().line_clamp(1);
-            });
-            ui.tabs(&mut app.orphan_view.mode_idx, &[(0usize, "保险箱"), (1, "废纸篓"), (2, "彻底删")]);
-            if ui.button("清理勾选的残留").primary().small().disabled(selected.is_empty() || app.exec_running || app.orphan_view.scanning).clicked() {
+        foundation_beam(ui, |ui| {
+            ui.text(format!("已选 {} 项 · {}", selected.len(), format_bytes(est))).text_size(14).font_medium().w_fill();
+            ui.tabs(&mut app.orphan_view.mode_idx, &[(0usize, "保险箱暂存"), (1, "废纸篓"), (2, "彻底删除")]);
+            if ui.button("清理勾选的残留").primary().disabled(selected.is_empty() || app.exec_running || app.orphan_view.scanning).clicked() {
                 do_submit = true;
             }
         });
@@ -231,55 +229,53 @@ pub fn render_orphans_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             admin_count: selected.iter().filter(|i| i.needs_admin).count(),
             has_command: false,
             est_bytes: est,
-            extra_warning: Some("文件按你选的方式处理；安装回执使用系统官方 pkgutil --forget 安全注销；Dock 图标只移除失效磁贴（如涉及系统项会弹 1 次密码框）。".into()),
+            extra_warning: Some("文件按所选模式处理；安装账本走官方 pkgutil --forget 注销；失效 Dock 图标只移除问号磁贴。".into()),
         });
         app.open_confirm_now = true;
     }
 
-    draw_peek_dialog(app, ui, peek_target, reveal_path);
+    draw_peek_dialog(app, ui, peek_target, None);
 }
 
-fn draw_item_row(
-    app: &mut FxClearApp,
-    ui: &mut Ui<'_>,
-    it: &OrphanItem,
-    peek_out: &mut Option<OrphanItem>,
-    reveal_out: &mut Option<String>,
-) {
-    let is_path_item = matches!(&it.action, RemovalAction::Path(_));
-    let type_badge = match &it.action {
-        RemovalAction::PkgutilForget(_) => Some(("安装账本", 1)),
-        RemovalAction::DockRemove(_) => Some(("Dock 图标", 2)),
-        _ => None,
-    };
+fn draw_orphan_info_row(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &OrphanItem, peek_out: &mut Option<OrphanItem>) {
     let mut c = app.orphan_view.checked.contains(&it.id);
     let orig = c;
     let iid = it.id.clone();
-    let it_c = it.clone();
-    let path_c = it.path.clone();
+    let row_key = format!("orp:{}", it.id);
+    let surface = ui.theme().surface;
 
-    ui.column().w_fill().bg_muted().rounded_md().p(8).gap(3).children(|ui| {
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.checkbox(&mut c, "");
-            ui.text(&it.name).font_medium().text_sm().w_fill().truncate();
-            if let Some((txt, tone)) = type_badge {
-                if tone == 1 { ui.badge(txt).warning(); } else { ui.badge(txt).primary(); }
-            } else if it.verdict == 0 {
-                ui.badge("推荐删").success();
-            } else {
-                ui.badge("看看再删").primary();
-            }
-        });
-        ui.text(&it.plain_what).text_sm().w_fill();
-        if is_path_item {
-            let loc_s = if it.last_modified_ts > 0 { format!("{} · 最后活动 {}", shorten_home(&it.path), fmt_time_ago(it.last_modified_ts)) } else { shorten_home(&it.path) };
-            ui.text(loc_s).text_sm().muted().mono().truncate();
-            ui.row().w_fill().justify_end().gap(6).children(|ui| {
-                if ui.button("看看里面").small().outline().clicked() { *peek_out = Some(it_c.clone()); }
-                if ui.button("在文件夹显示").small().ghost().clicked() { *reveal_out = Some(path_c.clone()); }
-            });
+    let (icon, hex, badge_txt, badge_tone) = match &it.action {
+        RemovalAction::PkgutilForget(_) => (IconName::Database, 0xA78BFA, "安装账本", 1),
+        RemovalAction::DockRemove(_) => (IconName::Layers, 0x4E9AF5, "Dock 图标", 1),
+        _ if it.verdict == 0 => (IconName::Eraser, 0x2FBF8F, "铁证", 0),
+        _ => (IconName::Folder, 0xE09138, "核对", 2),
+    };
+    let meta_s = if it.last_modified_ts > 0 && matches!(&it.action, RemovalAction::Path(_)) {
+        fmt_time_ago(it.last_modified_ts)
+    } else {
+        String::new()
+    };
+    let detail_full = format!("{}（来源判断：{}）", it.plain_what, it.reason);
+    let p_opt = if !it.path.is_empty() { Some(it.path.as_str()) } else { None };
+    let mut spec = RowSpec::new(icon, kit::hue_on(hex, surface), &it.name)
+        .badge(badge_txt, badge_tone)
+        .size(format_bytes(it.size_bytes))
+        .detail(&detail_full, p_opt);
+    if !meta_s.is_empty() {
+        spec = spec.meta(&meta_s);
+    }
+
+    let it_c = it.clone();
+    let mut do_peek = false;
+    kit::info_row_with_extra(ui, &row_key, &mut app.expanded_rows, &mut c, true, &spec, |ui, _| {
+        if it_c.path.len() > 0 && ui.button("看看里面").small().ghost().clicked() {
+            do_peek = true;
         }
     });
+    if do_peek {
+        *peek_out = Some(it_c);
+    }
+
     if c != orig {
         if c { app.orphan_view.checked.insert(iid); } else { app.orphan_view.checked.remove(&iid); }
     }
@@ -305,13 +301,12 @@ fn draw_peek_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>, peek_target: Option<O
     ui.dialog("fxclear_orphan_peek").title("看看这里面装的是什么").children(|ui| {
         ui.column().w_fill().gap(10).children(|ui| {
             ui.text(&item.plain_source).font_bold().text_size(15).w_fill().truncate();
-            ui.text(&item.plain_what).text_sm().w_fill();
-            ui.column().w_fill().gap(4).bg_muted().rounded(6).p(10).children(|ui| {
-                for l in &lines { ui.text(l).text_sm().mono().w_fill(); }
+            ui.text(&item.plain_what).text_size(13).line_height(20).w_fill();
+            ui.column().w_fill().gap(4).bg_muted().rounded(10).p(10).children(|ui| {
+                for l in &lines { ui.text(l).text_size(12).mono().w_fill(); }
             });
-            ui.text(format!("位置：{}", shorten_home(&item.path))).text_sm().muted().mono().w_fill();
             ui.row().w_fill().justify_end().gap(8).pt(4).children(|ui| {
-                if ui.button("Finder 打开").small().outline().clicked() {
+                if ui.button("在文件夹显示").small().outline().clicked() {
                     fxcore::macos::reveal_in_finder(&item.path);
                 }
                 if ui.button("关闭").small().outline().clicked() { close_dialog = true; }

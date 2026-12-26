@@ -2,6 +2,7 @@ use cpui::Ui;
 use fxcore::models::format_bytes;
 
 use crate::state::FxClearApp;
+use crate::views::kit;
 use crate::views::shell::{bay_container, foundation_beam, load_strip, top_beam};
 
 pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
@@ -17,7 +18,7 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
     // ===== 1. 顶梁 =====
     let mut pick_dir = false;
-    top_beam(ui, "", "Git 历史大文件清理", "", |ui| {
+    top_beam(ui, "", "仓库瘦身", "按 blob 剔除历史大对象，先备份可回滚再 GC", |ui| {
         if ui.button("选择仓库目录…").small().outline().clicked() {
             pick_dir = true;
         }
@@ -90,8 +91,8 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         }
 
         // Git Object 原理科普折叠卡（让用户看懂为什么普通删除没用）
-        let mut help_open = app.git.last_result.is_none() && app.git.repo.is_none();
-        ui.collapsible("读懂原理：为什么 git rm 删了大文件，.git 反而没变小？").open(&mut help_open).children(|ui| {
+        let mut help_open = app.history_open.contains("git_help");
+        ui.collapsible("为什么删了文件 .git 还是没变小？").open(&mut help_open).children(|ui| {
             ui.column().w_fill().gap(6).py(4).children(|ui| {
                 ui.text("Git 仓库里存的 4 种对象：commit（提交记录） → 指向 tree（目录快照） → 指向 blob（文件具体内容）。占空间的核心是 blob。").text_sm();
                 ui.text("普通 git rm + git commit 只是在最新那次 tree 里删掉了指向 blob 的指针，历史 commit 仍然引用着这个 blob，所以它继续躺在 .git 的 packfile 里，clone/pull 照样下载！").text_sm();
@@ -104,14 +105,12 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         // 仓库详情与前置检查信息
         if let Some(r) = &app.git.repo {
             ui.column().w_fill().bg_muted().rounded_md().p(12).gap(4).children(|ui| {
-                ui.text(format!("仓库根目录：{}　·　HEAD：{}", r.path, r.head_sha)).text_sm().mono().w_fill();
-                ui.text(format!("最近提交：{}　·　累计提交数：{}　·　远程：{}", r.last_commit_summary, r.commit_count, if r.has_remote { "已配置（本工具绝不自动 git push）" } else { "无" })).text_sm().muted().w_fill();
+                ui.text(format!("{} · 提交 {} 次 · {}", r.path, r.commit_count, if r.has_remote { "含远程" } else { "本地仓库" })).text_size(12).mono().w_fill();
                 if let Some(prog) = &r.in_progress {
                     ui.text(format!("注意：{prog}。历史重写已禁用，请先解决后重试。")).text_sm();
                 } else if r.is_dirty {
                     ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text(format!("工作区有 {} 处未提交改动：开启下方保护后清理时会自动 git stash 暂存现场，清理完自动恢复，不丢失你的代码。", r.dirty_count)).text_sm().font_medium();
-                        ui.checkbox(&mut app.git.auto_stash, "自动暂存并恢复未提交改动（推荐开启，用 git stash 保护现场）");
+                        ui.checkbox(&mut app.git.auto_stash, &format!("工作区有 {} 处未提交改动，自动暂存保护", r.dirty_count));
                     });
                 }
             });
@@ -119,9 +118,9 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
         // 历史遗留旧备份引用提醒（用户之前清理过但残留旧备份引用导致大文件被重扫/占体积的场景）
         if app.git.legacy_backup_refs > 0 {
-            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
+            kit::panel(ui, |ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text(format!("检测到 {} 个历史回滚备份引用正在保留旧 Git 对象", app.git.legacy_backup_refs)).font_semibold().text_sm();
+                    ui.text(format!("检测到 {} 个历史回滚备份引用正在保留旧 Git 对象", app.git.legacy_backup_refs)).font_medium().text_sm();
                     if ui.button("清理全部旧备份并立即 GC 瘦身").small().primary().disabled(app.git.action_running || app.git.cleaning).clicked() {
                         app.confirm_purge_legacy_backups = true;
                     }
@@ -149,8 +148,8 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
         // 最近一次清理结果与「回滚 / GC」操作面板（核心安全闭环）
         if !app.git.last_summary.is_empty() || app.git.action_running {
-            ui.column().w_fill().bordered().rounded_md().p(12).gap(8).children(|ui| {
-                ui.text("执行结果与后续确认").font_semibold();
+            kit::panel(ui, |ui| {
+                ui.text("执行结果与后续确认").font_medium();
                 if app.git.action_running {
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.spinner();
@@ -193,36 +192,19 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
 
             let blobs = app.git.blobs.clone();
-            ui.column().w_fill().children(|ui| {
-                for (idx, b) in blobs.iter().enumerate() {
+            ui.column().w_fill().gap(3).children(|ui| {
+                for b in blobs.iter() {
                     let mut c = app.git.checked.contains(&b.sha);
                     let sha = b.sha.clone();
-                    let in_head = b.in_head;
                     let p_display = if !b.head_path.is_empty() { b.head_path.clone() } else { b.primary_path.clone() };
-                    let extra_paths = if b.paths.len() > 1 { format!("（同一 blob 还被另外 {} 个路径引用）", b.paths.len() - 1) } else { String::new() };
-                    let dt = if b.last_touch_date.is_empty() { "未知时间".to_string() } else { b.last_touch_date.clone() };
-                    let sha_short = if b.sha.len() >= 10 { b.sha[..10].to_string() } else { b.sha.clone() };
-                    let sz = b.size_bytes;
-
-                    ui.column().w_fill().py(10).gap(4).children(|ui| {
-                        ui.row().w_fill().gap(10).items_center().children(|ui| {
-                            ui.checkbox(&mut c, "");
-                            ui.text(format!("{}", p_display)).font_medium().w_fill().truncate();
-                            if in_head {
-                                ui.badge("最新代码仍引用").warning();
-                            } else if b.in_remote_tracking_only {
-                                ui.badge("仅 origin 跟踪引用残留");
-                            } else {
-                                ui.badge("仅历史残留").success();
-                            }
-                            ui.text(format_bytes(sz)).font_bold().mono().w(92).text_align(cpui::Align::End);
-                        });
-                        ui.row().w_fill().pl(28).children(|ui| {
-                            ui.text(format!("blob {sha_short} · 最后引用 {dt} · 历史改动约 {} 次 · {extra_paths}", b.commit_refs)).text_sm().muted().mono().truncate();
-                        });
-                    });
-                    hairline(ui);
-                    let _ = idx;
+                    let dt = if b.last_touch_date.is_empty() { "未知时间" } else { b.last_touch_date.as_str() };
+                    let detail_full = format!("SHA {} · 最后引用 {} · 历史引用约 {} 处{}", &b.sha[..b.sha.len().min(10)], dt, b.commit_refs, if b.paths.len() > 1 { format!("\n其他引用路径：{}", b.paths.iter().take(4).cloned().collect::<Vec<_>>().join(", ")) } else { String::new() });
+                    let mut spec = kit::RowSpec::new(cpui::IconName::FileSearch, kit::hue_on(if b.in_head { 0xE09138 } else { 0x2FBF8F }, ui.theme().surface), &p_display)
+                        .size(format_bytes(b.size_bytes))
+                        .detail(&detail_full, Some(&app.git.repo.as_ref().map(|r| r.path.as_str()).unwrap_or("/")));
+                    if b.in_head { spec = spec.badge("最新仍引用", 2); } else { spec = spec.badge("仅历史", 0); }
+                    let key = format!("git:{}", b.sha);
+                    kit::info_row(ui, &key, &mut app.expanded_rows, &mut c, true, &spec);
                     if c { app.git.checked.insert(sha); } else { app.git.checked.remove(&sha); }
                 }
             });
@@ -251,23 +233,7 @@ pub fn render_git_repo_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     // ===== 4. 基础地梁 =====
     foundation_beam(ui, |ui| {
         let chosen_count = app.git.blobs.iter().filter(|b| app.git.checked.contains(&b.sha)).count();
-        ui.column().w_fill().gap(3).children(|ui| {
-            ui.text(format!("已选 {} 个 blob 对象", chosen_count)).font_semibold();
-            let status_reason = if chosen_count == 0 {
-                "请先在上方列表勾选至少 1 个大文件（默认已全部勾选，可点「全选」）"
-            } else if app.git.scanning {
-                "正在后台扫描仓库，请稍候…"
-            } else if app.git.action_running {
-                "正在执行 Git 后台操作…"
-            } else if app.git.mode_idx == 1 {
-                "模式 A：仅当前版本 git rm + commit（不动历史 blob，.git 体积不变）"
-            } else if app.git.auto_stash {
-                "模式 B：重写历史剔除对象；若有未提交改动会自动 stash 保护并恢复"
-            } else {
-                "模式 B：重写历史（已关闭自动暂存，要求工作区干净）"
-            };
-            ui.text(status_reason).text_sm().muted();
-        });
+        ui.text(format!("已选 {} 个对象 · {}", chosen_count, format_bytes(app.git.blobs.iter().filter(|b| app.git.checked.contains(&b.sha)).map(|b| b.size_bytes).sum()))).text_size(14).font_medium().w_fill();
 
         let mut m = app.git.mode_idx;
         ui.tabs(&mut m, &[(0usize, "重写历史清除对象"), (1, "仅当前版本提交")]);
@@ -308,20 +274,11 @@ fn draw_git_confirm_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let mut confirm = false;
     ui.dialog("fxclear_git_exec_confirm").title(if is_rewrite { "确认重写 Git 历史清除大对象？" } else { "确认在当前版本删除并提交？" }).children(|ui| {
         ui.column().w_fill().gap(12).children(|ui| {
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.column().w_fill().bg_muted().rounded_md().p(8).gap(2).children(|ui| {
-                    ui.text("blob 对象数").text_sm().muted();
-                    ui.text(format!("{n} 个")).font_semibold();
-                });
-                ui.column().w_fill().bg_muted().rounded_md().p(8).gap(2).children(|ui| {
-                    ui.text("逻辑大小合计").text_sm().muted();
-                    ui.text(format_bytes(total_sz)).font_semibold();
-                });
-                ui.column().w_fill().bg_muted().rounded_md().p(8).gap(2).children(|ui| {
-                    ui.text("其中在 HEAD 中").text_sm().muted();
-                    ui.text(format!("{in_head_n} 个")).font_semibold();
-                });
-            });
+            kit::stat_rail(ui, &[
+                ("对象数", format!("{n}"), cpui::IconName::Layers),
+                ("逻辑大小", format_bytes(total_sz), cpui::IconName::HardDrive),
+                ("在最新代码中", format!("{in_head_n}"), cpui::IconName::GitBranch),
+            ]);
             ui.text(format!("目标仓库：{repo_path}")).text_sm().mono().w_fill();
 
             if is_rewrite {
@@ -368,7 +325,3 @@ fn draw_git_confirm_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn hairline(ui: &mut Ui<'_>) {
-    let c = ui.theme().border;
-    ui.row().w_fill().h(1).bg(c).children(|_| {});
-}

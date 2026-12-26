@@ -1,24 +1,4 @@
-use cpui::{IconName, Ui};
-use fxcore::models::RiskLevel;
-
-pub fn risk_tag(risk: RiskLevel) -> (&'static str, u8) {
-    match risk {
-        RiskLevel::Safe => (risk.label(), 0),
-        RiskLevel::Standard => (risk.label(), 1),
-        RiskLevel::Caution => (risk.label(), 2),
-        RiskLevel::Sensitive => (risk.label(), 3),
-    }
-}
-
-pub fn draw_risk_badge(ui: &mut Ui<'_>, risk: RiskLevel) {
-    let (label, tone) = risk_tag(risk);
-    match tone {
-        0 => ui.badge(label).success(),
-        1 => ui.badge(label).primary(),
-        2 => ui.badge(label).warning(),
-        _ => ui.badge(label).danger(),
-    };
-}
+use cpui::IconName;
 
 pub fn shorten_home(p: &str) -> String {
     if let Some(h) = std::env::home_dir() {

@@ -312,3 +312,84 @@ impl Default for DevViewState {
         }
     }
 }
+
+/// 「扫描清理」聚合页状态：动画图形舞台 + 分类筛选胶囊 + 可就地展开的无框单行列表。
+pub struct ScanHubViewState {
+    pub started: bool,
+    pub scanning: bool,
+    pub job_gen: u64,
+    pub cancel: std::sync::Arc<AtomicBool>,
+    pub stage: String,
+    pub active_cat: Option<fxcore::scan_hub::ScanCategory>,
+    pub enabled: [bool; 6],
+    pub done_cats: std::collections::HashSet<fxcore::scan_hub::ScanCategory>,
+    pub entries: Vec<fxcore::scan_hub::ScanEntry>,
+    pub checked: HashSet<String>,
+    pub mode_idx: usize,
+    pub search: String,
+    /// None = 推荐视图（只列纯缓存/日志推荐项）；Some(cat) = 该类别全部条目
+    pub filter: Option<fxcore::scan_hub::ScanCategory>,
+    /// 当前就地展开详情说明的条目 id
+    pub expanded: HashSet<String>,
+    /// 当前筛选列表是否展开全部条目（默认最多展示前 50 条）
+    pub show_all: bool,
+    pub pending_clean_ids: HashSet<String>,
+}
+
+impl Default for ScanHubViewState {
+    fn default() -> Self {
+        Self {
+            started: false,
+            scanning: false,
+            job_gen: 0,
+            cancel: std::sync::Arc::new(AtomicBool::new(false)),
+            stage: String::new(),
+            active_cat: None,
+            enabled: [true; 6],
+            done_cats: std::collections::HashSet::new(),
+            entries: Vec::new(),
+            checked: HashSet::new(),
+            mode_idx: 0,
+            search: String::new(),
+            filter: None,
+            expanded: HashSet::new(),
+            show_all: false,
+            pending_clean_ids: HashSet::new(),
+        }
+    }
+}
+
+impl ScanHubViewState {
+    pub fn recommended_ids(&self) -> HashSet<String> {
+        self.entries.iter().filter(|e| e.default_selected).map(|e| e.id.clone()).collect()
+    }
+
+    pub fn prune_missing(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.entries.retain(|e| e.still_on_disk());
+        let alive: HashSet<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
+        self.checked.retain(|id| alive.contains(id.as_str()));
+        self.expanded.retain(|id| alive.contains(id.as_str()));
+    }
+
+    pub fn on_clean_done(&mut self, report: &fxcore::models::RemovalReport) {
+        let submitted = std::mem::take(&mut self.pending_clean_ids);
+        if !submitted.is_empty() {
+            self.entries.retain(|e| {
+                if !submitted.contains(&e.id) {
+                    return true;
+                }
+                if report.admin_cancelled && e.needs_admin {
+                    return true;
+                }
+                let has_path = e.planned.iter().any(|p| matches!(&p.action, fxcore::models::RemovalAction::Path(path) if !path.is_empty()));
+                if has_path { e.still_on_disk() } else { false }
+            });
+        }
+        self.prune_missing();
+        let alive: HashSet<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
+        self.checked.retain(|id| alive.contains(id.as_str()));
+    }
+}

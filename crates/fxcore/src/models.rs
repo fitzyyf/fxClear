@@ -462,7 +462,7 @@ pub fn format_bytes(bytes: u64) -> String {
     if unit == 0 {
         format!("{bytes} B")
     } else {
-        format!("{val:.1} {}", UNITS[unit])
+        format!("{val:.1}\u{00A0}{}", UNITS[unit])
     }
 }
 

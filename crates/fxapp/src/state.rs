@@ -34,6 +34,13 @@ pub struct FxClearApp {
     pub port: crate::view_states::PortViewState,
     pub dedup: crate::view_states::DedupViewState,
     pub orphan_view: crate::view_states::OrphanViewState,
+    pub scan_hub: crate::view_states::ScanHubViewState,
+    /// 跨页通用行详情展开集合（key 带页面命名空间前缀），让所有专页共享「详情就地展开、不常驻长文」模型
+    pub expanded_rows: HashSet<String>,
+    /// 本机 App 使用频率数据（path -> (最后打开 Unix 时间戳, 累计打开次数)），由后台 mdls + atime 扫描填充
+    pub app_usage_map: HashMap<String, (i64, u64)>,
+    pub app_usage_loaded: bool,
+    pub app_usage_loading: bool,
     pub dev: crate::view_states::DevViewState,
     pub tx: Sender<WorkerMsg>,
     pub rx: Receiver<WorkerMsg>,
@@ -62,12 +69,18 @@ pub struct FxClearApp {
     pub checked: HashSet<String>,
     pub unchecked_manual: HashSet<String>,
     pub checked_initialized: bool,
-    pub group_open: HashMap<u32, bool>,
     pub app_mode_idx: usize,
 
 
 
     pub exec_running: bool,
+    /// 本次清理/卸载的视觉目标（用于粒子消散舞台展示名称与真实图标路径）
+    pub exec_visual_name: String,
+    pub exec_visual_path: String,
+    /// 用户在清理/升级进行中请求退出（点红叉或 ⌘Q）时弹出二次确认窗
+    pub quit_confirm_open: bool,
+    /// 用户已在弹窗中明确点「仍然退出」（或确认时任务已结束）后放行退出，避免再次拦截
+    pub force_quit_approved: bool,
     pub exec_cancel: Arc<AtomicBool>,
     pub exec_started_at: Option<Instant>,
     pub exec_gen: u64,
@@ -277,6 +290,11 @@ let mut app = Self {
             port: crate::view_states::PortViewState::default(),
             dedup: crate::view_states::DedupViewState::default(),
             orphan_view: crate::view_states::OrphanViewState::default(),
+            scan_hub: crate::view_states::ScanHubViewState::default(),
+            expanded_rows: HashSet::new(),
+            app_usage_map: HashMap::new(),
+            app_usage_loaded: false,
+            app_usage_loading: false,
             dev: crate::view_states::DevViewState::default(),
             tx: tx,
             rx: rx,
@@ -302,9 +320,12 @@ let mut app = Self {
             checked: HashSet::new(),
             unchecked_manual: HashSet::new(),
             checked_initialized: false,
-            group_open: HashMap::new(),
             app_mode_idx: mode_idx,
             exec_running: false,
+            exec_visual_name: String::new(),
+            exec_visual_path: String::new(),
+            quit_confirm_open: false,
+            force_quit_approved: false,
             exec_cancel: Arc::new(AtomicBool::new(false)),
             exec_started_at: None,
             exec_gen: 0,
@@ -529,6 +550,58 @@ let mut app = Self {
         });
     }
 
+    /// 若当前有清理/升级/安装任务在跑，返回面向用户的中断提示摘要（多任务同时跑时拼接全部）。
+    pub fn active_task_summary(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if self.exec_running {
+            if self.exec_total > 0 {
+                parts.push(format!("卸载/清理任务正在进行（进度 {}/{} 项，{}）", self.exec_done, self.exec_total, self.exec_stage));
+            } else {
+                parts.push("卸载/清理任务正在进行".to_string());
+            }
+        }
+        if self.upgrading {
+            if self.upgrades_total > 0 {
+                parts.push(format!("软件升级正在进行（已完成 {}/{} 款）", self.upgrades_done, self.upgrades_total));
+            } else {
+                parts.push("软件升级正在进行".to_string());
+            }
+        }
+        if self.brew.action_running {
+            let lbl = if self.brew.action_label.trim().is_empty() { "安装/卸载中".to_string() } else { self.brew.action_label.clone() };
+            parts.push(format!("软件市场任务进行中（{lbl}）"));
+        }
+        if parts.is_empty() { None } else { Some(parts.join("；")) }
+    }
+
+    /// 关闭窗口 / ⌘Q 拦截守卫：返回 true 表示允许退出，false 表示已拦截并弹出确认框。
+    pub fn request_quit_guard(&mut self) -> bool {
+        if self.force_quit_approved {
+            return true;
+        }
+        if self.active_task_summary().is_some() {
+            self.quit_confirm_open = true;
+            return false;
+        }
+        self.quit_confirm_open = false;
+        true
+    }
+
+    pub fn start_app_usage_scan(&mut self) {
+        if self.app_usage_loading {
+            return;
+        }
+        self.app_usage_loading = true;
+        let paths: Vec<String> = self.apps.iter().filter(|a| a.path.ends_with(".app")).map(|a| a.path.clone()).collect();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let map = fxcore::fsutil::scan_app_usage_info(&paths);
+            let _ = tx.send(crate::worker::WorkerMsg::AppUsageLoaded(map));
+            if let Some(w) = waker { w.wake(); }
+        });
+    }
+
     pub fn select_app(&mut self, target: AppTarget) {
         self.selected_app = Some(target.clone());
         self.page = 0;
@@ -636,6 +709,16 @@ let mut app = Self {
         let Some(plan) = self.pending_exec.take() else { return };
         let Some(waker) = self.waker.clone() else { return };
         self.exec_running = true;
+        if let Some(t) = &plan.target {
+            self.exec_visual_name = t.name.clone();
+            self.exec_visual_path = t.path.clone();
+        } else {
+            self.exec_visual_name = plan.history_title.clone();
+            self.exec_visual_path = plan.items.iter().find_map(|it| match &it.action {
+                fxcore::models::RemovalAction::Path(p) if p.ends_with(".app") => Some(p.clone()),
+                _ => None,
+            }).unwrap_or_default();
+        }
         self.exec_cancel.store(false, Ordering::Relaxed);
         let cancel_flag = Arc::clone(&self.exec_cancel);
         self.exec_started_at = Some(Instant::now());
@@ -742,6 +825,33 @@ let mut app = Self {
                 if let Some(it) = self.dev.items.iter_mut().find(|i| i.id == id) {
                     it.size_bytes = size;
                     it.size_known = true;
+                }
+            }
+            WorkerMsg::ScanHubProgress { job_gen, cat, stage } => {
+                if job_gen != self.scan_hub.job_gen { return; }
+                self.scan_hub.active_cat = Some(cat);
+                self.scan_hub.stage = stage;
+            }
+            WorkerMsg::ScanHubCategoryDone { job_gen, category, entries } => {
+                if job_gen != self.scan_hub.job_gen { return; }
+                for e in &entries {
+                    if e.default_selected {
+                        self.scan_hub.checked.insert(e.id.clone());
+                    }
+                }
+                self.scan_hub.entries.extend(entries);
+                self.scan_hub.done_cats.insert(category);
+                if self.scan_hub.active_cat == Some(category) { self.scan_hub.active_cat = None; }
+            }
+            WorkerMsg::ScanHubFinished { job_gen } => {
+                if job_gen != self.scan_hub.job_gen { return; }
+                self.scan_hub.scanning = false;
+                self.scan_hub.started = true;
+                self.scan_hub.active_cat = None;
+                if self.scan_hub.cancel.load(Ordering::Relaxed) {
+                    self.scan_hub.stage = "已停止扫描（保留已发现的结果）".into();
+                } else {
+                    self.scan_hub.stage = format!("扫描完成：共发现 {} 项可整理内容", self.scan_hub.entries.len());
                 }
             }
             WorkerMsg::OrphanProgress { job_gen, stage, count } => {
@@ -1286,6 +1396,11 @@ let mut app = Self {
                     self.port.protocols.insert(k, v);
                 }
             }
+            WorkerMsg::AppUsageLoaded(map) => {
+                self.app_usage_map = map;
+                self.app_usage_loading = false;
+                self.app_usage_loaded = true;
+            }
             WorkerMsg::SocialRunningMap(m) => {
                 if !self.social_running_auto_paused {
                     self.social_running_cache = m;
@@ -1440,7 +1555,19 @@ let mut app = Self {
                             keep
                         });
                     }
+                    ExecKind::CleanScanAll => {
+                        self.scan_hub.on_clean_done(&report);
+                        // 让各专页下次进入时自动重扫最新磁盘状态，绝不残留已清掉的旧数据
+                        self.dev.started = false;
+                        self.agent_started = false;
+                        self.social_started = false;
+                        self.orphan_view.started = false;
+                        self.dep_slim.started = false;
+                        self.zombie_started = false;
+                    }
                 }
+                // 无论用户在哪个页面执行了清理，统一「扫描清理」页都同步剔除磁盘上已不存在的条目
+                self.scan_hub.prune_missing();
             }
         }
     }

@@ -1,3 +1,4 @@
+pub mod kit;
 pub mod dep_slim;
 pub mod modern_ui;
 pub mod agents;
@@ -21,3 +22,5 @@ pub mod brew_market;
 pub mod zombie;
 pub mod threads;
 pub mod dedup;
+pub mod scan_hub;
+pub mod home;

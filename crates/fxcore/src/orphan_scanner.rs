@@ -576,6 +576,87 @@ fn push_item(
     }
 }
 
+/// 统一孤儿残留全量扫描：无主残留 + pkg 考古（scan_orphans 内部已含）+ 引擎卸载残留 + Dock 失效图标。
+/// 供「孤儿残留」专页与「扫描清理」聚合页共用，保证两处数据口径完全一致。
+pub fn scan_all_orphan_items<F>(cancel: Arc<AtomicBool>, mut on_progress: F) -> Vec<OrphanItem>
+where
+    F: FnMut(&str, usize),
+{
+    let mut items = scan_orphans(Arc::clone(&cancel), |stage, count| on_progress(stage, count));
+    if cancel.load(Ordering::Relaxed) {
+        return items;
+    }
+
+    on_progress("正在排查虚拟化/容器引擎卸载残留…", items.len());
+    for m in crate::engine_residue::scan_orphaned_engine_residues() {
+        let li = m.leftover;
+        if items.iter().any(|x| !li.path.is_empty() && x.path == li.path) {
+            continue;
+        }
+        let plain_what = if li.path.starts_with("/private/etc/resolver") {
+            format!("{} 留下的本地域名解析配置（.local 域名指向已失效，删除不影响你正常上网和现有引擎）", m.engine_name)
+        } else if li.name.contains("Context") {
+            format!("{} 卸载后留在 Docker 配置里的无效条目（删掉后 docker context ls 不再冒出失效条目）", m.engine_name)
+        } else {
+            format!("{} 软件已经不在了，这是它留在主目录隐藏处的配置和日志残留", m.engine_name)
+        };
+        let mtime = fsutil::mtime_of(&li.path).unwrap_or(0);
+        items.push(OrphanItem {
+            id: li.id.clone(),
+            path: li.path.clone(),
+            name: li.name.clone(),
+            inferred_identifier: li.path.clone(),
+            size_bytes: li.size_bytes,
+            size_known: true,
+            reason: li.reason.clone(),
+            confidence: li.confidence,
+            needs_admin: li.needs_admin,
+            kind_label: "引擎卸载残留".to_string(),
+            verdict: 0,
+            plain_source: format!("{}（已卸载）", m.engine_name),
+            plain_what,
+            last_modified_ts: mtime,
+            action: crate::models::RemovalAction::Path(li.path.clone()),
+        });
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return items;
+    }
+    on_progress("正在检查 Dock 程序坞上的失效问号图标…", items.len());
+    for e in crate::dock_cleaner::scan_orphan_icons() {
+        if items.iter().any(|x| x.id == format!("dock:{}", e.local_path)) {
+            continue;
+        }
+        items.push(OrphanItem {
+            id: format!("dock:{}", e.local_path),
+            name: format!("{} 的失效图标", e.label),
+            path: String::new(),
+            inferred_identifier: e.local_path.clone(),
+            size_bytes: 0,
+            size_known: true,
+            reason: format!("Dock 磁贴指向 {} 但该 App 已不存在", e.local_path),
+            confidence: 0.98,
+            needs_admin: false,
+            kind_label: "Dock 图标".into(),
+            verdict: 0,
+            plain_source: e.label.clone(),
+            plain_what: format!("程序坞上还留着「{}」的图标，但应用本体已经不存在了（会显示成问号）。清理后自动从 Dock 移除，不影响其他图标。", e.label),
+            last_modified_ts: 0,
+            action: crate::models::RemovalAction::DockRemove(e.local_path),
+        });
+    }
+
+    items.sort_by(|a, b| {
+        a.verdict
+            .cmp(&b.verdict)
+            .then(b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal))
+            .then(b.size_bytes.cmp(&a.size_bytes))
+            .then(a.name.cmp(&b.name))
+    });
+    items
+}
+
 pub fn compute_orphan_sizes(paths: Vec<String>, cancel: Arc<AtomicBool>) -> Vec<(String, u64)> {
     fsutil::compute_sizes_parallel(paths, cancel, |_, _| {})
 }

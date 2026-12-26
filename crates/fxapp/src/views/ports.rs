@@ -46,10 +46,7 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     ui.column().w_fill().h_fill().px(20).py(14).gap(10).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.row().gap(10).items_center().children(|ui| {
-                ui.column().gap(2).children(|ui| {
-                    ui.text("端口与网络连接").font_bold().text_size(21);
-                    ui.text("每一扇敞开的窗口都在替你和世界对话").text_sm().muted();
-                });
+                ui.text("端口与网络").font_bold().text_size(20).line_height(26);
                 if external_count > 0 {
                     ui.badge(format!("⚠ 有 {} 个端口正被外部设备访问", external_count)).warning();
                 } else {
@@ -57,10 +54,10 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 }
             });
             ui.row().gap(10).items_center().children(|ui| {
-                let t_succ_c = ui.theme().success;
-                let t_acc_c = ui.theme().accent;
-                ui.text(format!("↓ {}", format_throughput(app.flow_monitor.rx_bps))).text_sm().font_semibold().mono().text_color(t_succ_c);
-                ui.text(format!("↑ {}", format_throughput(app.flow_monitor.tx_bps))).text_sm().font_semibold().mono().text_color(t_acc_c);
+                let t_succ_c = crate::theme::status_text_on_panels(ui.theme().success, ui.theme());
+                let t_acc_c = crate::theme::status_text_on_panels(ui.theme().accent, ui.theme());
+                ui.text(format!("↓ {}", format_throughput(app.flow_monitor.rx_bps))).text_size(13).mono().text_color(t_succ_c);
+                ui.text(format!("↑ {}", format_throughput(app.flow_monitor.tx_bps))).text_size(13).mono().text_color(t_acc_c);
                 if ui.button(if app.port.auto_refresh_paused { "继续自动刷新" } else { "暂停刷新" }).small().ghost().tooltip("锁定当前端口快照，方便慢慢查看详情（不影响手动刷新）").clicked() {
                     app.port.auto_refresh_paused = !app.port.auto_refresh_paused;
                 }
@@ -126,16 +123,15 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             })
         }).cloned().collect();
 
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.text(format!("端口与进程详情（{} 项）", filtered.len())).font_semibold().text_sm();
-            ui.text("点击「复制」按钮可一键复制完整命令或目录路径").text_sm().muted();
-        });
+        ui.text(format!("端口与进程详情（{} 项）", filtered.len())).text_size(13).font_medium();
 
-        ui.column().w_fill().h_fill().bordered().rounded_md().children(|ui| {
-            ui.scroll().w_fill().h_fill().px(10).py(4).children(|ui| {
-                for b in filtered.iter().take(120) {
-                    draw_port_detail_block(app, ui, b);
-                }
+        ui.column().w_fill().h_fill().children(|ui| {
+            ui.scroll().w_fill().h_fill().children(|ui| {
+                ui.column().w_fill().gap(10).pb(16).children(|ui| {
+                    for b in filtered.iter().take(120) {
+                        draw_port_detail_block(app, ui, b);
+                    }
+                });
             });
         });
     });
@@ -533,7 +529,7 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     }
 
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text("系统代理").text_sm().font_semibold();
+                        ui.text("系统代理").text_sm().font_medium();
                         if let Some(ref ps) = proxy_status {
                             if ps.enabled {
                                 ui.badge("已开启").warning();
@@ -548,15 +544,16 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
                     if show_direct_beacon {
                         if let Some(ref d) = direct_exit {
+                            let ip_c = crate::theme::status_text_on_panels(Color::hex(0x6EE7B7), ui.theme());
                             ui.text(format!("直连 IP：{} ({})", d.ip, d.place_text()))
-                                .text_sm().text_color(Color::hex(0x6EE7B7)).line_clamp(1).w_fill().tooltip(&d.place_text());
+                                .text_sm().text_color(ip_c).line_clamp(1).w_fill().tooltip(&d.place_text());
                         }
                     }
 
                     if let Some(pl) = lan_list.iter().find(|l| l.is_primary).or_else(|| lan_list.first()).cloned() {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
-                            ui.text("局域网").text_sm().font_semibold().muted();
-                            ui.text(&pl.ip).text_sm().mono().font_semibold();
+                            ui.text("局域网").text_sm().font_medium().muted();
+                            ui.text(&pl.ip).text_sm().mono().font_medium();
                             ui.text(format!("({})", pl.iface)).text_sm().muted();
                             ui.spacer();
                             if ui.button("复制").small().ghost().clicked() {
@@ -659,10 +656,11 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
     let mut toast_copy: Option<String> = None;
 
     // 端口主卡片
-    ui.column().w_fill().bordered().rounded_md().p(10).gap(7).children(|ui| {
+    let p_surf = ui.theme().surface;
+    ui.column().w_fill().bg(p_surf).rounded(14).p(12).gap(8).children(|ui| {
         // 第一行：端口 + 状态 + 实时流量
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(format!(":{} {}", b.port, b.proto)).font_bold().text_size(16).mono();
+            ui.text(format!(":{} {}", b.port, b.proto)).font_bold().text_size(15).mono();
             if b.state == "LISTEN" {
                 ui.badge("监听中").success();
             } else {
@@ -699,9 +697,9 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
             let mut open_url: Option<String> = None;
             let mut copy_cmd: Option<String> = None;
 
-            ui.column().w_fill().bordered().rounded_md().p(8).gap(6).children(|ui| {
+            ui.column().w_fill().bg_muted().rounded(10).p(10).gap(6).children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("协议分析").text_sm().font_semibold().w(54);
+                    ui.text("协议分析").text_sm().font_medium().w(54);
                     match info.kind {
                         fxcore::net_info::ProtocolKind::Http => { ui.badge(&info.badge_label).success(); }
                         fxcore::net_info::ProtocolKind::Https => { ui.badge(&info.badge_label).primary(); }
@@ -783,7 +781,7 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
             ui.column().w_fill().bg_muted().rounded_md().p(8).gap(5).children(|ui| {
                 // 进程头行
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text(format!("{}  (PID {})", p.name, p.pid)).font_semibold().text_sm();
+                    ui.text(format!("{}  (PID {})", p.name, p.pid)).font_medium().text_sm();
                     ui.text(format!("用户 {} · 内存 {}", p.user, format_bytes_local(p.rss_bytes))).text_sm().muted();
                     ui.spacer();
                     if p.protected {

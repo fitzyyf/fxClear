@@ -375,7 +375,7 @@ pub fn scan_social_items() -> Vec<SocialItem> {
                             if !out.iter().any(|o| o.path == db_path) {
                                 // 找到同级所有关联的 db 目录（同一目录内即 Messages1，整体搬移不拆散）
                                 out.push(SocialItem {
-                                    id: format!("social-wecom-chatdb-{}", idx),
+                                    id: format!("social-wecom-chatdb-{}", db_path),
                                     app_id: prof.app_id.into(),
                                     app_name: prof.app_name.into(),
                                     tier: SocialTier::ChatTextDatabase,
@@ -456,7 +456,7 @@ pub fn scan_social_items() -> Vec<SocialItem> {
                 if dbs.is_dir() {
                     let pstr = dbs.to_string_lossy().into_owned();
                     out.push(SocialItem {
-                        id: format!("social-wechat-chatdb-{}", i),
+                        id: format!("social-wechat-chatdb-{}", pstr),
                         app_id: prof.app_id.into(),
                         app_name: prof.app_name.into(),
                         tier: SocialTier::ChatTextDatabase,
@@ -482,7 +482,7 @@ pub fn scan_social_items() -> Vec<SocialItem> {
                                 if msg_d.is_dir() {
                                     let pstr = msg_d.to_string_lossy().into_owned();
                                     out.push(SocialItem {
-                                        id: format!("social-wx3-chatdb-{}", crate::safety::normalize(&pstr)),
+                                        id: format!("social-wx3-chatdb-{}", pstr),
                                         app_id: prof.app_id.into(), app_name: prof.app_name.into(), tier: SocialTier::ChatTextDatabase,
                                         title: "微信(旧版3.x) · 聊天数据库与媒体 (Message)".into(),
                                         detail: "旧版微信消息数据目录。建议优先用软件自带「存储空间管理」清理，避免损坏数据库。".into(),
@@ -576,7 +576,7 @@ fn push_if_safe(guard: &crate::safety::SafetyGuard, out: &mut Vec<SocialItem>, p
             return;
         }
     }
-    let id = format!("soc-{}-{}", prof.app_id, crate::safety::normalize(&format!("{}{}", title, path)));
+    let id = format!("soc-{}-{}", prof.app_id, path);
     out.push(SocialItem {
         id,
         app_id: prof.app_id.to_string(),
@@ -613,6 +613,26 @@ pub fn compute_social_sizes(items: &[SocialItem], cancel: Arc<AtomicBool>, on_it
             }
         }
         on_item(&it.id, sum);
+    }
+}
+
+#[cfg(test)]
+mod id_uniqueness_tests {
+    use super::*;
+
+    #[test]
+    fn push_if_safe_ids_do_not_collide_on_same_dir_name() {
+        let guard = crate::safety::SafetyGuard::system_default();
+        let prof = social_app_profiles().into_iter().find(|p| p.app_id == "wecom").expect("wecom profile");
+        let base = crate::safety::home_dir().join("Library/Containers/com.tencent.WeWorkMac/Data/Documents");
+        let mut out: Vec<SocialItem> = Vec::new();
+        // 不同父目录下同名 Publishsys（title 不同、最后一级目录名相同），id 必须不同
+        let p1 = base.join("fxc_test_prof_a/Publishsys");
+        let p2 = base.join("fxc_test_prof_b/Publishsys");
+        push_if_safe(&guard, &mut out, &prof, SocialTier::PureCache, "账号档案 #1 资源包", "测试", &p1.to_string_lossy(), vec![]);
+        push_if_safe(&guard, &mut out, &prof, SocialTier::PureCache, "账号档案 #2 资源包", "测试", &p2.to_string_lossy(), vec![]);
+        assert_eq!(out.len(), 2, "两个不同路径都应被收录（未被误判父子嵌套）");
+        assert_ne!(out[0].id, out[1].id, "不同路径的社交条目 id 绝不能因末级目录同名而碰撞");
     }
 }
 

@@ -2,8 +2,7 @@
 //! 所有纯计算函数独立可测，所有循环动画在用户关闭「温馨动效」后 0 重绘开销。
 
 use std::time::Instant;
-
-use cpui::{Color, ColorStop, GradientShape, Path, Rect, Ui};
+use cpui::{Color, Rect, Ui};
 
 pub const CELEBRATION_DURATION_SECS: f32 = 5.5;
 pub const PAGE_FADE_SECS: f32 = 0.26;
@@ -175,7 +174,6 @@ pub fn warm_message_for(freed_bytes: u64, is_restore: bool, seed: u64) -> (Strin
     (format!("{} · 释放 {}", title, amount_text), tip.to_string())
 }
 
-
 // ==================== 常驻暖心陪伴组件 ====================
 
 /// 当前本地小时（0~23，使用 libc localtime_r，不启动子进程）
@@ -209,6 +207,16 @@ pub fn companion_tip(page: usize, hour: u32, clean_count: usize, slot: u64) -> S
             "卸载软件时，藏得很深的配置也会帮你收干净",
             "把不用的软件请出去，电脑才能喘口气",
             "拖一个 App 进来，剩下的交给保险箱兜底",
+        ],
+        20 => &[
+            "点一下全面体检，我帮你把最该清的挑出来",
+            "保险箱兜底，怎么清都不怕误删",
+            "后台哨兵和自洁守护一直替你盯着呢",
+        ],
+        19 => &[
+            "一次扫遍所有角落，不用再挨个页面跑啦",
+            "默认只勾纯缓存，拿不准的我都替你留着让你点头",
+            "清完想反悔？保险箱里随时一键放回原处",
         ],
         2 | 10 => &[
             "开发缓存攒多了像衣柜塞太满，清一清就透气了",
@@ -266,59 +274,6 @@ pub fn companion_tip(page: usize, hour: u32, clean_count: usize, slot: u64) -> S
         return format!("{}", base);
     }
     base.to_string()
-}
-
-/// 品牌 Logo：暖金渐变圆角方 + 一滴清澈的小水珠（呼应「澄净」）
-pub fn draw_brand_logo(ui: &mut Ui<'_>) {
-    ui.canvas(30, 30).paint(|p| {
-        let warm_a = Color::hex(0xF6C177);
-        let warm_b = Color::hex(0xE07A52);
-        p.fill_gradient(
-            Rect::new(0.0, 0.0, 30.0, 30.0),
-            9.5,
-            GradientShape::Linear(160.0),
-            &[ColorStop::new(warm_a, 0.0), ColorStop::new(warm_b, 1.0)],
-        );
-
-        // 小水滴轮廓（顶部尖角 + 圆润底部）
-        let mut drop = Path::new();
-        drop.move_to(15.0, 6.2);
-        drop.quad_to(20.5, 13.8, 21.2, 17.0);
-        drop.quad_to(21.2, 23.4, 15.0, 23.4);
-        drop.quad_to(8.8, 23.4, 8.8, 17.0);
-        drop.quad_to(9.5, 13.8, 15.0, 6.2);
-        drop.close();
-        p.fill_path(&drop, cpui::FillRule::NonZero, Color::hex(0xFFF9F0));
-
-        // 水滴内一点暖色高光弧线
-        p.circle((12.6, 17.6), 1.7, 1.4, warm_b.alpha(0.55));
-    });
-}
-
-/// 陪伴球：呼吸暖光光晕 + 柔亮内核 + 两颗慢慢环绕的小星尘（46x46）
-pub fn draw_companion_orb(ui: &mut Ui<'_>, elapsed_secs: f32, animate: bool) {
-    let t = if animate { elapsed_secs } else { 0.0 };
-    let br = breath(t, 3.8);
-    let accent = ui.theme().accent;
-    ui.canvas(26, 26).paint(move |p| {
-        let cx = 13.0;
-        let cy = 13.0;
-        let halo_r = 11.5 + 1.0 * br;
-        p.fill_gradient(
-            Rect::new(cx - halo_r, cy - halo_r, halo_r * 2.0, halo_r * 2.0),
-            halo_r,
-            GradientShape::Radial,
-            &[
-                ColorStop::new(accent.alpha(0.34 + 0.14 * br), 0.0),
-                ColorStop::new(accent.alpha(0.12), 0.55),
-                ColorStop::new(accent.alpha(0.0), 1.0),
-            ],
-        );
-        let r_core = 5.8 + 0.5 * br;
-        p.rounded(Rect::new(cx - r_core, cy - r_core, r_core * 2.0, r_core * 2.0), r_core, Color::hex(WARM_GOLD));
-        let r_in = 3.4 + 0.3 * br;
-        p.rounded(Rect::new(cx - r_in, cy - r_in, r_in * 2.0, r_in * 2.0), r_in, Color::hex(WARM_CREAM));
-    });
 }
 
 // ==================== UI 绘制组件 ====================
@@ -391,7 +346,7 @@ pub fn render_celebration_banner(ui: &mut Ui<'_>, c: &CelebrationState, animate:
                     draw_warm_sun(ui, elapsed, animate);
 
                     ui.column().w_fill().gap(3).children(|ui| {
-                        ui.text(&c.headline).font_semibold().text_size(14);
+                        ui.text(&c.headline).font_medium().text_size(14);
                         if c.is_restore {
                             ui.badge("原样归位").success();
                         } else if c.freed_bytes >= 1024 * 1024 * 1024 {
@@ -474,7 +429,6 @@ mod tests {
         assert!(rtip.contains("原处") || rtip.contains("回家") || rtip.contains("位置"));
     }
 }
-
 
 #[cfg(test)]
 mod companion_tests {

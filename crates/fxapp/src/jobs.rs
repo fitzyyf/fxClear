@@ -28,67 +28,12 @@ impl FxClearApp {
         std::thread::spawn(move || {
             let tx_p = tx.clone();
             let w_p = waker.clone();
-            let items = fxcore::orphan_scanner::scan_orphans(Arc::clone(&cancel), move |stage, count| {
+            let items_with_eng = fxcore::orphan_scanner::scan_all_orphan_items(Arc::clone(&cancel), move |stage, count| {
                 let _ = tx_p.send(WorkerMsg::OrphanProgress { job_gen, stage: stage.to_string(), count });
                 w_p.wake();
             });
             if cancel.load(Ordering::Relaxed) {
                 return;
-            }
-            let mut items_with_eng = items.clone();
-            for m in fxcore::engine_residue::scan_orphaned_engine_residues() {
-                let li = m.leftover;
-                if items_with_eng.iter().any(|x| !li.path.is_empty() && x.path == li.path) {
-                    continue;
-                }
-                let plain_what = if li.path.starts_with("/private/etc/resolver") {
-                    format!("{} 留下的本地域名解析配置（.local 域名指向已失效，删除不影响你正常上网和现有引擎）", m.engine_name)
-                } else if li.name.contains("Context") {
-                    format!("{} 卸载后留在 Docker 配置里的无效条目（删掉后 docker context ls 不再冒出失效条目）", m.engine_name)
-                } else {
-                    format!("{} 软件已经不在了，这是它留在主目录隐藏处的配置和日志残留", m.engine_name)
-                };
-                let mtime = fxcore::fsutil::mtime_of(&li.path).unwrap_or(0);
-                items_with_eng.push(fxcore::models::OrphanItem {
-                    id: li.id.clone(),
-                    path: li.path.clone(),
-                    name: li.name.clone(),
-                    inferred_identifier: li.path.clone(),
-                    size_bytes: li.size_bytes,
-                    size_known: true,
-                    reason: li.reason.clone(),
-                    confidence: li.confidence,
-                    needs_admin: li.needs_admin,
-                    kind_label: "引擎卸载残留".to_string(),
-                    verdict: 0,
-                    plain_source: format!("{}（已卸载）", m.engine_name),
-                    plain_what,
-                    last_modified_ts: mtime,
-                    action: fxcore::models::RemovalAction::Path(li.path.clone()),
-                });
-            }
-            // 把 Dock 失效问号图标也统一并入 OrphanItem（action = DockRemove(本地路径)）
-            if !cancel.load(Ordering::Relaxed) {
-                for e in fxcore::dock_cleaner::scan_orphan_icons() {
-                    if items_with_eng.iter().any(|x| x.id == format!("dock:{}", e.local_path)) { continue; }
-                    items_with_eng.push(fxcore::models::OrphanItem {
-                        id: format!("dock:{}", e.local_path),
-                        name: format!("{} 的失效图标", e.label),
-                        path: String::new(),
-                        inferred_identifier: e.local_path.clone(),
-                        size_bytes: 0,
-                        size_known: true,
-                        reason: format!("Dock 磁贴指向 {} 但该 App 已不存在", e.local_path),
-                        confidence: 0.98,
-                        needs_admin: false,
-                        kind_label: "Dock 图标".into(),
-                        verdict: 0,
-                        plain_source: e.label.clone(),
-                        plain_what: format!("程序坞上还留着「{}」的图标，但应用本体已经不存在了（会显示成问号）。清理后自动从 Dock 移除，不影响其他图标。", e.label),
-                        last_modified_ts: 0,
-                        action: fxcore::models::RemovalAction::DockRemove(e.local_path),
-                    });
-                }
             }
             let _ = tx.send(WorkerMsg::OrphansLoaded { job_gen, items: items_with_eng.clone() });
             waker.wake();
@@ -103,6 +48,64 @@ impl FxClearApp {
             }
             waker.wake();
         });
+    }
+
+    /// 启动「扫描清理」聚合扫描：按启用类别依次在后台线程扫描，每完成一类立即流式推送上屏。
+    pub fn start_scan_hub(&mut self) {
+        let Some(waker) = self.waker.clone() else { return };
+        if self.exec_running { return; }
+        self.scan_hub.cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_hub.cancel = Arc::clone(&cancel);
+        self.scan_hub.job_gen += 1;
+        let job_gen = self.scan_hub.job_gen;
+        self.scan_hub.started = true;
+        self.scan_hub.scanning = true;
+        self.scan_hub.done_cats.clear();
+        self.scan_hub.entries.clear();
+        self.scan_hub.checked.clear();
+        self.scan_hub.pending_clean_ids.clear();
+        self.scan_hub.show_all = false;
+        self.scan_hub.expanded.clear();
+
+        let cats: Vec<fxcore::scan_hub::ScanCategory> = fxcore::scan_hub::ScanCategory::all()
+            .into_iter()
+            .filter(|c| self.scan_hub.enabled[c.index()])
+            .collect();
+        self.scan_hub.stage = if cats.is_empty() { "请至少勾选一个扫描范围".into() } else { "正在准备扫描…".into() };
+        if cats.is_empty() {
+            self.scan_hub.scanning = false;
+            return;
+        }
+
+        let tx = self.tx.clone();
+        let opts = fxcore::scan_hub::ScanHubOptions {
+            agent_retention_days: self.agent_retention_days.max(1),
+            ..Default::default()
+        };
+        std::thread::spawn(move || {
+            let total_cats = cats.len();
+            for (idx, cat) in cats.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) { break; }
+                let prefix = format!("({}/{}) {}", idx + 1, total_cats, cat.title());
+                let tx_p = tx.clone();
+                let w_p = waker.clone();
+                let entries = fxcore::scan_hub::scan_one_category(cat, &opts, &cancel, &move |sub: &str| {
+                    let _ = tx_p.send(WorkerMsg::ScanHubProgress { job_gen, cat, stage: format!("{prefix}：{sub}") });
+                    w_p.wake();
+                });
+                if cancel.load(Ordering::Relaxed) { break; }
+                let _ = tx.send(WorkerMsg::ScanHubCategoryDone { job_gen, category: cat, entries });
+                waker.wake();
+            }
+            let _ = tx.send(WorkerMsg::ScanHubFinished { job_gen });
+            waker.wake();
+        });
+    }
+
+    pub fn cancel_scan_hub(&mut self) {
+        self.scan_hub.cancel.store(true, Ordering::Relaxed);
+        self.scan_hub.stage = "正在停止扫描…".into();
     }
 
     pub fn save_cfg(&mut self) {

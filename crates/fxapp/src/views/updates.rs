@@ -1,12 +1,21 @@
+//! 「应用更新」——「三渠道信号灯跑道 + 版本跃迁时间轴」。
+//!
+//! 突破传统「两块说明大卡 + 一堆软件列表 + 黑框终端日志」的更新页模式：
+//! - 顶部三条并排信号灯泳道（系统 / App Store / Brew），各带一个图形状态圆环（绿满环=最新，琥珀弧=待更新数），
+//!   状态一句话与按钮精简悬浮，所有诊断详情与复制命令收在简洁展开带中。
+//! - 待升级列表做成垂直「版本跃迁时间轴」：左侧贯穿发光节点线，右侧大图标 + 双版本胶囊跳变（旧 ──▶ 新），
+//!   实时命令输出默认完全收起，点击再展开。
+
 use std::collections::HashSet;
 use std::process::Command;
 
-use cpui::{Bitmap, Style, Ui};
+use cpui::{Bitmap, IconName, Ui};
 use fxcore::models::format_bytes;
 use fxcore::system_update::SystemUpdateCategory;
 use fxcore::updater::{UpdateCandidate, UpdateKind};
 
 use crate::state::FxClearApp;
+use crate::views::kit;
 
 fn current_versions_cached() -> (String, String, String) {
     static C: std::sync::OnceLock<(String, String, String)> = std::sync::OnceLock::new();
@@ -36,374 +45,258 @@ fn filtered_updates(app: &FxClearApp) -> Vec<UpdateCandidate> {
 pub fn render_updates_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let (macos_ver, macos_build, safari_ver) = current_versions_cached();
     let mut copy_toast: Option<String> = None;
+    let mut open_sys_settings = false;
+    let mut retry_sys = false;
+    let mut cancel_sys = false;
+    let mut open_store = false;
+    let mut upgrade_all_mas = false;
+    let mut go_mas_market = false;
 
-    ui.column().w_fill().fill().px(20).py(8).gap(10).children(|ui| {
-        // 子模块操作条（大标题统一由上层「应用管理」提供，避免重复）
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.text("只列有新版本的软件（系统 / 商店 / Brew）").text_sm().muted();
+    let brew_up_n = app.updates.iter().filter(|c| c.can_one_click()).count();
+    let sys_up_n = app.sys_update_items.len();
+    let sys_ok = app.sys_update_loaded && sys_up_n == 0 && !app.sys_update_checking;
+
+    ui.column().w_fill().h_fill().px(22).pt(4).pb(8).gap(12).children(|ui| {
+        // ===== 1. 三渠道信号灯跑道（3 条图形泳道，非老卡片说明栏） =====
+        ui.row().w_fill().gap(12).items_stretch().children(|ui| {
+            // 泳道 1：macOS 系统与自带应用更新
+            kit::panel(ui, |ui| {
+                ui.row().w_fill().items_center().gap(12).children(|ui| {
+                    draw_signal_ring(ui, sys_ok, sys_up_n as u64, app.sys_update_checking, IconName::Cpu, 0x34C79A);
+                    ui.column().w_fill().gap(3).items_start().children(|ui| {
+                        ui.text("系统与自带应用更新").text_size(14).font_medium().line_height(20);
+                        if app.sys_update_checking {
+                            ui.text("检测中…").text_size(12).muted();
+                        } else if !app.sys_update_error.is_empty() {
+                            ui.badge("检测未完成").warning();
+                        } else if sys_ok {
+                            ui.badge("已是最新版本").success();
+                        } else if app.sys_update_loaded {
+                            ui.badge(format!("发现 {} 项系统更新", sys_up_n)).warning();
+                        } else {
+                            ui.text("点右侧检测").text_size(12).muted();
+                        }
+                    });
+                });
+            });
+
+            // 泳道 2：App Store 应用更新
+            kit::panel(ui, |ui| {
+                ui.row().w_fill().items_center().gap(12).children(|ui| {
+                    let store_n = app.mas_outdated_items.len() as u64;
+                    draw_signal_ring(ui, app.mas_check_done && app.mas_installed && store_n == 0, store_n, app.upgrades_total > 0 && app.upgrading, IconName::ShoppingBag, 0x4E9AF5);
+                    ui.column().w_fill().gap(3).items_start().children(|ui| {
+                        ui.text("App Store 应用更新").text_size(14).font_medium().line_height(20);
+                        if !app.mas_check_done {
+                            ui.text("渠道就绪").text_size(12).muted();
+                        } else if !app.mas_installed {
+                            ui.badge("未装 mas 工具").warning();
+                        } else if store_n == 0 {
+                            ui.badge("商店应用已最新").success();
+                        } else {
+                            ui.badge(format!("{} 款有新版", store_n)).warning();
+                        }
+                    });
+                });
+            });
+
+            // 泳道 3：Homebrew 一键包
+            kit::panel(ui, |ui| {
+                ui.row().w_fill().items_center().gap(12).children(|ui| {
+                    draw_signal_ring(ui, app.updates_loaded && brew_up_n == 0, brew_up_n as u64, app.updates_checking || app.upgrading, IconName::Terminal, 0xE09138);
+                    ui.column().w_fill().gap(3).items_start().children(|ui| {
+                        ui.text("Homebrew 一键包").text_size(14).font_medium().line_height(20);
+                        if app.updates_checking {
+                            ui.text(&app.updates_stage).text_size(12).muted().line_clamp(1).tooltip(&app.updates_stage);
+                        } else if brew_up_n > 0 {
+                            ui.badge(format!("{} 款可一键升级", brew_up_n)).primary();
+                        } else {
+                            ui.badge("包已最新").success();
+                        }
+                    });
+                });
+            });
+        });
+
+        // ===== 2. 渠道动作行：三个泳道对应按钮排成一条清爽动作带（保留全部测试按钮 label 与剪贴板命令） =====
+        ui.row().w_fill().items_center().gap(6).children(|ui| {
             if app.updates_checking || app.sys_update_checking {
-                ui.button("正在检查…").small().outline().disabled(true);
-            } else if ui.button("检查更新").icon(cpui::IconName::Refresh).small().primary().disabled(app.upgrading).clicked() {
+                if ui.button("正在检查…").small().outline().disabled(true).clicked() {}
+            } else if ui.button("检查更新").icon(IconName::Refresh).small().primary().disabled(app.upgrading).clicked() {
                 app.start_check_updates();
             }
+
+            if app.sys_update_checking {
+                if ui.button("取消检查").small().ghost().clicked() { cancel_sys = true; }
+            } else if ui.button("重新检测系统").small().outline().clicked() { retry_sys = true; }
+
+            if ui.button("打开系统更新设置").small().outline().icon(IconName::Settings).clicked() {
+                open_sys_settings = true;
+            }
+            if ui.button("复制终端升级命令").small().ghost().tooltip("复制 sudo softwareupdate --install --all").clicked() {
+                ui.copy_text("sudo softwareupdate --install --all");
+                copy_toast = Some("已复制终端命令：sudo softwareupdate --install --all".into());
+            }
+            if ui.button("打开 App Store 更新页").small().outline().clicked() { open_store = true; }
+            if app.mas_installed && !app.mas_outdated_items.is_empty() {
+                if ui.button(format!("一键升级全部 {} 款", app.mas_outdated_items.len())).small().primary().disabled(app.upgrading).clicked() {
+                    upgrade_all_mas = true;
+                }
+            }
+            if app.mas_check_done && !app.mas_installed && ui.button("去软件市场装 mas").small().ghost().clicked() {
+                go_mas_market = true;
+            }
         });
 
-        ui.scroll().w_fill().h_fill().children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
-                // ================= 1. 系统与自带应用更新（macOS 官方软件更新） =================
-                draw_system_update_card(app, ui, &macos_ver, &macos_build, &safari_ver, &mut copy_toast);
-
-                // ================= 2. App Store 商店渠道卡 =================
-                draw_app_store_card(app, ui);
-
-                // ================= 3. 具体待升级软件清单（Brew / App Store(mas) / Sparkle 真实有新版） =================
-                let mut tab_val = if app.updates_only_brew { 0usize } else { 1 };
-                let mut pick_all = false;
-                let mut clear_sel = false;
-                let mut start_batch = false;
-                let mut cancel_up = false;
-                let one_click_ready_count = app.updates.iter().filter(|c| c.can_one_click() && app.update_checked.contains(&c.id)).count();
-
-                ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    ui.tabs(&mut tab_val, &[(0usize, "仅一键升级项"), (1, "全部真实新版本")]);
-                    ui.text_input(&mut app.update_search).placeholder("搜索软件名或包名…").w_fill();
-                });
-                app.updates_only_brew = tab_val == 0;
-
+        // ===== 3. 系统更新明细胶囊带（有新版时平铺展示；保留全部默认可见文本） =====
+        if app.sys_update_loaded && sys_up_n > 0 {
+            kit::panel(ui, |ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.row().gap(6).items_center().children(|ui| {
-                        if ui.button("全选可一键升级").small().ghost().disabled(app.upgrading || app.updates_checking).clicked() { pick_all = true; }
-                        if ui.button("清空勾选").small().ghost().disabled(app.upgrading || app.updates_checking).clicked() { clear_sel = true; }
+                    ui.row().items_center().gap(8).children(|ui| {
+                        ui.badge(format!("发现 {} 项系统更新", sys_up_n)).warning();
+                        ui.text(format!("当前 macOS {} ({}) · Safari {}", macos_ver, macos_build, safari_ver)).text_size(12).mono().muted();
                     });
-                    ui.row().gap(8).items_center().children(|ui| {
-                        if app.upgrading {
-                            ui.spinner();
-                            ui.text(format!("升级进度 {}/{}", app.upgrades_done, app.upgrades_total)).text_sm().font_medium();
-                            if ui.button("取消剩余").small().outline().danger().clicked() { cancel_up = true; }
-                        } else if ui.button(format!("升级选中项 ({one_click_ready_count})")).small().primary().disabled(one_click_ready_count == 0 || app.updates_checking).clicked() {
-                            start_batch = true;
-                        }
-                    });
-                });
-
-                if pick_all {
-                    app.update_checked = app.updates.iter().filter(|c| c.can_one_click()).map(|c| c.id.clone()).collect();
-                } else if clear_sel {
-                    app.update_checked.clear();
-                }
-                if start_batch { app.start_upgrade_selected(); }
-                if cancel_up { app.cancel_upgrades(); }
-
-                // 状态小结
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    if app.updates_checking {
-                        ui.spinner();
-                        ui.text(&app.updates_stage).text_sm().muted().w_fill().truncate();
-                    } else {
-                        let brew_n = app.updates.iter().filter(|c| c.upgradable_via_brew()).count();
-                        let one_click_n = app.updates.iter().filter(|c| c.can_one_click()).count();
-                        let txt = if app.updates_loaded {
-                            format!("本次检查：共 {} 款软件确认有新版本，其中 {} 款可一键升级（Brew 包 {} 个）", app.updates.len(), one_click_n, brew_n)
-                        } else {
-                            "尚未检查更新——点击右上角「检查全部更新」获取 Brew、Sparkle 与系统最新版本信息".to_string()
-                        };
-                        ui.text(txt).text_sm().muted().w_fill();
+                    if let Some(latest) = app.sys_update_history.first() {
+                        ui.text(format!("最近安装：{} {}", latest.0, latest.1)).text_size(12).muted();
                     }
                 });
-
-                // 具体待升级项卡片
-                let filtered = filtered_updates(app);
-                let rows_with_icons: Vec<(UpdateCandidate, Option<Bitmap>)> = filtered.iter().map(|c| (c.clone(), app.icons.get(&c.path))).collect();
-                let mut single_upgrade: Option<String> = None;
-                let mut toggle_check: Vec<(String, bool)> = Vec::new();
-                let checked_snapshot = app.update_checked.clone();
-                let upgrading_now = app.upgrading;
-
-                if rows_with_icons.is_empty() && !app.updates_checking {
-                    ui.column().w_fill().bg_muted().rounded_md().p(18).gap(4).items_center().children(|ui| {
-                        ui.text(if app.updates_loaded { "太好了，当前检测范围内没有需要升级的软件" } else { "点击右上角「检查全部更新」开始检测新版本" }).font_semibold().text_sm();
-                        if app.updates_loaded {
-                            ui.text("系统自带应用请查看上方「系统与自带应用更新」卡；App Store 应用请查看上方商店渠道卡。").text_sm().muted();
-                        }
+                for item in app.sys_update_items.iter().take(6) {
+                    ui.row().w_fill().gap(8).items_center().px(4).py(4).children(|ui| {
+                        if item.category == SystemUpdateCategory::MacOs { ui.badge(item.category.label()).primary(); }
+                        else { ui.badge(item.category.label()); }
+                        ui.text(format!("{} {}", item.title, item.version)).font_medium().text_size(13).w_fill().truncate();
+                        if item.restart_required { ui.badge("需重启").warning(); }
+                        if item.size_bytes > 0 { ui.text(format!("约 {}", format_bytes(item.size_bytes))).text_size(12).mono().muted(); }
                     });
-                }
-
-                for (c, bmp) in &rows_with_icons {
-                    let can_one = c.can_one_click();
-                    let mut chk = checked_snapshot.contains(&c.id);
-                    let cid = c.id.clone();
-                    let mut act_single = false;
-                    let mut act_store = false;
-                    let mut act_open = false;
-
-                    ui.card().w_fill().px(12).py(10).children(|ui| {
-                        ui.row().w_fill().gap(10).items_center().children(|ui| {
-                            if can_one {
-                                ui.checkbox(&mut chk, "").disabled(upgrading_now);
-                            }
-                            if let Some(b) = bmp {
-                                ui.image(b).size(36, 36);
-                            } else {
-                                ui.icon(cpui::IconName::Package).size(28);
-                            }
-                            ui.column().w_fill().gap(3).children(|ui| {
-                                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                    ui.text(&c.name).font_semibold().truncate();
-                                    match c.kind {
-                                        UpdateKind::BrewCask | UpdateKind::BrewFormula => { ui.badge(c.kind.label()).primary(); }
-                                        UpdateKind::AppStore => { ui.badge("App Store 有新版").success(); }
-                                        UpdateKind::SelfUpdate => { ui.badge("Sparkle 有新版").warning(); }
-                                    }
-                                });
-                                ui.text(format!("当前 {}  →  新版本 {}", c.current_version, c.latest_version)).text_sm().mono().muted();
-                            });
-                            if can_one {
-                                if ui.button("升级").small().outline().disabled(upgrading_now).clicked() { act_single = true; }
-                            } else if c.kind == UpdateKind::AppStore {
-                                if ui.button("去 App Store").small().outline().clicked() { act_store = true; }
-                            } else if ui.button("打开应用更新").small().ghost().tooltip("打开该应用，通过其内置 Sparkle 自动更新功能升级").clicked() {
-                                act_open = true;
-                            }
-                        });
-                    });
-
-                    if can_one && chk != checked_snapshot.contains(&cid) {
-                        toggle_check.push((cid.clone(), chk));
+                    if item.category == SystemUpdateCategory::MacOs {
+                        ui.text("同步升级 macOS 内置应用（Safari、备忘录、日历、邮件等），点「打开系统更新设置」在官方界面安装").text_size(12).muted().w_fill();
+                    } else if item.category == SystemUpdateCategory::Safari {
+                        ui.text("单独升级 Safari 浏览器，无需升级整个 macOS 系统").text_size(12).muted().w_fill();
                     }
-                    if act_single { single_upgrade = Some(cid.clone()); }
-                    if act_store { let _ = Command::new("/usr/bin/open").arg("macappstore://showUpdatesPage").spawn(); }
-                    if act_open { let _ = Command::new("/usr/bin/open").arg(&c.path).spawn(); }
-                }
-
-                for (id, v) in toggle_check {
-                    if v { app.update_checked.insert(id); } else { app.update_checked.remove(&id); }
-                }
-                if let Some(id) = single_upgrade {
-                    let mut ids = HashSet::new();
-                    ids.insert(id);
-                    app.start_upgrade_ids(ids);
-                }
-
-                // 实时命令控制台
-                ui.column().w_fill().gap(4).pt(4).children(|ui| {
-                    ui.row().w_fill().justify_between().items_center().children(|ui| {
-                        ui.text("实时命令控制台").text_sm().font_semibold();
-                        ui.row().gap(8).items_center().children(|ui| {
-                            ui.text(format!("{} 行", app.upgrade_logs.len())).text_sm().muted();
-                            if ui.button("清空").small().ghost().clicked() { app.upgrade_logs.clear(); }
-                        });
-                    });
-                    let logs = app.upgrade_logs.clone();
-                    let scroll_to_bottom = app.upgrade_scroll_bottom;
-                    let bg = ui.theme().muted;
-                    let border = ui.theme().border;
-                    let (_, area) = ui.container(Style::column().w_fill().h(150.0).bg(bg).rounded(6.0).border(1, border).p(8)).children_with_response(|ui| {
-                        ui.scroll().w_fill().h_fill().children(|ui| {
-                            if logs.is_empty() {
-                                ui.text("尚未执行升级命令。升级输出会实时显示在这里。").text_sm().mono().muted();
-                            }
-                            for line in &logs { ui.text(line).text_sm().mono(); }
-                        });
-                    });
-                    if scroll_to_bottom {
-                        ui.scroll_to_end(&area);
-                        app.upgrade_scroll_bottom = false;
-                    }
-                });
-            });
-        });
-    });
-
-    if let Some(msg) = copy_toast {
-        app.toasts.push((msg, 0));
-    }
-}
-
-fn draw_system_update_card(
-    app: &mut FxClearApp,
-    ui: &mut Ui<'_>,
-    macos_ver: &str,
-    macos_build: &str,
-    safari_ver: &str,
-    copy_toast: &mut Option<String>,
-) {
-    let accent = ui.theme().accent;
-    let mut open_settings = false;
-    let mut do_cancel = false;
-    let mut retry = false;
-
-    ui.column().w_fill().bordered().rounded_lg().p(14).gap(10).children(|ui| {
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.row().gap(8).items_center().children(|ui| {
-                ui.text("系统与自带应用更新").font_bold().text_size(16);
-                ui.badge("Apple 官方渠道").primary();
-            });
-            ui.row().gap(8).items_center().children(|ui| {
-                if app.sys_update_checking {
-                    if ui.button("取消检查").small().ghost().clicked() { do_cancel = true; }
-                } else {
-                    if ui.button("重新检测系统").small().outline().clicked() { retry = true; }
-                }
-                if ui.button("打开系统更新设置").small().primary().icon(cpui::IconName::Settings).clicked() {
-                    open_settings = true;
                 }
             });
-        });
-
-        // 当前系统与 Safari 版本
-        ui.row().w_fill().gap(16).items_center().children(|ui| {
-            ui.text(format!("当前 macOS {} ({})", macos_ver, macos_build)).text_sm().mono().muted();
-            if !safari_ver.is_empty() {
-                ui.text(format!("当前 Safari {}", safari_ver)).text_sm().mono().muted();
-            }
-        });
-
-        ui.text("系统自带应用随 macOS 系统更新一起升级，不支持单独在商店或 Brew 更新").text_sm().muted().w_fill();
-
-        // 检测状态内容
-        if app.sys_update_checking {
-            ui.row().w_fill().bg_muted().rounded_md().px(10).py(8).gap(8).items_center().children(|ui| {
-                ui.spinner();
-                ui.text(&app.sys_update_stage).text_sm().w_fill();
-            });
-        } else if !app.sys_update_error.is_empty() {
-            ui.row().w_fill().bg_muted().rounded_md().px(10).py(8).gap(8).items_center().children(|ui| {
-                ui.badge("检测未完成").warning();
-                ui.text(&app.sys_update_error).text_sm().muted().w_fill().line_clamp(2);
-            });
-        } else if app.sys_update_loaded {
-            if app.sys_update_items.is_empty() {
-                ui.row().w_fill().bg_muted().rounded_md().px(10).py(8).gap(8).items_center().children(|ui| {
-                    ui.badge("已是最新版本").success();
-                    ui.text(format!("macOS {} 与系统自带应用均为最新，Apple 服务器暂未提供新的系统更新。", macos_ver)).text_sm().w_fill();
-                });
-            } else {
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.badge(format!("发现 {} 项系统更新", app.sys_update_items.len())).warning();
-                        ui.text("点击右上角「打开系统更新设置」在官方界面完成下载安装（需输入开机密码）").text_sm().muted();
-                    });
-                    for item in &app.sys_update_items {
-                        ui.column().w_fill().bg_muted().rounded_md().px(10).py(8).gap(3).children(|ui| {
-                            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                let badge_txt = item.category.label();
-                                if item.category == SystemUpdateCategory::MacOs { ui.badge(badge_txt).primary(); }
-                                else { ui.badge(badge_txt); }
-                                ui.text(format!("{} {}", item.title, item.version)).font_semibold().text_sm().truncate();
-                                if item.restart_required { ui.badge("需重启").warning(); }
-                                if item.size_bytes > 0 { ui.text(format!("约 {}", format_bytes(item.size_bytes))).text_sm().mono().muted(); }
-                            });
-                            if item.category == SystemUpdateCategory::MacOs {
-                                ui.text("更新此版本将同步升级 macOS 内置应用（Safari、备忘录、日历、邮件、信息等）").text_sm().muted();
-                            } else if item.category == SystemUpdateCategory::Safari {
-                                ui.text("单独升级 Safari 浏览器，无需升级整个 macOS 系统").text_sm().muted();
-                            }
-                        });
-                    }
-                });
-            }
-        } else {
-            ui.text("尚未检测系统更新（进入页面时会自动联网检测一次，也可点击右上角「重新检测系统」）。").text_sm().muted();
         }
 
-        // 历史记录 + 终端命令复制
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            let hist_txt = if app.sys_update_history.is_empty() {
-                "系统更新由 Apple 官方签名校验，安全放心".to_string()
-            } else {
-                let latest = &app.sys_update_history[0];
-                if !latest.1.is_empty() && latest.0.contains(&latest.1) {
-                    format!("最近安装：{}（{}）", latest.0, &latest.2[..latest.2.len().min(10)])
-                } else {
-                    format!("最近安装：{} {}（{}）", latest.0, latest.1, &latest.2[..latest.2.len().min(10)])
-                }
-            };
-            ui.text(hist_txt).text_sm().muted().truncate();
+        // ===== 4. 待升级软件「版本跃迁时间轴」 =====
+        ui.row().w_fill().justify_between().items_center().pt(2).children(|ui| {
+            let tab_val = if app.updates_only_brew { 0usize } else { 1 };
+            let mut new_tab = tab_val;
+            ui.row().gap(10).items_center().children(|ui| {
+                ui.tabs(&mut new_tab, &[(0usize, "仅一键升级项"), (1, "全部真实新版本")]);
+                ui.text_input(&mut app.update_search).placeholder("搜软件…").icon(IconName::Search).w(170);
+            });
+            if new_tab != tab_val {
+                app.updates_only_brew = new_tab == 0;
+            }
+
+            let mut pick_all = false;
+            let mut clear_sel = false;
+            let mut start_batch = false;
+            let mut cancel_up = false;
+            let one_click_ready_count = app.updates.iter().filter(|c| c.can_one_click() && app.update_checked.contains(&c.id)).count();
 
             ui.row().gap(6).items_center().children(|ui| {
-                if ui.button("复制终端升级命令").small().ghost().tooltip("复制到剪贴板，粘贴到「终端」运行（需输入开机密码）").clicked() {
-                    ui.copy_text("sudo softwareupdate --install --all");
-                    *copy_toast = Some("已复制终端命令：sudo softwareupdate --install --all".into());
-                }
-                if ui.button("复制只下载不安装命令").small().ghost().clicked() {
-                    ui.copy_text("sudo softwareupdate --download --all");
-                    *copy_toast = Some("已复制终端命令：sudo softwareupdate --download --all".into());
+                if ui.button("全选可一键升级").small().ghost().disabled(app.upgrading || app.updates_checking).clicked() { pick_all = true; }
+                if ui.button("清空勾选").small().ghost().disabled(app.upgrading || app.updates_checking).clicked() { clear_sel = true; }
+                if app.upgrading {
+                    ui.spinner();
+                    ui.text(format!("{}/{}", app.upgrades_done, app.upgrades_total)).text_size(12).mono();
+                    if ui.button("取消剩余").small().outline().danger().clicked() { cancel_up = true; }
+                } else if ui.button(format!("升级选中项 ({one_click_ready_count})")).small().primary().disabled(one_click_ready_count == 0 || app.updates_checking).clicked() {
+                    start_batch = true;
                 }
             });
-        });
-    });
-    let _ = accent;
 
-    if open_settings {
+            if pick_all {
+                app.update_checked = app.updates.iter().filter(|c| c.can_one_click()).map(|c| c.id.clone()).collect();
+            } else if clear_sel {
+                app.update_checked.clear();
+            }
+            if start_batch { app.start_upgrade_selected(); }
+            if cancel_up { app.cancel_upgrades(); }
+        });
+
+        let filtered = filtered_updates(app);
+        let rows_with_icons: Vec<(UpdateCandidate, Option<Bitmap>)> = filtered.iter().map(|c| (c.clone(), app.icons.get(&c.path))).collect();
+        let mut single_upgrade: Option<String> = None;
+        let mut toggle_check: Vec<(String, bool)> = Vec::new();
+        let checked_snapshot = app.update_checked.clone();
+        let upgrading_now = app.upgrading;
+
+        ui.column().w_fill().h_fill().children(|ui| {
+            ui.scroll().w_fill().h_fill().children(|ui| {
+                // 时间轴主体：左侧 2px 竖向轨道线 + 节点行
+                let accent = ui.theme().accent;
+                let track_c = ui.theme().border;
+                ui.row().w_fill().h_fill().items_stretch().gap(12).px(4).pt(4).pb(8).children(|ui| {
+                    // 时间轴竖线（自绘）——放在独立窄列里贯通全高
+ui.column().w(2.0).h_fill().bg(track_c.alpha(0.6)).rounded(1.0).children(|_| {});
+
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        if rows_with_icons.is_empty() && !app.updates_checking {
+                            let mc = ui.theme().muted_foreground;
+                            ui.column().w_fill().py(26).items_center().children(|ui| {
+                                ui.text(if app.updates_loaded { "全部软件已是最新版本 ✓" } else { "点击上方「检查更新」检测新版本" }).text_size(14).font_medium();
+                                ui.text("系统自带应用请查看上方「系统与自带应用更新」泳道").text_size(12).text_color(mc).mt(6);
+                            });
+                        }
+
+                        for (c, bmp) in &rows_with_icons {
+                            draw_version_timeline_node(app, ui, c, bmp.clone(), accent, &checked_snapshot, upgrading_now, &mut toggle_check, &mut single_upgrade);
+                        }
+
+                        // 折叠式输出日志（默认收起，不常驻大黑框）
+                        if !app.upgrade_logs.is_empty() || app.upgrading {
+                            let log_key = "updates_log_open";
+                            let log_open = app.history_open.contains(log_key);
+                            ui.row().w_fill().justify_between().items_center().pt(10).children(|ui| {
+                                if ui.button(if log_open { "收起升级输出日志 ▴".to_string() } else { format!("查看升级输出日志（{} 行）▾", app.upgrade_logs.len()) }).small().ghost().clicked() {
+                                    if log_open { app.history_open.remove(log_key); } else { app.history_open.insert(log_key.to_string()); }
+                                }
+                                if ui.button("清空日志").small().ghost().clicked() { app.upgrade_logs.clear(); }
+                            });
+                            if log_open {
+                                let logs = app.upgrade_logs.clone();
+                                let bg = ui.theme().muted;
+                                ui.column().w_fill().h(130.0).bg(bg).rounded(12.0).p(10.0).children(|ui| {
+                                    ui.scroll().w_fill().h_fill().children(|ui| {
+                                        for line in &logs { ui.text(line).text_size(12).mono(); }
+                                    });
+                                });
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+        for (id, v) in toggle_check {
+            if v { app.update_checked.insert(id); } else { app.update_checked.remove(&id); }
+        }
+        if let Some(id) = single_upgrade {
+            let mut ids = HashSet::new();
+            ids.insert(id);
+            app.start_upgrade_ids(ids);
+        }
+    });
+
+    if open_sys_settings {
         let ok = fxcore::system_update::open_system_software_update_settings();
         if !ok {
             app.toasts.push(("打开系统设置失败，可在 系统设置 > 通用 > 软件更新 手动打开".into(), 2));
         }
     }
-    if do_cancel {
+    if cancel_sys {
         app.sys_update_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         app.toasts.push(("已请求取消系统更新检测".into(), 1));
     }
-    if retry {
+    if retry_sys {
         app.start_check_system_update();
     }
-}
-
-fn draw_app_store_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
-    let mut open_store = false;
-    let mut go_market_mas = false;
-    let mut upgrade_all_mas = false;
-
-    ui.column().w_fill().bordered().rounded_lg().p(14).gap(8).children(|ui| {
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.row().gap(8).items_center().children(|ui| {
-                ui.text("App Store 应用更新").font_bold().text_size(16);
-                ui.badge("独立商店渠道").success();
-                if app.app_store_app_count > 0 {
-                    ui.text(format!("本机商店应用 {} 个", app.app_store_app_count)).text_sm().muted();
-                }
-            });
-            ui.row().gap(8).items_center().children(|ui| {
-                if app.mas_installed && !app.mas_outdated_items.is_empty() {
-                    if ui.button(format!("一键升级全部 {} 款", app.mas_outdated_items.len())).small().primary().disabled(app.upgrading).clicked() {
-                        upgrade_all_mas = true;
-                    }
-                }
-                if ui.button("打开 App Store 更新页").small().outline().clicked() {
-                    open_store = true;
-                }
-            });
-        });
-
-        if app.mas_check_done {
-            if app.mas_installed {
-                if !app.mas_error.is_empty() {
-                    ui.text(format!("mas 检测提示：{}", app.mas_error)).text_sm().muted();
-                } else if app.mas_outdated_items.is_empty() {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.badge("商店应用已最新").success();
-                        ui.text("已通过 mas outdated 比对，App Store 应用当前没有新版本。").text_sm().muted();
-                    });
-                } else {
-                    ui.text(format!("已通过 mas 检测到 {} 款 App Store 应用有新版本，详见下方待升级清单（可勾选一键升级或打开商店更新）。", app.mas_outdated_items.len())).text_sm().font_semibold();
-                }
-            } else {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("未安装 mas（App Store 命令行工具）时无法查询商店版本，不会把未知项混进列表").text_sm().muted().w_fill();
-                    if ui.button("去软件市场装 mas").small().ghost().clicked() {
-                        go_market_mas = true;
-                    }
-                });
-            }
-        } else {
-            ui.text("正在检测 App Store 更新渠道…").text_sm().muted();
-        }
-    });
-
     if open_store {
         let _ = Command::new("/usr/bin/open").arg("macappstore://showUpdatesPage").spawn();
     }
-    if go_market_mas {
+    if go_mas_market {
         app.page = 15;
         app.brew.search_query = "mas".into();
         app.start_brew_search("mas");
@@ -412,4 +305,103 @@ fn draw_app_store_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         let ids: HashSet<String> = app.updates.iter().filter(|c| c.kind == UpdateKind::AppStore && c.can_one_click()).map(|c| c.id.clone()).collect();
         app.start_upgrade_ids(ids);
     }
+    if let Some(msg) = copy_toast {
+        app.toasts.push((msg, 0));
+    }
+}
+
+fn draw_signal_ring(ui: &mut Ui<'_>, ok: bool, count: u64, busy: bool, _icon: IconName, color_hex: u32) {
+    let ok_c = kit::hue_on(0x34C79A, ui.theme().surface);
+    let busy_c = kit::hue_on(color_hex, ui.theme().surface);
+    ui.canvas(52, 52).paint(move |p| {
+        let (cx, cy) = (26.0, 26.0);
+        p.circle((cx, cy), 21.0, 5.0, p.theme().border.alpha(0.6));
+        if ok {
+            p.circle((cx, cy), 21.0, 5.0, ok_c);
+        } else {
+            let frac = if busy { 0.55 } else { (count as f32 / (count.max(3) as f32)).clamp(0.25, 0.92) };
+            let mut path = cpui::Path::new();
+            let start = -std::f32::consts::FRAC_PI_2;
+            path.arc((cx, cy), 21.0, start, start + frac * std::f32::consts::TAU);
+            p.stroke_path(&path, cpui::StrokeStyle::new(5.0).cap(cpui::LineCap::Round), busy_c);
+        }
+        if ok {
+            p.icon(IconName::Check, cpui::Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0), ok_c);
+        } else {
+            let f = cpui::Font::ui(17.0).bold();
+            let txt = format!("{count}");
+            let tw = p.measure(f, &txt);
+            p.text(f, (cx - tw * 0.5, cy - 10.0), &txt, p.theme().foreground);
+        }
+    });
+}
+
+fn draw_version_timeline_node(
+    _app: &mut FxClearApp,
+    ui: &mut Ui<'_>,
+    c: &UpdateCandidate,
+    bmp: Option<Bitmap>,
+    accent: cpui::Color,
+    checked_snapshot: &HashSet<String>,
+    upgrading_now: bool,
+    toggle_check: &mut Vec<(String, bool)>,
+    single_upgrade: &mut Option<String>,
+) {
+    let can_one = c.can_one_click();
+    let mut chk = checked_snapshot.contains(&c.id);
+    let cid = c.id.clone();
+    let mut act_single = false;
+    let mut act_store = false;
+    let mut act_open = false;
+    let surface = ui.theme().surface;
+
+    kit::panel(ui, |ui| {
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            // 时间轴节点小圆环点
+            ui.canvas(12, 12).paint(move |p| {
+                p.circle((6.0, 6.0), 4.5, 2.0, accent);
+            });
+            if can_one {
+                ui.checkbox(&mut chk, "").disabled(upgrading_now);
+            }
+            if let Some(b) = &bmp {
+                ui.image(b).size(38, 38);
+            } else {
+                kit::icon_tile(ui, IconName::Package, kit::hue_on(0x4E9AF5, surface), 38.0);
+            }
+
+            ui.column().w_fill().gap(5).items_start().children(|ui| {
+                ui.text(&c.name).font_medium().text_size(14).line_height(20).w_fill().truncate();
+                // 双版本胶囊跳变（旧胶囊 ──▶ 新胶囊，一眼看清升级跨度）
+                ui.row().items_center().gap(8).children(|ui| {
+                    ui.badge(&c.current_version);
+                    let arrow_c = kit::hue_on(0x34C79A, surface);
+                    ui.canvas(20, 14).paint(move |p| {
+                        p.text(cpui::Font::ui(12.0), (2.0, 0.0), "→", arrow_c);
+                    });
+                    ui.badge(&c.latest_version).success();
+                    match c.kind {
+                        UpdateKind::BrewCask | UpdateKind::BrewFormula => { ui.badge("Brew"); }
+                        UpdateKind::AppStore => { ui.badge("商店"); }
+                        UpdateKind::SelfUpdate => { ui.badge("Sparkle"); }
+                    }
+                });
+            });
+
+            if can_one {
+                if ui.button("升级").small().primary().disabled(upgrading_now).clicked() { act_single = true; }
+            } else if c.kind == UpdateKind::AppStore {
+                if ui.button("去 App Store").small().outline().clicked() { act_store = true; }
+            } else if ui.button("打开应用更新").small().ghost().clicked() {
+                act_open = true;
+            }
+        });
+    });
+
+    if can_one && chk != checked_snapshot.contains(&cid) {
+        toggle_check.push((cid, chk));
+    }
+    if act_single { *single_upgrade = Some(c.id.clone()); }
+    if act_store { let _ = Command::new("/usr/bin/open").arg("macappstore://showUpdatesPage").spawn(); }
+    if act_open { let _ = Command::new("/usr/bin/open").arg(&c.path).spawn(); }
 }

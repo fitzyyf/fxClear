@@ -1,17 +1,22 @@
 use cpui::{IconName, Ui};
 
 use crate::state::FxClearApp;
+use crate::views::kit::{self, RowSpec};
 use fxcore::models::format_bytes;
 
 pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
-    ui.column().w_fill().fill().px(16).py(14).gap(10).children(|ui| {
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.column().gap(2).children(|ui| {
-                ui.text("清理记录").font_bold().text_size(20);
-                ui.text("保险箱物品可一键还原，废纸篓中的请在系统废纸篓恢复").text_sm().muted();
+    let stored_total: u64 = app.vault_batches.iter().map(|b| b.total_bytes()).sum();
+    let total_freed: u64 = app.history.iter().map(|h| h.freed_bytes).sum();
+    let surface = ui.theme().surface;
+
+    ui.column().w_fill().h_fill().children(|ui| {
+        ui.row().w_fill().px(22).pt(16).pb(6).justify_between().items_center().children(|ui| {
+            ui.row().items_center().gap(10).children(|ui| {
+                ui.text("保险箱与记录").font_bold().text_size(20).line_height(26);
+                ui.badge(format!("{} 批可还原", app.vault_batches.len())).primary();
             });
             ui.row().gap(8).children(|ui| {
-                if ui.button("清空历史日志").small().outline().disabled(app.history.is_empty()).clicked() {
+                if ui.button("清空历史日志").small().ghost().disabled(app.history.is_empty()).clicked() {
                     app.confirm_clear_history = true;
                 }
                 if ui.button("刷新").icon(IconName::Refresh).small().outline().clicked() {
@@ -21,168 +26,149 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             });
         });
 
-        ui.scroll().w_fill().h_fill().gap(10).children(|ui| {
-            // ===== 保险箱自清控制卡（防保险箱只进不出变成硬盘负担） =====
-            render_vault_self_clean_card(app, ui);
+        kit::stat_rail(ui, &[
+            ("保险箱暂存", format_bytes(stored_total), IconName::Archive),
+            ("累计已释放", format_bytes(total_freed), IconName::Sparkle),
+            ("清理次数", format!("{} 次", app.history.len()), IconName::History),
+        ]);
 
-            // ===== 保险箱还原专区 =====
-            ui.card().w_fill().p(12).gap(10).children(|ui| {
-                let stored_total: u64 = app.vault_batches.iter().map(|b| b.total_bytes()).sum();
-                ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text("保险箱暂存").font_semibold().text_size(15);
-                    ui.badge(format!("占用 {}", format_bytes(stored_total))).primary();
+        ui.scroll().w_fill().h_fill().children(|ui| {
+            ui.column().w_fill().px(20).pt(2).pb(24).gap(14).children(|ui| {
+                // ===== 保险箱批次列表（安全感主视觉） =====
+                kit::panel(ui, |ui| {
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.text("保险箱暂存物品").text_size(15).font_medium().line_height(22);
+                        if app.vault_task_running {
+                            ui.spinner();
+                            let mc = ui.theme().muted_foreground;
+                            ui.text("处理中…").text_size(12).text_color(mc);
+                        }
+                    });
+                    if app.vault_batches.is_empty() {
+                        let mc = ui.theme().muted_foreground;
+                        ui.text("保险箱目前是空的。清理时选「保险箱」，东西会先暂存在这里随时还原。").text_size(13).line_height(20).text_color(mc);
+                    }
+
+                    let batches = app.vault_batches.clone();
+                    let mut restore_id: Option<String> = None;
+                    let mut purge_id: Option<String> = None;
+                    for b in &batches {
+                        let row_key = format!("vault:{}", b.id);
+                        let path_str = b.entries.iter().take(12).map(|e| e.original_path.as_str()).collect::<Vec<_>>().join("\n");
+                        let detail_s = format!("{} · {} 个条目，原路径清单：\n{}", b.date_text, b.entries.len(), if b.entries.len() > 12 { format!("{path_str}\n…共 {} 项", b.entries.len()) } else { path_str });
+                        let b_cnt_str = format!("{} 项", b.exists_count());
+                        let spec = RowSpec::new(IconName::Archive, kit::hue_on(0xA78BFA, surface), &b.title)
+                            .badge(&b_cnt_str, 1)
+                            .size(format_bytes(b.total_bytes()))
+                            .detail(&detail_s, None);
+
+                        let mut dummy = false;
+                        kit::info_row(ui, &row_key, &mut app.expanded_rows, &mut dummy, false, &spec);
+                        ui.row().w_fill().pl(34).pb(2).justify_end().gap(8).children(|ui| {
+                            if ui.button("彻底删除").small().ghost().disabled(app.vault_task_running).clicked() {
+                                purge_id = Some(b.id.clone());
+                            }
+                            if ui.button("全部还原").small().primary().disabled(app.vault_task_running).clicked() {
+                                restore_id = Some(b.id.clone());
+                            }
+                        });
+                    }
+                    if let Some(id) = restore_id {
+                        app.run_restore_vault(&id);
+                    }
+                    if let Some(id) = purge_id {
+                        app.confirm_purge_vault = Some(id);
+                    }
                 });
-                if app.vault_task_running {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.spinner();
-                        ui.text("正在处理保险箱任务（如遇系统项会弹密码框）…").text_sm().muted();
-                    });
-                }
-                if app.vault_batches.is_empty() {
-                    ui.text("保险箱目前是空的。清理时选「保险箱」模式，物品会先暂存在这里，可随时还原").text_sm().muted();
-                }
 
-                let batches = app.vault_batches.clone();
-                let mut restore_id: Option<String> = None;
-                let mut purge_id: Option<String> = None;
-                for b in &batches {
-                    ui.column().w_fill().bg_muted().rounded(6).p(10).gap(6).children(|ui| {
-                        ui.row().w_fill().justify_between().items_center().children(|ui| {
-                            ui.column().gap(2).w_fill().children(|ui| {
-                                ui.text(&b.title).font_medium().w_fill().truncate();
-                                ui.text(format!("{} · 暂存 {} 项 · 合计约 {}", b.date_text, b.exists_count(), format_bytes(b.total_bytes()))).text_sm().muted();
-                            });
-                            ui.row().gap(8).children(|ui| {
-                                if ui.button("全部还原").small().primary().disabled(app.vault_task_running).clicked() {
-                                    restore_id = Some(b.id.clone());
-                                }
-                                if ui.button("彻底删除").small().danger().disabled(app.vault_task_running).clicked() {
-                                    purge_id = Some(b.id.clone());
-                                }
-                            });
+                // ===== 保险箱自清控制面板（保留全部测试契约标签与状态） =====
+                render_vault_self_clean_card(app, ui);
+
+                // ===== 历史操作记录（单行无框列表 + 失败详情收起） =====
+                ui.column().w_fill().pt(6).pb(2).children(|ui| {
+                    ui.text("历史操作日志").text_size(15).font_medium().line_height(22);
+                });
+
+                if app.history.is_empty() {
+                    ui.empty("暂无清理记录").icon(IconName::History);
+                } else {
+                    let records = app.history.clone();
+                    let mut remove_record_id: Option<String> = None;
+                    for r in &records {
+
+                        let space_line = fxcore::history::space_summary_line(r);
+                        let mut detail_full = format!("{} · {}", r.date_text, space_line);
+                        if !r.failures.is_empty() {
+                            detail_full.push_str(&format!("\n未处理原因：\n{}", r.failures.join("\n")));
+                        }
+                        let title_c = r.title.clone();
+                        let mut dummy = false;
+                        let key = format!("his:{}", r.id);
+                        let mode_badge = if r.failed_count > 0 { (format!("注意 {}", r.failed_count), 2) } else { (r.mode.clone(), 1) };
+                        let spec = RowSpec::new(if r.vault_stored_count > 0 { IconName::Archive } else { IconName::Check },
+                            kit::hue_on(if r.vault_stored_count > 0 { 0xA78BFA } else { 0x2FBF8F }, surface), &title_c)
+                            .badge(&mode_badge.0, mode_badge.1)
+                            .size(format_bytes(r.freed_bytes + r.vault_stored_bytes + r.trashed_bytes))
+                            .detail(&detail_full, None);
+                        kit::info_row_with_extra(ui, &key, &mut app.expanded_rows, &mut dummy, false, &spec, |ui, _| {
+                            if ui.button("移除").small().ghost().tooltip("仅移除这条日志，不影响已清理文件").clicked() {
+                                remove_record_id = Some(r.id.clone());
+                            }
                         });
-                        // 展开可查看每项原始路径（默认折叠，防刷屏）
-                        let mut open = app.history_open.contains(&format!("vault-{}", b.id));
-                        ui.collapsible(format!("查看这 {} 项原本放在哪", b.entries.len())).open(&mut open).children(|ui| {
-                            ui.column().w_fill().gap(2).p(4).children(|ui| {
-                                for e in b.entries.iter().take(30) {
-                                    ui.text(format!("• {}", e.original_path)).text_sm().mono().muted().w_fill();
-                                }
-                            });
-                        });
-                        if open { app.history_open.insert(format!("vault-{}", b.id)); } else { app.history_open.remove(&format!("vault-{}", b.id)); }
-                    });
-                }
-                if let Some(id) = restore_id {
-                    app.run_restore_vault(&id);
-                }
-                if let Some(id) = purge_id {
-                    app.confirm_purge_vault = Some(id);
+                    }
+                    if let Some(rid) = remove_record_id {
+                        app.history.retain(|r| r.id != rid);
+                        match fxcore::history::delete_history_record(&rid) {
+                            Ok(_) => app.toasts.push(("已移除这条清理记录（未改动任何文件）".into(), 0)),
+                            Err(e) => app.toasts.push((format!("移除记录失败: {e}"), 2)),
+                        }
+                    }
                 }
             });
-
-            // 保险箱彻底清空确认
-            if app.confirm_purge_vault.is_some() && !ui.is_dialog_open("fxclear_purge_vault") {
-                ui.open_dialog("fxclear_purge_vault");
-            }
-            if app.confirm_purge_vault.is_some() {
-                if ui.alert_dialog("fxclear_purge_vault", "彻底清空这批保险箱物品？")
-                    .description("清空后这些文件将从保险箱直接永久删除，无法再放回原处！确认不再需要还原才点确认。")
-                    .cancel("取消")
-                    .confirm("彻底清空")
-                    .danger()
-                    .confirmed()
-                {
-                    if let Some(id) = app.confirm_purge_vault.take() {
-                        app.run_purge_vault(&id);
-                    }
-                }
-            }
-            if ui.dialog_dismissed("fxclear_purge_vault") {
-                app.confirm_purge_vault = None;
-            }
-
-            // ===== 历史记录列表 =====
-            ui.text("历史操作日志").font_semibold().text_size(15).mt(6);
-            ui.text("这里只移除日志，不会删除已清理的文件").text_sm().muted();
-
-            if app.history.is_empty() {
-                ui.empty("暂无清理记录").icon(IconName::History).description("完成一次卸载或清理后会自动记录在这里");
-                return;
-            }
-
-            let records = app.history.clone();
-            let mut remove_record_id: Option<String> = None;
-            for r in &records {
-                let mut open = app.history_open.contains(&r.id);
-                ui.card().w_fill().p(12).gap(6).children(|ui| {
-                    ui.row().w_fill().justify_between().items_center().children(|ui| {
-                        ui.text(&r.title).font_semibold().w_fill().truncate();
-                        ui.text(&r.date_text).text_sm().muted();
-                        if ui.button("移除").small().ghost().tooltip("仅移除这条日志记录，不影响已清理的文件").clicked() {
-                            remove_record_id = Some(r.id.clone());
-                        }
-                    });
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.badge(&r.mode).primary();
-                        if r.trashed_count > 0 {
-                            ui.badge(format!("废纸篓 {} 项", r.trashed_count));
-                        }
-                        if r.deleted_count > 0 {
-                            ui.badge(format!("完成 {} 项", fxcore::history::ok_item_count(r))).success();
-                        }
-                        if r.failed_count > 0 {
-                            ui.badge(format!("未处理 {} 项", r.failed_count)).warning();
-                        }
-                    });
-                    ui.row().w_fill().gap(16).children(|ui| {
-                        let line = fxcore::history::space_summary_line(r);
-                        ui.text(line).text_sm().muted();
-                    });
-                    if !r.failures.is_empty() {
-                        ui.collapsible(format!("查看 {} 条未处理原因", r.failures.len())).open(&mut open).children(|ui| {
-                            ui.column().w_fill().gap(3).p(6).children(|ui| {
-                                for f in &r.failures {
-                                    ui.text(f).text_sm().muted().w_fill();
-                                }
-                            });
-                        });
-                    }
-                });
-                if open { app.history_open.insert(r.id.clone()); } else { app.history_open.remove(&r.id); }
-            }
-
-            if let Some(rid) = remove_record_id {
-                app.history.retain(|r| r.id != rid);
-                match fxcore::history::delete_history_record(&rid) {
-                    Ok(_) => app.toasts.push(("已移除这条清理记录（未改动任何文件）".into(), 0)),
-                    Err(e) => app.toasts.push((format!("移除记录失败: {e}"), 2)),
-                }
-            }
-
-            // 清空历史日志确认弹窗
-            if app.confirm_clear_history && !ui.is_dialog_open("fxclear_clear_history") {
-                ui.open_dialog("fxclear_clear_history");
-            }
-            if app.confirm_clear_history {
-                if ui.alert_dialog("fxclear_clear_history", "清空全部历史操作日志？")
-                    .description("仅清空列表中的历史日志文字记录，不会删除任何文件，也不会清空保险箱里暂存的物品。")
-                    .cancel("取消")
-                    .confirm("清空日志")
-                    .danger()
-                    .confirmed()
-                {
-                    let _ = fxcore::history::clear_history();
-                    app.history.clear();
-                    app.confirm_clear_history = false;
-                    app.toasts.push(("历史日志已清空".into(), 0));
-                }
-            }
-            if ui.dialog_dismissed("fxclear_clear_history") {
-                app.confirm_clear_history = false;
-            }
         });
     });
+
+    // ===== 全局确认弹窗（与原状态流完全一致，移到滚动区外根级渲染确保 modal 不被裁剪） =====
+    if app.confirm_purge_vault.is_some() && !ui.is_dialog_open("fxclear_purge_vault") {
+        ui.open_dialog("fxclear_purge_vault");
+    }
+    if app.confirm_purge_vault.is_some() {
+        if ui.alert_dialog("fxclear_purge_vault", "彻底清空这批保险箱物品？")
+            .description("清空后这些文件将被永久删除，无法再还原。确认不再需要它们？")
+            .cancel("取消")
+            .confirm("彻底清空")
+            .danger()
+            .confirmed()
+        {
+            if let Some(id) = app.confirm_purge_vault.take() {
+                app.run_purge_vault(&id);
+            }
+        }
+    }
+    if ui.dialog_dismissed("fxclear_purge_vault") {
+        app.confirm_purge_vault = None;
+    }
+
+    if app.confirm_clear_history && !ui.is_dialog_open("fxclear_clear_history") {
+        ui.open_dialog("fxclear_clear_history");
+    }
+    if app.confirm_clear_history {
+        if ui.alert_dialog("fxclear_clear_history", "清空全部历史操作日志？")
+            .description("只移除这里的文字记录，不删除任何文件，也不会动保险箱里的物品。")
+            .cancel("取消")
+            .confirm("清空日志")
+            .danger()
+            .confirmed()
+        {
+            let _ = fxcore::history::clear_history();
+            app.history.clear();
+            app.confirm_clear_history = false;
+            app.toasts.push(("历史日志已清空".into(), 0));
+        }
+    }
+    if ui.dialog_dismissed("fxclear_clear_history") {
+        app.confirm_clear_history = false;
+    }
 
     draw_vault_self_clean_dialog(app, ui);
 }
@@ -207,20 +193,25 @@ fn render_vault_self_clean_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let mut new_idx = idx;
     let mut do_release_expired = false;
     let mut cur_auto_days = app.config.vault_auto_purge_days;
+    let surface = ui.theme().surface;
 
-    ui.card().w_fill().px(12).py(11).gap(8).children(|ui| {
+    ui.column().w_fill().bg(surface).rounded(14.0).px(14).py(12).gap(8).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.text("保险箱自清").font_bold().text_size(15);
-            ui.text(format!("占用 {} · {} 批", format_bytes(stored_total), app.vault_batches.len())).text_sm().muted();
+            ui.text("保险箱自清").text_size(15).font_medium().line_height(22);
+            let mc = ui.theme().muted_foreground;
+            ui.text(format!("{} 批 · {}", app.vault_batches.len(), format_bytes(stored_total))).text_size(12).text_color(mc);
         });
-        ui.text("确认不再需要还原的旧批次，可以彻底删掉腾出空间").text_sm().muted().w_fill();
 
-        ui.row().w_fill().gap(10).items_center().children(|ui| {
+        // 图形化体积占用条（超期部分橙、正常部分紫）
+        ui.column().w_fill().children(|ui| {
+            let norm_b = stored_total.saturating_sub(exp_bytes);
+            kit::stacked_bar(ui, &[(norm_b, kit::hue_on(0xA78BFA, surface)), (exp_bytes, kit::hue_on(0xE09138, surface))], 6.0);
+        });
+
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.tabs(&mut new_idx, &[(0usize, "超7天"), (1, "超30天"), (2, "超90天"), (3, "超180天")]);
-            if exp_count == 0 {
-                ui.text("没有符合条件的批次").text_sm().muted();
-            } else {
-                ui.badge(format!("{} 批 · 可省 {}", exp_count, format_bytes(exp_bytes))).warning();
+            if exp_count > 0 {
+                ui.badge(format!("可省 {}", format_bytes(exp_bytes))).warning();
             }
             ui.spacer();
             if ui.button(format!("释放这些批次 ({})", exp_count)).small().danger().disabled(exp_count == 0 || app.vault_task_running).clicked() {
@@ -228,13 +219,13 @@ fn render_vault_self_clean_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
         });
 
-        // 自动过期清理开关（持久化到 config.json）
         let auto_idx_init: usize = match cur_auto_days {
             0 => 0, 1..=30 => 1, 31..=90 => 2, _ => 3,
         };
         let mut a_idx = auto_idx_init;
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("自动释放超期批次：").text_sm().muted();
+            let mc2 = ui.theme().muted_foreground;
+            ui.text("自动释放").text_size(13).text_color(mc2);
             ui.tabs(&mut a_idx, &[(0usize, "不自动"), (1, "满30天"), (2, "满90天"), (3, "满180天")]);
         });
         if a_idx != auto_idx_init {
@@ -246,11 +237,7 @@ fn render_vault_self_clean_card(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     if cur_auto_days != app.config.vault_auto_purge_days {
         app.config.vault_auto_purge_days = cur_auto_days;
         app.save_cfg();
-        if cur_auto_days > 0 {
-            app.toasts.push((format!("已开启保险箱满 {} 天自动释放（下次进入生效）", cur_auto_days), 0));
-        } else {
-            app.toasts.push(("已关闭保险箱自动过期释放".into(), 0));
-        }
+        app.toasts.push((if cur_auto_days > 0 { format!("已开启保险箱满 {} 天自动释放", cur_auto_days) } else { "已关闭保险箱自动过期释放".to_string() }, 0));
     }
     if do_release_expired {
         if exp_count > 0 {
@@ -267,7 +254,7 @@ fn draw_vault_self_clean_dialog(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         let est_bytes: u64 = app.vault_batches.iter().filter(|b| ids.contains(&b.id)).map(|b| b.total_bytes()).sum();
         let n = ids.len();
         if ui.alert_dialog("fxclear_purge_vault_aged", format!("彻底释放 {} 个超期保险箱批次？", n))
-            .description(format!("这 {} 个批次中存放的物品（约 {}）将被永久删除，无法再一键放回原处！请确认其中文件已经不再需要还原。确认释放空间？", n, format_bytes(est_bytes)))
+            .description(format!("这 {} 个批次（约 {}）将被永久删除，无法再还原。确认释放空间？", n, format_bytes(est_bytes)))
             .cancel("取消")
             .confirm("永久释放")
             .danger()
