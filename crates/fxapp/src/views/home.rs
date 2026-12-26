@@ -279,23 +279,7 @@ fn draw_hero_stage(app: &mut FxClearApp, ui: &mut Ui<'_>, anim_on: bool) {
                 app.toasts.push((if guard_on { format!("已开启磁盘自洁守护（低于 {} GB 自动清理）", app.config.auto_guard_min_free_gb) } else { "已关闭磁盘自洁守护".to_string() }, 0));
             }
 
-            // 3) 死锁哨兵与保险箱
-            let incidents_n = app.sentinel.incidents.len();
-            ui.row().w_fill().items_center().gap(12).children(|ui| {
-                icon_tile(ui, IconName::Cpu, hue_on(0x5B9CF8, surface), 42.0);
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text("后台健康哨兵").text_size(15).font_medium().line_height(22);
-                    let msg = if app.sentinel.banner.is_some() { "发现程序异常挂起，请查看现场".to_string() } else if incidents_n > 0 { format!("已替你留意过 {} 次死锁记录", incidents_n) } else { "持续监测死锁与卡死，异常时主动提醒".to_string() };
-                    ui.text(msg).text_size(13).text_color(muted).line_height(19);
-                });
-                if app.sentinel.banner.is_some() {
-                    ui.badge("有警报").warning();
-                } else {
-                    ui.badge("值守中");
-                }
-            });
-
-            // 4) 保险箱安心条（图形小胶囊按钮）
+            // 3) 保险箱安心条（原第 4 项，死锁哨兵摆设行已删——真功能在线程页「交给哨兵盯梢」）（图形小胶囊按钮）
             ui.row().w_fill().items_center().gap(12).children(|ui| {
                 icon_tile(ui, IconName::Archive, hue_on(0xA78BFA, surface), 42.0);
                 ui.column().w_fill().gap(4).children(|ui| {
