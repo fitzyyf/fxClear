@@ -3957,18 +3957,27 @@ fn export_router_live_panel_screens() {
     }
 }
 
+fn next_patch_tag_for_test() -> (String, String) {
+    let cur = fxcore::self_update::CURRENT_VERSION.trim_start_matches('v');
+    let nums: Vec<u32> = cur.split('.').filter_map(|s| s.parse().ok()).collect();
+    let (a, b, c) = (nums.get(0).copied().unwrap_or(0), nums.get(1).copied().unwrap_or(0), nums.get(2).copied().unwrap_or(0));
+    let next = format!("{}.{}.{}", a, b, c + 1);
+    (next.clone(), format!("v{next}"))
+}
+
 #[test]
 fn settings_cross_version_upgrade_button_enabled_with_full_zip_plan() {
     with_sandbox_home(|| {
+        let (next_num, next_tag) = next_patch_tag_for_test();
         let mut app = FxClearApp::new_with_args(7, None);
         app.updates_loaded = true;
-        // 模拟线上 v0.8.2 但只有 0.8.0->0.8.2 增量包：当前运行 0.8.1 跨版本无匹配增量，但有完整包 zip
+        // 模拟远端新版本但只有更早基线的增量包：当前编译版本无论处于哪个版本都严格有更新且缺精确增量 -> 走完整包
         app.update_info = Some(fxcore::self_update::RemoteRelease {
-            tag_name: "v0.8.2".into(), name: "跨版本测试".into(), body: "跨版本直升测试".into(),
+            tag_name: next_tag.clone(), name: "跨版本测试".into(), body: "跨版本直升测试".into(),
             published_at: "2026-12-31T00:00:00Z".into(), html_url: "".into(),
             assets: vec![
-                fxcore::self_update::RemoteAsset { name: "chengjing-0.8.0-to-0.8.2.cxdelta".into(), browser_download_url: "u1".into(), size: 3_010_133, digest: String::new() },
-                fxcore::self_update::RemoteAsset { name: "chengjing-macos-arm64-v0.8.2.zip".into(), browser_download_url: "u2".into(), size: 14_495_073, digest: String::new() },
+                fxcore::self_update::RemoteAsset { name: format!("chengjing-0.0.1-to-{}.cxdelta", next_num), browser_download_url: "u1".into(), size: 3_010_133, digest: String::new() },
+                fxcore::self_update::RemoteAsset { name: format!("chengjing-macos-arm64-{}.zip", next_tag), browser_download_url: "u2".into(), size: 14_495_073, digest: String::new() },
             ],
         });
         let mut h = HeadlessUi::new();
@@ -3983,7 +3992,9 @@ fn settings_cross_version_upgrade_button_enabled_with_full_zip_plan() {
                 break;
             }
         }
-        assert!(found_visible, "跨版本设置页必须展示「跨版本直升官方完整包」可用升级按钮（不再禁用或提示等发布者）");
+        assert!(found_visible, "跨版本设置页必须展示「跨版本直升官方完整包」可用升级按钮（诊断：page={} tag={:?} checking={} msg={:?} has_title_升级={} has_当前版本={} tree_nodes={}）",
+            app.page, app.update_info.as_ref().map(|r| r.tag_name.clone()), app.update_checking, app.update_msg,
+            h.find_text_or_label("升级", true), h.find_text_or_label("当前版本", false), h.ctx.accessibility().nodes.len());
         assert!(!h.find_text_or_label("暂未提供 .cxdelta 增量包", false), "不得再出现阻止跨版本升级的提示文案");
     });
 }
@@ -3993,12 +4004,13 @@ fn settings_cross_version_upgrade_button_enabled_with_full_zip_plan() {
 fn export_cross_version_upgrade_screen() {
     let mut app = FxClearApp::new_with_args(7, None);
     app.updates_loaded = true;
+    let (next_num, next_tag) = next_patch_tag_for_test();
     app.update_info = Some(fxcore::self_update::RemoteRelease {
-        tag_name: "v0.8.2".into(), name: "跨版本更新示例".into(), body: "支持跨版本直升最新版".into(),
+        tag_name: next_tag.clone(), name: "跨版本更新示例".into(), body: "支持跨版本直升最新版".into(),
         published_at: "2026-12-31T00:00:00Z".into(), html_url: "".into(),
         assets: vec![
-            fxcore::self_update::RemoteAsset { name: "chengjing-0.8.0-to-0.8.2.cxdelta".into(), browser_download_url: "u1".into(), size: 3_010_133, digest: String::new() },
-            fxcore::self_update::RemoteAsset { name: "chengjing-macos-arm64-v0.8.2.zip".into(), browser_download_url: "u2".into(), size: 14_495_073, digest: String::new() },
+            fxcore::self_update::RemoteAsset { name: format!("chengjing-0.0.1-to-{}.cxdelta", next_num), browser_download_url: "u1".into(), size: 3_010_133, digest: String::new() },
+            fxcore::self_update::RemoteAsset { name: format!("chengjing-macos-arm64-{}.zip", next_tag), browser_download_url: "u2".into(), size: 14_495_073, digest: String::new() },
         ],
     });
     let mut h = HeadlessUi::new();
