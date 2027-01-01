@@ -29,6 +29,12 @@ pub struct RemoteRelease {
     pub assets: Vec<RemoteAsset>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum UpgradePlan<'a> {
+    Delta(&'a RemoteAsset),
+    FullZip(&'a RemoteAsset),
+}
+
 impl RemoteRelease {
     pub fn version_number(&self) -> String {
         self.tag_name.trim_start_matches('v').trim_start_matches('V').to_string()
@@ -37,20 +43,35 @@ impl RemoteRelease {
         is_newer_version(&self.version_number(), CURRENT_VERSION)
     }
 
-    /// 查找适配当前版本的增量包资产（命名约定：chengjing-{from}-to-{to}.cxdelta）
-    pub fn find_delta_asset_for(&self) -> Option<&RemoteAsset> {
-        let cur = CURRENT_VERSION;
+    /// 查找严格适配指定当前版本的增量包（chengjing-{from}-to-{target}.cxdelta）。
+    /// 绝不兜底返回其它基线版本的增量包（否则跨版本下载后必因基线校验失败）。
+    pub fn find_delta_for_version(&self, from_ver: &str) -> Option<&RemoteAsset> {
+        let cur = from_ver.trim_start_matches('v');
         let pref_name = format!("chengjing-{}-to-{}.cxdelta", cur, self.version_number());
-        // 1. 精确匹配当前版本 -> 目标版本的增量包
-        if let Some(a) = self.assets.iter().find(|a| a.name == pref_name) {
-            return Some(a);
+        self.assets.iter().find(|a| a.name == pref_name)
+    }
+
+    pub fn find_delta_asset_for(&self) -> Option<&RemoteAsset> {
+        self.find_delta_for_version(CURRENT_VERSION)
+    }
+
+    /// 查找官方完整 GUI 安装包 zip（排除 CLI zip）。
+    pub fn find_full_zip_asset(&self) -> Option<&RemoteAsset> {
+        let target = self.version_number();
+        let exact1 = format!("chengjing-macos-arm64-v{}.zip", target);
+        let exact2 = format!("chengjing-macos-arm64-{}.zip", target);
+        self.assets.iter().find(|a| a.name == exact1 || a.name == exact2).or_else(|| {
+            self.assets.iter().find(|a| a.name.starts_with("chengjing-macos-arm64") && a.name.ends_with(".zip") && !a.name.contains("cli"))
+        })
+    }
+
+    /// 规划升级包：有精确当前版本增量包走增量，否则（跨版本/无增量）走官方完整 zip，确保一定能直升最新版。
+    pub fn plan_upgrade_for(&self, from_ver: &str) -> Option<UpgradePlan<'_>> {
+        if let Some(da) = self.find_delta_for_version(from_ver) {
+            Some(UpgradePlan::Delta(da))
+        } else {
+            self.find_full_zip_asset().map(UpgradePlan::FullZip)
         }
-        // 2. 同名任意前缀匹配的 .cxdelta
-        if let Some(a) = self.assets.iter().find(|a| a.name.ends_with(".cxdelta") && a.name.contains(&format!("chengjing-{}-", cur))) {
-            return Some(a);
-        }
-        // 3. 兜底返回第一个 .cxdelta 文件（下载后内部仍会严格检查 from_version 与 old_size/old_sha256）
-        self.assets.iter().find(|a| a.name.ends_with(".cxdelta"))
     }
 }
 
@@ -159,20 +180,13 @@ pub fn locate_current_gui_binary() -> PathBuf {
     }
 }
 
-/// 唯一升级入口：下载增量补丁包（.cxdelta）并本地打补丁升级
-pub fn run_delta_patch_upgrade(
+/// 统一升级入口：始终直升到指定最新 Release。
+/// 策略：精确匹配当前版本的增量包优先（最小下载）；跨版本或无匹配增量包自动走官方完整 zip 包替换（同样支持回滚与 SHA-256 校验）。
+pub fn run_self_upgrade(
     release: &RemoteRelease,
     cancel: &std::sync::atomic::AtomicBool,
-    on_log: impl Fn(&str) + Send + Sync + 'static,
+    on_log: impl Fn(&str) + Send + Sync,
 ) -> Result<String, String> {
-    let asset = release.find_delta_asset_for().ok_or_else(|| {
-        format!(
-            "Release {} 中未提供增量升级包（.cxdelta 文件）。请稍等发布者上传增量包后再试。",
-            release.tag_name
-        )
-    })?;
-
-    // 读取磁盘上目标 App 的 Info.plist 版本号（而非当前进程编译时常量，保证磁盘真实版本判断准确）
     let gui_target = locate_current_gui_binary();
     let target_ver = release.version_number();
     let disk_ver = read_disk_app_version(&gui_target).unwrap_or_else(|| CURRENT_VERSION.to_string());
@@ -180,72 +194,290 @@ pub fn run_delta_patch_upgrade(
     if !is_newer_version(&target_ver, &disk_ver) {
         return Err(format!("目标应用已是 v{}，无需升级（远端目标版本为 {}）", disk_ver, target_ver));
     }
-
-    let cur_ver = disk_ver;
-    on_log(&format!("准备从 v{} 升级到 {}（唯一渠道：增量补丁包）", cur_ver, release.tag_name));
-    on_log(&format!("增量包文件：{}（下载大小约 {:.1} KB）", asset.name, asset.size as f64 / 1024.0));
-    on_log("特点：只下载新旧二进制间的差异字节，无需 Cargo 编译、无需下载完整安装包。");
-
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("用户已取消升级".into());
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("fxc-delta-pkg-{}", std::process::id()));
+    let delta = release.find_delta_for_version(&disk_ver);
+    if let Some(da) = delta {
+        on_log(&format!("优先尝试精确匹配的增量包：v{} → {}（{}）", disk_ver, release.tag_name, da.name));
+        match run_delta_patch_inner(da, release, &disk_ver, &gui_target, cancel, &on_log) {
+            Ok(m) => return Ok(m),
+            Err(e) if e.contains("取消") => return Err(e),
+            Err(e) => {
+                on_log(&format!("增量补丁未完成（{}），自动改用官方完整安装包升级到最新版…", e.chars().take(120).collect::<String>()));
+            }
+        }
+    } else {
+        on_log(&format!("当前版本 v{} 跨版本直升最新版 {}（无当前版本精确增量包，使用官方完整安装包）", disk_ver, release.tag_name));
+    }
+
+    run_full_zip_inner(release, &disk_ver, &gui_target, cancel, &on_log)
+}
+
+/// 兼容旧调用名：内部统一走 run_self_upgrade（含跨版本完整包兜底）。
+pub fn run_delta_patch_upgrade(
+    release: &RemoteRelease,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_log: impl Fn(&str) + Send + Sync + 'static,
+) -> Result<String, String> {
+    run_self_upgrade(release, cancel, on_log)
+}
+
+fn run_delta_patch_inner(
+    asset: &RemoteAsset,
+    release: &RemoteRelease,
+    cur_ver: &str,
+    gui_target: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_log: &dyn Fn(&str),
+) -> Result<String, String> {
+    let target_ver = release.version_number();
+    on_log(&format!("增量包文件：{}（下载大小约 {:.1} KB）", asset.name, asset.size as f64 / 1024.0));
+
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("fxc-delta-pkg-{}-{}", std::process::id(), nanos));
     let _ = fs::create_dir_all(&tmp_dir);
     let dl_path = tmp_dir.join(&asset.name);
 
     on_log("正在下载增量包…");
     let proxy = detect_system_proxy();
-    let dl_res = curl_to_file(&asset.browser_download_url, &dl_path, proxy.as_deref(), 120);
-    if let Err(e) = dl_res {
+    if let Err(e) = curl_to_file(&asset.browser_download_url, &dl_path, proxy.as_deref(), 120) {
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(e);
     }
-
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err("已取消升级".into());
     }
 
     let pkg_bytes = fs::read(&dl_path).map_err(|e| format!("读取下载的增量包失败: {e}"))?;
-
-    // 1. 下载包摘要校验（GitHub API 提供 sha256 digest 时严格核对）
     if let Some(expected_sha) = asset.digest.strip_prefix("sha256:") {
         let actual_sha = delta_patch::sha256_hex(&pkg_bytes);
-        if actual_sha != expected_sha {
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
             let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(format!("下载的增量包摘要校验失败（SHA-256 不匹配，可能网络传输损坏）。已终止升级，未改动任何文件。"));
+            return Err("增量包 SHA-256 摘要校验失败，已终止".into());
         }
-        on_log("增量包下载完整性校验通过（SHA-256 匹配）");
     }
-
     let (header, _) = delta_patch::parse_delta_header(&pkg_bytes).map_err(|e| {
         let _ = fs::remove_dir_all(&tmp_dir);
         e
     })?;
-    on_log(&format!("增量包元数据：{} → {}（目标新二进制大小 {:.2} MB）",
-        header.from_version, header.to_version, header.new_size as f64 / 1048576.0));
-
     if header.to_version != target_ver {
         let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(format!("增量包目标版本（{}）与所选 Release 版本（{}）不一致，已中止", header.to_version, target_ver));
+        return Err(format!("增量包目标版本（{}）与目标 Release（{}）不一致", header.to_version, target_ver));
     }
 
     let cli_target = home_dir().join(".local/bin/fxclear");
     let cli_arg = if cli_target.exists() { Some(cli_target.as_path()) } else { None };
-
-    on_log(&format!("正在对本地主程序打增量补丁并进行前后 SHA-256 双校验（目标位置：{}）…", gui_target.display()));
-
-    let apply_res = delta_patch::apply_delta_to_files(&pkg_bytes, &gui_target, cli_arg);
+    on_log(&format!("正在打增量补丁并双校验 SHA-256（目标：{}）…", gui_target.display()));
+    let apply_res = delta_patch::apply_delta_to_files(&pkg_bytes, gui_target, cli_arg);
     let _ = fs::remove_dir_all(&tmp_dir);
-
+    let _ = cur_ver;
     let applied = apply_res?;
-    on_log("补丁写入完成！新二进制 SHA-256 与官方发布值 100% 一致，ad-hoc 签名已更新。");
+    on_log("补丁写入完成，签名与版本已更新。");
+    Ok(format!("已通过增量补丁包从 v{} 升级到 v{}（旧二进制已备份）。点击「重启为新版本」立即生效。", cur_ver, applied.to_version))
+}
 
-    Ok(format!(
-        "已通过增量补丁包成功升级到 v{}（GUI 与 CLI 均已更新；旧二进制已备份为 fxClear.prev）。点击「重启为新版本」立即生效。",
-        applied.to_version
-    ))
+fn run_full_zip_inner(
+    release: &RemoteRelease,
+    cur_ver: &str,
+    gui_target: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_log: &dyn Fn(&str),
+) -> Result<String, String> {
+    let asset = release.find_full_zip_asset().ok_or_else(|| {
+        format!("Release {} 中既没有匹配当前版本的增量包，也没有官方完整安装包 zip，无法安全升级。", release.tag_name)
+    })?;
+    let target_ver = release.version_number();
+    let app_root = gui_exe_to_app_root(gui_target).unwrap_or_else(|| PathBuf::from("/Applications/澄净.app"));
+
+    on_log(&format!("官方完整安装包：{}（大小约 {:.1} MB）", asset.name, asset.size as f64 / 1048576.0));
+    if !app_root.parent().map(|p| p.is_dir()).unwrap_or(false) {
+        return Err(format!("目标应用目录不存在：{}", app_root.display()));
+    }
+
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("fxc-full-pkg-{}-{}", std::process::id(), nanos));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let dl_path = tmp_dir.join(&asset.name);
+
+    on_log("正在下载官方完整安装包…");
+    let proxy = detect_system_proxy();
+    if let Err(e) = curl_to_file(&asset.browser_download_url, &dl_path, proxy.as_deref(), 240) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err("用户已取消升级".into());
+    }
+
+    let expected_sha = asset.digest.strip_prefix("sha256:").unwrap_or(&asset.digest);
+    on_log("下载完成，正在校验 SHA-256 并原子替换 App 包…");
+    let res = install_full_app_zip(&dl_path, expected_sha, &app_root, &target_ver, cancel);
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let m = res?;
+    on_log("完整包替换完成，签名校验通过，旧版本已移出备份。");
+    Ok(format!("已直接从 v{} 升级到 v{}（完整官方包安装并校验通过{}）。点击「重启为新版本」立即生效。", cur_ver, target_ver, m))
+}
+
+/// 纯文件安装器（公开供单元测试与端到端测试直接调用，不联网）：
+/// 校验 zip SHA-256 → 在目标 App 同级目录解压（同卷保证原子 rename）→ 校验 Info.plist 版本 →
+/// 备份旧 .app → 原子换入新 .app → codesign 严格校验（失败自动回滚旧包）。
+/// 返回附加说明字符串。
+pub fn install_full_app_zip(
+    zip_path: &Path,
+    expected_sha_hex: &str,
+    dest_app_root: &Path,
+    expected_ver: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    if !zip_path.is_file() {
+        return Err("下载的完整安装包文件不存在".into());
+    }
+    if let Ok(bytes) = fs::read(zip_path) {
+        if !expected_sha_hex.trim().is_empty() {
+            let actual = delta_patch::sha256_hex(&bytes);
+            if !actual.eq_ignore_ascii_case(expected_sha_hex.trim()) {
+                return Err("完整安装包 SHA-256 校验不匹配（可能下载损坏或被篡改），已终止，未改动现有 App".into());
+            }
+        }
+    } else {
+        return Err("无法读取下载的安装包做完整性校验".into());
+    }
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("用户已取消升级".into());
+    }
+
+    let parent = dest_app_root.parent().ok_or_else(|| "目标 App 路径无父目录".to_string())?;
+    if !dest_app_root.is_dir() {
+        return Err(format!("目标 App 目录不存在：{}", dest_app_root.display()));
+    }
+    // 先确认目标目录可写（避免无权限覆盖系统目录）
+    let probe_file = parent.join(format!(".fxc_write_probe_{}", std::process::id()));
+    match fs::write(&probe_file, b"ok") {
+        Ok(_) => { let _ = fs::remove_file(&probe_file); }
+        Err(e) => return Err(format!("应用所在目录无写入权限（{}），无法原地升级：{}", parent.display(), e)),
+    }
+
+    let stamp = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let stage_dir = parent.join(format!(".fxc-upd-stage-{}", stamp));
+    let backup_app = parent.join(format!(".fxc-upd-backup-{}.app", stamp));
+    let _ = fs::remove_dir_all(&stage_dir);
+    if let Err(e) = fs::create_dir_all(&stage_dir) {
+        return Err(format!("创建临时解压目录失败: {e}"));
+    }
+
+    // ditto 优先（macOS 官方 App 包解压工具），失败回退 unzip
+    let zpath = zip_path.to_string_lossy().into_owned();
+    let spath = stage_dir.to_string_lossy().into_owned();
+    let mut unz = fsutil::run_process("/usr/bin/ditto", &["-x", "-k", &zpath, &spath], 60);
+    if !unz.ok() {
+        unz = fsutil::run_process("/usr/bin/unzip", &["-q", &zpath, "-d", &spath], 60);
+    }
+    if !unz.ok() {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("解压完整安装包失败：{}", unz.stderr.trim().chars().take(120).collect::<String>()));
+    }
+
+    let cleanup_err = |msg: String| -> Result<String, String> {
+        let _ = fs::remove_dir_all(&stage_dir);
+        Err(msg)
+    };
+
+    let Some(extracted_app) = find_single_app_in_stage(&stage_dir) else {
+        return cleanup_err("安装包内未找到 .app 应用包，已终止未做替换".into());
+    };
+    // 防 zip 路径穿越：确保解出的 App 在 stage_dir 内
+    let canon_stage = stage_dir.canonicalize().map_err(|e| e.to_string())?;
+    let canon_app = extracted_app.canonicalize().map_err(|e| e.to_string())?;
+    if !canon_app.starts_with(&canon_stage) || canon_app == canon_stage {
+        return cleanup_err("安装包路径校验未通过（不在安全解压目录内）".into());
+    }
+
+    let new_bin = extracted_app.join("Contents/MacOS/fxClear");
+    let new_plist = extracted_app.join("Contents/Info.plist");
+    if !new_bin.is_file() || !new_plist.is_file() {
+        return cleanup_err("完整安装包缺少主程序或 Info.plist，已终止未做替换".into());
+    }
+    let pkg_ver = read_plist_version_str(&new_plist).unwrap_or_default();
+    if pkg_ver != expected_ver {
+        return cleanup_err(format!("安装包版本号（{}）与目标版本（{}）不一致，已终止未做替换", pkg_ver, expected_ver));
+    }
+
+    let _ = fsutil::run_process("/usr/bin/xattr", &["-dr", "com.apple.quarantine", &extracted_app.to_string_lossy()], 15);
+
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return cleanup_err("用户已取消升级".into());
+    }
+
+    // 同目录原子 rename 备份旧 App
+    if let Err(e) = fs::rename(dest_app_root, &backup_app) {
+        return cleanup_err(format!("备份原应用失败（未做改动）：{e}"));
+    }
+    if let Err(e) = fs::rename(&extracted_app, dest_app_root) {
+        let _ = fs::rename(&backup_app, dest_app_root);
+        return cleanup_err(format!("替换应用失败，已恢复原版本：{e}"));
+    }
+
+    // 签名校验（官方包已签名，若因挂载属性导致验证失败则 ad-hoc 重签一次，再失败回滚）
+    let dest_s = dest_app_root.to_string_lossy().into_owned();
+    let mut cs_verify = fsutil::run_process("/usr/bin/codesign", &["--verify", "--deep", "--strict", &dest_s], 40);
+    if !cs_verify.ok() {
+        let _ = crate::fsutil::adhoc_sign_app_bundle_stable(dest_app_root);
+        cs_verify = fsutil::run_process("/usr/bin/codesign", &["--verify", "--deep", "--strict", &dest_s], 40);
+    }
+    if !cs_verify.ok() {
+        let broken = stage_dir.join("broken_new.app");
+        let _ = fs::rename(dest_app_root, &broken);
+        let _ = fs::rename(&backup_app, dest_app_root);
+        return cleanup_err("新版本签名校验失败，已自动回滚到原版本".into());
+    }
+
+    let _ = fs::remove_dir_all(&stage_dir);
+    // 把旧包移到用户 Backups 目录留存（不留在 /Applications 也不留在包内）
+    let bdir = home_dir().join("Library/Application Support/fxClear/Backups");
+    let _ = fs::create_dir_all(&bdir);
+    let ts = fsutil::now_timestamp();
+    let dest_bak = bdir.join(format!("app-backup-before-{}-{}.app", expected_ver, ts));
+    if fs::rename(&backup_app, &dest_bak).is_err() {
+        let _ = fs::remove_dir_all(&backup_app);
+    }
+
+    Ok(format!("，旧版本已备份到 {}", bdir.display()))
+}
+
+fn find_single_app_in_stage(stage_dir: &Path) -> Option<PathBuf> {
+    let rd = fs::read_dir(stage_dir).ok()?;
+    let mut found: Vec<PathBuf> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() && p.extension().map(|x| x == "app").unwrap_or(false) {
+            found.push(p);
+        }
+    }
+    found.into_iter().next()
+}
+
+fn read_plist_version_str(plist: &Path) -> Option<String> {
+    let p = plist.to_string_lossy().into_owned();
+    let r = fsutil::run_process("/usr/bin/plutil", &["-extract", "CFBundleShortVersionString", "raw", &p], 5);
+    if r.ok() {
+        let v = r.stdout.trim().to_string();
+        if !v.is_empty() { return Some(v); }
+    }
+    let txt = fs::read_to_string(plist).ok()?;
+    extract_plist_short_version(&txt)
+}
+
+/// 纯函数：从 XML plist 文本提取 CFBundleShortVersionString 的值。
+pub fn extract_plist_short_version(xml: &str) -> Option<String> {
+    let k = xml.find("CFBundleShortVersionString")?;
+    let tail = &xml[k..];
+    let s = tail.find("<string>")? + 8;
+    let e = tail[s..].find("</string>")? + s;
+    Some(tail[s..e].trim().to_string())
 }
 
 #[cfg(test)]
@@ -323,7 +555,9 @@ fn ensure_post_delta_bundle_consistency_impl(exe: &Path, skip_temp_dir_check: bo
         }
     }
 
-    let cs = fsutil::run_process("/usr/bin/codesign", &["--force", "--deep", "--sign", "-", &app_root.to_string_lossy()], 60);
+    let cs_ok = crate::fsutil::adhoc_sign_app_bundle_stable(&app_root).is_ok();
+    let cs = fsutil::run_process("/usr/bin/codesign", &["--verify", "--deep", "--strict", &app_root.to_string_lossy()], 30);
+    if !cs_ok { return false; }
     if !cs.ok() { return false; }
     let verify = fsutil::run_process("/usr/bin/codesign", &["--verify", "--deep", "--strict", &app_root.to_string_lossy()], 30);
     verify.ok()
@@ -415,5 +649,176 @@ mod post_delta_self_heal_unit_tests {
         unsafe { std::env::set_var("HOME", orig_home); }
         unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock_file), libc::LOCK_UN); }
         let _ = fs::remove_dir_all(&sand);
+    }
+}
+
+#[cfg(test)]
+mod cross_version_and_full_zip_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    fn v081_assets() -> Vec<RemoteAsset> {
+        vec![
+            RemoteAsset { name: "chengjing-0.8.0-to-0.8.1.cxdelta".into(), browser_download_url: "https://example/cxd".into(), size: 3_010_133, digest: String::new() },
+            RemoteAsset { name: "chengjing-macos-arm64-v0.8.1.zip".into(), browser_download_url: "https://example/full".into(), size: 14_495_073, digest: "sha256:abc".into() },
+            RemoteAsset { name: "fxclear-cli-macos-arm64-v0.8.1.zip".into(), browser_download_url: "https://example/cli".into(), size: 1_531_235, digest: String::new() },
+        ]
+    }
+
+    #[test]
+    fn cross_version_plan_picks_full_zip_and_exact_delta_only_for_matching_baseline() {
+        let rel = RemoteRelease { tag_name: "v0.8.1".into(), name: String::new(), body: String::new(), published_at: String::new(), html_url: String::new(), assets: v081_assets() };
+        // 相邻版本 0.8.0 -> 增量包
+        match rel.plan_upgrade_for("0.8.0") {
+            Some(UpgradePlan::Delta(a)) => assert_eq!(a.name, "chengjing-0.8.0-to-0.8.1.cxdelta"),
+            _ => panic!("相邻版本 0.8.0 应选择精确增量包"),
+        }
+        // 跨版本 0.7.0 / 0.4.4 / 0.8.0 但目标只有别人的增量包 -> 完整 GUI zip，绝不拿错增量也绝不拿 CLI zip
+        for from_v in ["0.7.0", "0.6.0", "0.4.4"] {
+            match rel.plan_upgrade_for(from_v) {
+                Some(UpgradePlan::FullZip(a)) => assert_eq!(a.name, "chengjing-macos-arm64-v0.8.1.zip"),
+                _ => panic!("跨版本 {from_v} 必须回退到完整官方 zip 包"),
+            }
+        }
+        // 完全没有增量包的 Release 也能直升
+        let no_delta_rel = RemoteRelease {
+            tag_name: "v0.8.1".into(), name: String::new(), body: String::new(), published_at: String::new(), html_url: String::new(),
+            assets: v081_assets().into_iter().filter(|a| !a.name.ends_with(".cxdelta")).collect(),
+        };
+        assert!(matches!(no_delta_rel.plan_upgrade_for("0.7.0"), Some(UpgradePlan::FullZip(_))));
+    }
+
+    fn make_signed_app(parent: &Path, name: &str, ver: &str, body: &str) -> PathBuf {
+        let app = parent.join(name);
+        let macos = app.join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let plist = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleName</key><string>fxClear</string><key>CFBundleExecutable</key><string>fxClear</string><key>CFBundleShortVersionString</key><string>{ver}</string><key>CFBundleVersion</key><string>{ver}</string></dict></plist>\n");
+        fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        let bin = macos.join("fxClear");
+        fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perm = fs::metadata(&bin).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&bin, perm).unwrap();
+        let r = fsutil::run_process("/usr/bin/codesign", &["--force", "--deep", "--sign", "-", &app.to_string_lossy()], 30);
+        assert!(r.ok(), "测试 App 签名失败: {}", r.stderr);
+        app
+    }
+
+    #[test]
+    fn full_zip_installer_real_swap_and_rejects_corrupted_or_mismatched_zips() {
+        let lock = fs::File::create("/tmp/fxc-test-exclusive-home.lock").unwrap();
+        unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX); }
+        let orig_home = std::env::var("HOME").unwrap_or_default();
+        let root = std::env::temp_dir().join(format!("fxc_fullzip_test_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        unsafe { std::env::set_var("HOME", &root); }
+
+        // 目标旧 App 在独立子目录（模拟 /Applications 父目录可写场景）
+        let inst_dir = root.join("Installed");
+        fs::create_dir_all(&inst_dir).unwrap();
+        let target_app = inst_dir.join("澄净.app");
+        // 先在 pkg_src 造官方 zip（结构为 澄净.app/...）
+        let pkg_src = root.join("pkg_src");
+        fs::create_dir_all(&pkg_src).unwrap();
+        let _new_src_app = make_signed_app(&pkg_src, "澄净.app", "0.9.0", "echo NEW_090_BYTES");
+        let zip1 = root.join("new090.zip");
+        let ditto_pack = std::process::Command::new("/usr/bin/ditto")
+            .current_dir(&pkg_src)
+            .args(["-c", "-k", "--keepParent", "澄净.app", &zip1.to_string_lossy()])
+            .output().unwrap();
+        assert!(ditto_pack.status.success());
+        let sha1 = delta_patch::sha256_hex(&fs::read(&zip1).unwrap());
+
+        // 安装旧版 0.4.4（跨多个版本直接升到 0.9.0！）
+        fs::create_dir_all(&inst_dir).ok();
+        let _old_src = make_signed_app(&inst_dir, "澄净.app", "0.4.4", "echo OLD_044");
+
+        // A. 错误 SHA-256 -> 拒绝且原 App 一字未动
+        let bad = install_full_app_zip(&zip1, "0000deadbeef", &target_app, "0.9.0", &AtomicBool::new(false));
+        assert!(bad.is_err(), "SHA 错误必须拒绝");
+        assert_eq!(read_plist_version_str(&target_app.join("Contents/Info.plist")).as_deref(), Some("0.4.4"));
+
+        // B. 正确包但 expected_ver 不一致 -> 拒绝且回滚/未动原包
+        let mism = install_full_app_zip(&zip1, &sha1, &target_app, "0.9.9", &AtomicBool::new(false));
+        assert!(mism.is_err(), "目标版本不匹配必须拒绝");
+        assert_eq!(read_plist_version_str(&target_app.join("Contents/Info.plist")).as_deref(), Some("0.4.4"));
+        assert!(fs::read_to_string(target_app.join("Contents/MacOS/fxClear")).unwrap().contains("OLD_044"));
+
+        // C. 真正跨版本替换（0.4.4 -> 0.9.0 直升，跳过中间所有版本）
+        let ok = install_full_app_zip(&zip1, &sha1, &target_app, "0.9.0", &AtomicBool::new(false));
+        assert!(ok.is_ok(), "跨版本完整包升级应成功: {:?}", ok);
+        assert_eq!(read_plist_version_str(&target_app.join("Contents/Info.plist")).as_deref(), Some("0.9.0"));
+        assert!(fs::read_to_string(target_app.join("Contents/MacOS/fxClear")).unwrap().contains("NEW_090_BYTES"));
+        // 签名校验通过
+        let cs = fsutil::run_process("/usr/bin/codesign", &["--verify", "--deep", "--strict", &target_app.to_string_lossy()], 20);
+        assert!(cs.ok(), "升级后 codesign 必须验证通过: {}", cs.stderr);
+        // 父目录无残留隐藏 staging/backup 垃圾
+        let leftovers: Vec<_> = fs::read_dir(&inst_dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".fxc-upd")).collect();
+        assert!(leftovers.is_empty(), "安装完成后不得残留 .fxc-upd 临时目录: {:?}", leftovers);
+        // Backups 目录留存了旧版备份
+        assert!(root.join("Library/Application Support/fxClear/Backups").exists());
+
+        unsafe { std::env::set_var("HOME", orig_home); }
+        unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock), libc::LOCK_UN); }
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod ablation_cross_version_probe {
+    use super::*;
+
+    /// 旧算法基线（复刻改动前 find_delta_asset_for 逻辑）用于对照
+    fn legacy_find_delta<'a>(rel: &'a RemoteRelease, cur: &str) -> Option<&'a RemoteAsset> {
+        let pref = format!("chengjing-{}-to-{}.cxdelta", cur, rel.version_number());
+        if let Some(a) = rel.assets.iter().find(|a| a.name == pref) { return Some(a); }
+        if let Some(a) = rel.assets.iter().find(|a| a.name.ends_with(".cxdelta") && a.name.contains(&format!("chengjing-{}-", cur))) { return Some(a); }
+        rel.assets.iter().find(|a| a.name.ends_with(".cxdelta"))
+    }
+
+    #[test]
+    #[ignore]
+    fn ablation_cross_version_probe_entry() {
+        // 使用线上真实 v0.8.1 Release 资产清单形状（只有 0.8.0->0.8.1 增量 + 完整 zip）
+        let rel = RemoteRelease {
+            tag_name: "v0.8.1".into(), name: String::new(), body: String::new(), published_at: String::new(), html_url: String::new(),
+            assets: vec![
+                RemoteAsset { name: "chengjing-0.8.0-to-0.8.1.cxdelta".into(), browser_download_url: "u1".into(), size: 3_010_133, digest: String::new() },
+                RemoteAsset { name: "chengjing-macos-arm64-v0.8.1.zip".into(), browser_download_url: "u2".into(), size: 14_495_073, digest: String::new() },
+                RemoteAsset { name: "fxclear-cli-macos-arm64-v0.8.1.zip".into(), browser_download_url: "u3".into(), size: 1_531_235, digest: String::new() },
+            ],
+        };
+        let cur_versions = ["0.8.0", "0.7.0", "0.6.0", "0.5.0", "0.4.4"];
+        let mut old_ok = 0;
+        let mut new_ok = 0;
+        let mut new_delta_used = 0;
+        for cv in cur_versions {
+            // 旧策略：拿到不匹配的增量包或 None -> 因 from_version 不等必然失败/禁用（相邻 0.8.0 才算匹配成功）
+            let legacy_ok = legacy_find_delta(&rel, cv)
+                .map(|a| a.name == format!("chengjing-{cv}-to-0.8.1.cxdelta"))
+                .unwrap_or(false);
+            if legacy_ok { old_ok += 1; }
+            if rel.plan_upgrade_for(cv).is_some() {
+                new_ok += 1;
+                if matches!(rel.plan_upgrade_for(cv), Some(UpgradePlan::Delta(_))) { new_delta_used += 1; }
+            }
+        }
+        // 无增量包 Release 场景
+        let no_delta_rel = RemoteRelease {
+            tag_name: "v0.8.1".into(), name: String::new(), body: String::new(), published_at: String::new(), html_url: String::new(),
+            assets: rel.assets.iter().filter(|a| !a.name.ends_with(".cxdelta")).cloned().collect(),
+        };
+        let no_delta_old_ok = legacy_find_delta(&no_delta_rel, "0.8.0").is_some();
+        let no_delta_new_ok = no_delta_rel.plan_upgrade_for("0.8.0").is_some();
+
+        println!("ABLATION_JSON:{}", serde_json::json!({
+            "scenarios_total": cur_versions.len() + 1,
+            "old_ok": old_ok + if no_delta_old_ok { 1 } else { 0 },
+            "new_ok": new_ok + if no_delta_new_ok { 1 } else { 0 },
+            "new_delta_used": new_delta_used,
+            "cur_versions": cur_versions,
+        }));
     }
 }

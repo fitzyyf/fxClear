@@ -74,24 +74,28 @@ fn sandbox_end_to_end_all_core_engines() {
         fs::write(&cache_f, b"0123456789abcdef").unwrap();
 
         let items = vec![path_item(&doc_dir), path_item(&cache_f)];
+        let expected_cache_bytes = fxcore::fsutil::total_size(&cache_f.to_string_lossy(), &Arc::new(AtomicBool::new(false)));
+        assert!(expected_cache_bytes >= 16);
         let rep = fxcore::removal::execute_removal(&items, RemovalMode::Vault, None, Arc::new(AtomicBool::new(false)), |_, _, _| {});
-        assert_eq!(rep.failed_count, 0, "入保险箱不应有失败: {:?}", rep.failures);
-        assert_eq!(rep.vault_stored_count, 2, "应有 2 项移入保险箱，实际报告: {:?}", rep);
-        assert!(!doc_dir.exists() && !cache_f.exists(), "移入保险箱后原位置文件必须消失");
+        assert_eq!(rep.failed_count, 0, "执行不应有失败: {:?}", rep.failures);
+        assert_eq!(rep.vault_stored_count, 1, "不可再生的配置目录才应移入保险箱，实际报告: {:?}", rep);
+        assert_eq!(rep.deleted_count, 1, "纯缓存文件应直接物理清理");
+        assert_eq!(rep.freed_bytes, expected_cache_bytes, "纯缓存按其真实磁盘占用立即释放");
+        assert!(!doc_dir.exists() && !cache_f.exists(), "处理后两类项目原位置都应消失");
         assert!(rep.vault_batch_id.is_some(), "必须产生保险箱批次 ID 供还原");
 
         let bid = rep.vault_batch_id.unwrap();
         let batches = fxcore::vault::list_vault_batches();
         assert!(batches.iter().any(|b| b.id == bid), "保险箱列表必须能查到刚存入的批次");
         let listed = batches.iter().find(|b| b.id == bid).unwrap();
-        assert_eq!(listed.entries.len(), 2);
+        assert_eq!(listed.entries.len(), 1, "保险箱批次里只应包含配置目录");
 
         let rb = fxcore::vault::restore_vault_batch(&bid);
         assert_eq!(rb.failed_count, 0, "还原不应失败: {:?}", rb.failures);
         assert_eq!(fs::read_to_string(&doc_dir.join("config.ini")).unwrap(), "hello-config-12345", "还原后文件内容必须一字不差！");
-        assert_eq!(fs::read_to_string(&cache_f).unwrap(), "0123456789abcdef");
+        assert!(!cache_f.exists(), "已物理释放的纯缓存不应被保险箱还原复活");
         assert!(!sh.dir.join("Library/Application Support/fxClear/Vault").join(&bid).exists(), "还原后保险箱批次目录应已清空");
-        println!("✓ [1] 保险箱存入与一键还原往返实测通过");
+        println!("✓ [1] 保险箱模式分流（纯缓存直删 + 配置入箱一键还原往返）实测通过");
     }
 
     // ==================== 2. 聊天数据库三件套（db + wal + shm）整组入保险箱与还原完整性 ====================

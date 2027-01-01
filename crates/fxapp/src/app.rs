@@ -362,6 +362,10 @@ impl FxClearApp {
         let est = format_bytes(plan.est_bytes);
         let is_trash = plan.mode == RemovalMode::Trash;
         let is_vault = plan.mode == RemovalMode::Vault;
+        let home_str = fxcore::safety::home_dir().to_string_lossy().into_owned();
+        let pure_count = if is_vault {
+            plan.items.iter().filter(|it| matches!(&it.action, fxcore::models::RemovalAction::Path(p) if fxcore::models::is_renewable_cache_path(p, &home_str))).count()
+        } else { 0 };
         let has_term = plan.terminate_app.is_some();
         let admin_count = plan.admin_count;
         let has_command = plan.has_command;
@@ -398,6 +402,14 @@ impl FxClearApp {
                     }
                     if has_command {
                         ui.text("· 含官方清理命令（如 brew / docker），执行后立即生效").text_size(13).line_height(20).w_fill();
+                    }
+                    if pure_count > 0 {
+                        let tip = if pure_count == n_items {
+                            "· 所选均为可再生纯缓存：直接物理清理并立即释放空间（不进保险箱）".to_string()
+                        } else {
+                            format!("· 其中 {pure_count} 项纯缓存直接清理释放；其余配置与数据放入保险箱可还原")
+                        };
+                        ui.text(tip).text_size(13).line_height(20).w_fill();
                     }
                 });
 

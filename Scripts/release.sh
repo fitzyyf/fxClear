@@ -392,7 +392,7 @@ PY
   fi
   /usr/bin/plutil -replace CFBundleShortVersionString -string "${NEW_VER}" "${REH_APP}/Contents/Info.plist"
   /usr/bin/plutil -replace CFBundleVersion -string "${NEW_VER}" "${REH_APP}/Contents/Info.plist"
-  codesign --force --deep --sign - "${REH_APP}" >/dev/null 2>&1
+  codesign --force --deep --sign - --requirements '=designated => identifier "com.fxclear.app"' "${REH_APP}" >/dev/null 2>&1
   codesign --verify --deep --strict "${REH_APP}" || die "演练 App 重签后 codesign 验证失败"
 
   DIST_GUI_SHA="$(shasum -a 256 dist/澄净.app/Contents/MacOS/fxClear | awk '{print $1}')"

@@ -4,7 +4,7 @@ use cpui::{Color, Font, Rect, Sizing, Ui};
 use fxcore::models::format_bytes;
 use fxcore::process_mgr::ProcessInfo;
 
-use crate::state::FxClearApp;
+use crate::state::{ClusterPending, FxClearApp};
 use crate::views::common::shorten_home;
 use crate::views::kit;
 
@@ -110,6 +110,7 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
         });
 
+        draw_cluster_dialog_always(app, ui);
         if app.proc_view_tab == 1 {
             ui.column().w_fill().h_fill().children(|ui| {
                 crate::views::threads::render_threads_analysis(app, ui);
@@ -136,6 +137,7 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             return;
         }
 
+        if app.proc_list_mode == 1 {
         // ===== 1. 顶部双排行条形图（CPU 与 内存） =====
         let ram_total = total_ram_bytes();
         let mut cpu_sorted: Vec<&ProcessInfo> = app.procs.iter().collect();
@@ -151,9 +153,14 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         mem_sorted.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes));
         let max_mem = mem_sorted.first().map(|p| p.mem_bytes as f32).unwrap_or(1.0).max(1.0);
         let mem_color = Color::hex(0xB5E8B0);
-        let mem_rows: Vec<(String, String, f32, Color)> = mem_sorted.iter().take(8).map(|p| {
-            (p.name.clone(), format_bytes(p.mem_bytes), (p.mem_bytes as f32) / max_mem, mem_color)
-        }).collect();
+        let mem_rows: Vec<(String, String, f32, Color)> = if app.proc_list_mode == 0 {
+            let mut cls = fxcore::mem_mgr::build_app_clusters(&app.procs, &app.proc_footprints, &|p| fxcore::models::path_exists(p));
+            cls.sort_by(|a, b| b.footprint_bytes.cmp(&a.footprint_bytes));
+            let max_c = cls.first().map(|c| c.footprint_bytes).unwrap_or(1).max(1) as f32;
+            cls.iter().take(8).map(|c| (c.name.clone(), format_bytes(c.footprint_bytes), (c.footprint_bytes as f32) / max_c, mem_color)).collect()
+        } else {
+            mem_sorted.iter().take(8).map(|p| (p.name.clone(), format_bytes(p.mem_bytes), (p.mem_bytes as f32) / max_mem, mem_color)).collect()
+        };
 
         let mut cpu_bar_click: Option<usize> = None;
         let mut mem_bar_click: Option<usize> = None;
@@ -162,7 +169,8 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 draw_bar_panel(ui, "CPU 占用排行 Top 8（点击色条定位进程）", &cpu_rows, &mut cpu_bar_click);
             });
             ui.column().w_fill().children(|ui| {
-                draw_bar_panel(ui, &format!("内存占用排行 Top 8（物理内存共 {}）", format_bytes(ram_total)), &mem_rows, &mut mem_bar_click);
+                let mem_title = if app.proc_list_mode == 0 { format!("内存占用排行 Top 8（应用簇真实内存 · 物理内存共 {}）", format_bytes(ram_total)) } else { format!("内存占用排行 Top 8（物理内存共 {}）", format_bytes(ram_total)) };
+                draw_bar_panel(ui, &mem_title, &mem_rows, &mut mem_bar_click);
             });
         });
         if let Some(i) = cpu_bar_click {
@@ -171,21 +179,157 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             }
         }
         if let Some(i) = mem_bar_click {
-            if let Some(p) = mem_sorted.get(i) {
-                app.proc_search = p.name.clone();
+            if app.proc_list_mode == 1 {
+                if let Some(p) = mem_sorted.get(i) {
+                    app.proc_search = p.name.clone();
+                }
             }
         }
+        }
+
+        let due_mp = app.mem_pressure_last.map(|t| t.elapsed() >= Duration::from_secs(5)).unwrap_or(true);
+        if due_mp && !app.mem_pressure_loading && !cfg!(test) {
+            app.start_mem_pressure_refresh();
+        }
+        // 单行紧凑内存压力条（建议文案放 tooltip，不占版面）
+        ui.row().w_fill().px(4).py(2).gap(12).items_center().children(|ui| {
+            if let Some(mp) = &app.mem_pressure {
+                let c = match mp.status_label.as_str() {
+                    "轻松" | "正常" => ui.theme().success,
+                    "偏紧" => ui.theme().warning,
+                    _ => ui.theme().danger,
+                };
+                let tc = crate::theme::status_text_on_panels(c, ui.theme());
+                let tip = mp.advice.clone();
+                ui.row().gap(12).items_center().children(|ui| {
+                    ui.text(format!("● 内存{}", mp.status_label)).text_size(13).font_medium().text_color(tc).tooltip(&tip);
+                    ui.text(format!("余量 {}%", mp.headroom_pct)).text_size(12).muted();
+                    ui.text(format!("Swap {}", format_bytes(mp.swap_used_bytes))).text_size(12).muted();
+                    ui.text(format!("压缩 {}", format_bytes(mp.compressed_bytes))).text_size(12).muted();
+                });
+            } else {
+                ui.text("● 内存压力未采样").text_size(12).muted();
+            }
+            if ui.button("刷新内存状态").small().ghost().disabled(app.mem_pressure_loading).clicked() {
+                app.start_mem_pressure_refresh();
+            }
+        });
 
         // ===== 2. 过滤栏 =====
         ui.row().w_fill().gap(10).items_center().children(|ui| {
             ui.text_input(&mut app.proc_search).placeholder("搜索进程名 / PID / 路径…").icon(cpui::IconName::Search).w_fill();
+            ui.tabs(&mut app.proc_list_mode, &[(0usize, "按应用聚合"), (1, "单进程列表")]);
             ui.tabs(&mut app.proc_sort, &[(0usize, "按内存"), (1, "按 CPU"), (2, "按名称")]);
             ui.checkbox(&mut app.proc_only_apps, "仅 App 进程");
         });
 
+        // 按应用簇聚合模式：渲染完直接 return（闭包内 return，仅跳过下方单进程列表）
+        if app.proc_list_mode == 0 {
+            let all_clusters = fxcore::mem_mgr::build_app_clusters(&app.procs, &app.proc_footprints, &|p| fxcore::models::path_exists(p));
+            let q = app.proc_search.trim().to_lowercase();
+            let mut clusters: Vec<fxcore::mem_mgr::AppCluster> = all_clusters.into_iter().filter(|c| {
+                if app.proc_only_apps && c.app_path.is_none() { return false; }
+                if q.is_empty() { return true; }
+                c.name.to_lowercase().contains(&q)
+                    || c.app_path.as_deref().map(|p| p.to_lowercase().contains(&q)).unwrap_or(false)
+                    || c.pids.iter().any(|pid| pid.to_string() == q)
+            }).collect();
+            match app.proc_sort {
+                0 => clusters.sort_by(|a, b| b.is_ghost.cmp(&a.is_ghost).then(b.footprint_bytes.cmp(&a.footprint_bytes))),
+                1 => clusters.sort_by(|a, b| b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal)),
+                _ => clusters.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            }
+            let max_mem = clusters.iter().map(|c| c.footprint_bytes).max().unwrap_or(1).max(1) as f32;
+            let max_cpu_c = clusters.iter().map(|c| c.cpu_percent).fold(1.0f32, f32::max).max(10.0);
+            ui.column().w_fill().h_fill().children(|ui| {
+                ui.row().w_fill().px(12).pb(4).gap(8).items_center().children(|ui| {
+                    let mc = ui.theme().muted_foreground;
+                    ui.text("应用簇").text_size(12).text_color(mc).w_fill();
+                    ui.text("进程数").text_size(12).text_color(mc).w(52);
+                    ui.text("CPU").text_size(12).text_color(mc).w(104);
+                    ui.text("真实内存").text_size(12).text_color(mc).w(136);
+                    ui.text("操作").text_size(12).text_color(mc).w(232);
+                });
+                let mut pending_cluster: Option<ClusterPending> = None;
+                let mut thread_jump: Option<(i32, String)> = None;
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().gap(2).px(4).pb(16).children(|ui| {
+                        for c in clusters.iter().take(300) {
+                            let green = kit::hue_on(0x2FBF8F, ui.theme().surface);
+                            let accent = ui.theme().accent;
+                            let title = if c.protected {
+                                format!("[保护] {}", c.name)
+                            } else if c.is_ghost {
+                                format!("{}（App 已删除·驻留）", c.name)
+                            } else {
+                                c.name.clone()
+                            };
+                            let p_cnt = format!("{} 个", c.pids.len());
+                            let fp_txt = format_bytes(c.footprint_bytes);
+                            let cpu_txt = format!("{:.1}%", c.cpu_percent);
+                            let cpu_frac = (c.cpu_percent / max_cpu_c).clamp(0.0, 1.0);
+                            let mem_frac = (c.footprint_bytes as f32 / max_mem).clamp(0.0, 1.0);
+                            let tip = if c.is_ghost {
+                                "所属 App 或可执行文件已不在磁盘上，但进程仍驻留在内存中，可安全整簇退出。".to_string()
+                            } else {
+                                format!("PID 列表：{:?}", &c.pids[..c.pids.len().min(20)])
+                            };
+                            kit::clean_row(ui, c.is_ghost, |ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text(title).text_size(13).font_medium().truncate().tooltip(&tip).w_fill();
+                                    ui.text(p_cnt).text_size(12).mono().muted().w(52);
+                                    ui.row().w(104).gap(6).items_center().children(|ui| {
+                                        ui.column().w(56).children(|ui| {
+                                            kit::meter_bar(ui, ("cl_cpu", c.pids.first().copied().unwrap_or(0)), cpu_frac, 5.0, accent, false);
+                                        });
+                                        ui.text(cpu_txt).text_size(12).mono().muted();
+                                    });
+                                    ui.row().w(136).gap(8).items_center().pr(8).children(|ui| {
+                                        ui.column().w(46).children(|ui| {
+                                            kit::meter_bar(ui, ("cl_mem", c.pids.first().copied().unwrap_or(0)), mem_frac, 5.0, green, false);
+                                        });
+                                        ui.text(fp_txt).text_size(12).mono().muted().w(78);
+                                    });
+                                    ui.row().w(232).gap(8).items_center().children(|ui| {
+                                        if ui.button("线程").small().outline().tooltip("查看主进程的线程与死锁分析").clicked() {
+                                            thread_jump = Some((c.pids[0], c.name.clone()));
+                                        }
+                                        if c.protected {
+                                            ui.text("系统保护").text_size(12).muted().tooltip(&c.protect_reason);
+                                        } else {
+                                            if c.can_restart {
+                                                if ui.button("优雅重启").small().ghost().tooltip("正常退出该 App 全部进程并重新打开（不强杀未保存数据）").clicked() {
+                                                    pending_cluster = Some(ClusterPending::Restart { name: c.name.clone(), app_path: c.app_path.clone().unwrap_or_default() });
+                                                }
+                                            }
+                                            if ui.button("退出").small().ghost().tooltip("向该簇全部非保护进程发送 SIGTERM 优雅退出").clicked() {
+                                                pending_cluster = Some(ClusterPending::Quit { name: c.name.clone(), pids: c.pids.clone(), force: false });
+                                            }
+
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+                });
+                if let Some(p) = pending_cluster {
+                    app.cluster_confirm = Some(p);
+                }
+                if let Some((pid, name)) = thread_jump {
+                    app.select_thread_target(pid, name);
+                    app.proc_view_tab = 1;
+                    app.start_thread_live_refresh();
+                }
+            });
+            return;
+        }
+
         // ===== 3. 紧凑图形化进程列表（每行带迷你占用条） =====
         let filtered = filtered_procs(app);
         let shown: Vec<ProcessInfo> = filtered.into_iter().take(300).collect();
+        let max_cpu = shown.iter().map(|p| p.cpu_percent).fold(10.0f32, f32::max);
+        let max_mem = shown.iter().map(|p| p.mem_bytes).max().unwrap_or(1).max(1) as f32;
 
 
         ui.column().w_fill().h_fill().children(|ui| {
@@ -301,3 +445,40 @@ pub fn render_processes_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     }
 }
 
+
+fn draw_cluster_dialog_always(app: &mut FxClearApp, ui: &mut Ui<'_>) {
+    if app.cluster_confirm.is_none() {
+        if ui.is_dialog_open("fxclear_cluster_confirm") {
+            ui.close_dialog("fxclear_cluster_confirm");
+        }
+        return;
+    }
+    if !ui.is_dialog_open("fxclear_cluster_confirm") {
+        ui.open_dialog("fxclear_cluster_confirm");
+    }
+    if let Some(p) = app.cluster_confirm.clone() {
+        let (title, desc, confirm_lbl, danger): (String, String, &str, bool) = match &p {
+            ClusterPending::Quit { name, pids, force } => {
+                if *force {
+                    (format!("强制结束「{name}」整簇 {} 个进程？", pids.len()), "将向该应用簇所有非保护进程发送 SIGKILL，未保存的数据可能丢失。确认继续？".to_string(), "确认整组强杀", true)
+                } else {
+                    (format!("优雅退出「{name}」整簇？"), format!("将向「{name}」相关的 {} 个非保护进程发送退出请求（允许正常保存），完成后会核验是否真实退出并记入清理记录。", pids.len()), "确认整组退出", false)
+                }
+            }
+            ClusterPending::Restart { name, .. } => (
+                format!("优雅重启「{name}」？"),
+                "会先尝试让该 App 正常退出全部进程（等待最多 5 秒，若你在保存弹窗中点取消则不会强杀也不会重开），确认全部退出后自动重新打开它，并对比重启前后的真实内存占用。".to_string(),
+                "确认重启应用", false,
+            ),
+        };
+        let mut dlg = ui.alert_dialog("fxclear_cluster_confirm", &title).description(&desc).cancel("取消").confirm(confirm_lbl);
+        if danger { dlg = dlg.danger(); }
+        if dlg.confirmed() {
+            app.exec_cluster_pending(p.clone());
+            app.cluster_confirm = None;
+        }
+        if ui.dialog_dismissed("fxclear_cluster_confirm") {
+            app.cluster_confirm = None;
+        }
+    }
+}

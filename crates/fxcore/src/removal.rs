@@ -123,16 +123,31 @@ fn collision_free_dest(dir: &Path, src: &str) -> String {
     dir.join(format!("{fname} {stamp}-{}", std::process::id())).to_string_lossy().into_owned()
 }
 
-fn remove_permanently_local(p: &str) -> bool {
+fn try_local_remove_once(p: &str) -> bool {
     let is_dir = fsutil::is_dir_no_follow(p);
     let first = if is_dir { fs::remove_dir_all(p) } else { fs::remove_file(p) };
     if first.is_ok() && !fsutil::exists_no_follow(p) { return true; }
-    if is_dir {
-        fsutil::chmod_u_plus_rw(p);
-    } else {
-        let _ = fsutil::run_process("/bin/chmod", &["u+w", p], 10);
-    }
+    if is_dir { fsutil::chmod_u_plus_rw(p); } else { let _ = fsutil::run_process("/bin/chmod", &["u+w", p], 10); }
+    false
+}
+
+fn remove_permanently_local(p: &str) -> bool {
+    if try_local_remove_once(p) { return true; }
+    crate::fsutil::clear_immutable_and_writable(p);
+    if try_local_remove_once(p) { return true; }
     fsutil::run_process("/bin/rm", &["-rf", p], 180).ok() && !fsutil::exists_no_follow(p)
+}
+
+/// 纯函数：无 FDA 时 TCC 沙盒容器不弹管理员密码框、直接给权限指引（供单测锁定「不白弹密码框」契约）。
+pub fn needs_fda_grant_for_cleanup(path: &str, fda_ok: bool) -> bool {
+    fsutil::is_tcc_protected_container_path(path) && !fda_ok
+}
+
+fn try_trash_local(p: &str, size: u64, report: &mut RemovalReport) -> bool {
+    let before_trash = report.trashed_count;
+    let before_fail = report.failed_count;
+    record_trash_result(p, size, report);
+    report.trashed_count > before_trash && report.failed_count == before_fail
 }
 
 fn record_trash_failure(report: &mut RemovalReport, p: &str, e: &str) {
@@ -244,7 +259,9 @@ where
     let mut admin_ops: Vec<AdminOp> = Vec::new();
     let mut dock_stale_paths: Vec<String> = Vec::new();
     let mut skipped_by_cancel = 0usize;
+    let home_str = crate::safety::home_dir().to_string_lossy().into_owned();
 
+    let fda_ok = matches!(crate::fda::check_fda_effective(), crate::fda::FdaState::Effective);
     // 第一遍：用户态项目立即处理；管理员项目收集后一次提权批量执行
     for (idx, item) in items.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -281,10 +298,17 @@ where
                     report.failures.push(format!("数据库安全保护：拒绝单独拆删数据库日志文件「{}」", item.label));
                     continue;
                 }
-                if mode == RemovalMode::Vault {
+                // Regenerability 分流：纯缓存可再生、系统会自行重建，进保险箱同盘 rename 30 天不释放物理空间，
+                // 因此保险箱模式下对保守白名单内的纯缓存直接走物理回收；配置/容器/个人数据仍一律进保险箱。
+                let split_on = crate::models::ablation_factor_enabled("vault_split") && crate::models::is_renewable_cache_path(&p, &home_str);
+                let effective_mode = if mode == RemovalMode::Vault && !split_on {
                     vault_queue.push((p, item.label.clone()));
                     continue;
-                }
+                } else if mode == RemovalMode::Vault {
+                    RemovalMode::Permanent
+                } else {
+                    mode
+                };
 
                 let size = if item.size_bytes > 0 { item.size_bytes } else { fsutil::total_size(&p, &cancel) };
                 if p.starts_with(&format!("{}/Library/LaunchAgents/", crate::safety::home_dir().to_string_lossy())) && p.ends_with(".plist") {
@@ -292,22 +316,29 @@ where
                     let _ = fsutil::run_process("/bin/launchctl", &["bootout", &target], 5);
                 }
 
-                if is_protected_sandbox_container(&p) && mode == RemovalMode::Trash {
+                if needs_fda_grant_for_cleanup(&p, fda_ok) {
                     report.failed_count += 1;
-                    report.failures.push(format!("{p} 是受 macOS 保护的沙盒容器，系统不允许移入废纸篓。请改用「保险箱暂存」或「彻底删除」"));
+                    report.failures.push(fsutil::permission_failure_guidance(&p, &item.label, false, "清理"));
                     continue;
                 }
 
                 if fsutil::can_remove_without_admin(&p) {
-                    match mode {
-                        RemovalMode::Trash => record_trash_result(&p, size, &mut report),
+                    match effective_mode {
+                        RemovalMode::Trash => {
+                            if !try_trash_local(&p, size, &mut report) {
+                                // 系统拒绝移废纸篓时安全兜底移入可还原保险箱（绝不执行 rm，守住 Trash 无 rm 铁律）
+                                vault_queue.push((p, item.label.clone()));
+                            }
+                        }
                         RemovalMode::Permanent => {
                             if remove_permanently_local(&p) {
                                 report.deleted_count += 1;
                                 report.freed_bytes += size;
+                            } else if is_admin_removal_allowed(&p, &safety) {
+                                admin_ops.push(AdminOp::Rm { src: p, label: item.label.clone(), size });
                             } else {
                                 report.failed_count += 1;
-                                report.failures.push(format!("彻底删除失败：{p}"));
+                                report.failures.push(fsutil::permission_failure_guidance(&p, &item.label, fda_ok, "彻底删除"));
                             }
                         }
                         RemovalMode::Vault => unreachable!(),
@@ -315,7 +346,7 @@ where
                 } else if !is_admin_removal_allowed(&p, &safety) {
                     report.failed_count += 1;
                     report.failures.push(format!("需要管理员权限且超出允许范围，已保护跳过：{p}"));
-                } else if mode == RemovalMode::Trash {
+                } else if effective_mode == RemovalMode::Trash {
                     let trash_dir = crate::safety::home_dir().join(".Trash");
                     let _ = fs::create_dir_all(&trash_dir);
                     let dest = collision_free_dest(&trash_dir, &p);
@@ -364,9 +395,40 @@ where
         report.failed_count += skipped_by_cancel;
         report.failures.push(format!("其余 {skipped_by_cancel} 项因取消而保留原样未处理"));
     }
+
+    // 卸载收尾闭环：对已离开原路径的 .app 仅注销自身 LaunchServices 注册（偏好防回写由先终止目标应用保证）
+    unregister_departed_apps(items);
+
     report.removed_count = report.deleted_count + report.trashed_count + report.vault_stored_count;
     progress("完成", total, total);
     report
+}
+
+const LSREGISTER_BIN: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+/// 仅注销指定 App 自身在 LaunchServices 中的登记，严禁传 -kill（否则会重置用户全部默认打开方式）
+pub fn lsregister_unregister_args(app_path: &str) -> Vec<String> {
+    vec!["-u".to_string(), app_path.to_string()]
+}
+
+fn unregister_departed_apps(items: &[PlannedItem]) {
+    if !crate::models::ablation_factor_enabled("lsregister") || !fsutil::exists_no_follow(LSREGISTER_BIN) {
+        return;
+    }
+    let mut apps = std::collections::HashSet::new();
+    for it in items {
+        if let RemovalAction::Path(raw) = &it.action {
+            let p = lexical_standardize(raw).to_string_lossy().into_owned();
+            if p.ends_with(".app") && !fsutil::exists_no_follow(&p) {
+                apps.insert(p);
+            }
+        }
+    }
+    for app in apps {
+        let args = lsregister_unregister_args(&app);
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let _ = fsutil::run_process(LSREGISTER_BIN, &refs, 10);
+    }
 }
 
 /// 唯一的管理员脚本执行器：所有提权动作拼进同一个脚本，一次 osascript 密码框跑完，再逐条双向核验。
@@ -572,5 +634,356 @@ mod tests {
         unsafe { std::env::remove_var("FXC_DISABLE_DOCK_MUTATION"); }
         assert_eq!(rep.deleted_count, 2);
         assert_eq!(rep.freed_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod unregister_tests {
+    use super::*;
+
+    #[test]
+    fn lsregister_args_only_unregister_and_never_kill() {
+        let args = lsregister_unregister_args("/Applications/Foo.app");
+        assert_eq!(args, vec!["-u".to_string(), "/Applications/Foo.app".to_string()]);
+        assert!(!args.iter().any(|a| a == "-kill" || a == "-kill " || a.contains("kill")));
+    }
+}
+
+#[cfg(test)]
+mod ablation_probes {
+    use super::*;
+    use serde_json::json;
+
+    struct HomeGuard(Option<String>);
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => unsafe { std::env::set_var("HOME", v) },
+                None => unsafe { std::env::remove_var("HOME") },
+            }
+        }
+    }
+
+    fn write_pseudo_random(path: &Path, bytes: usize, seed: u64) {
+        use std::io::Write;
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent).unwrap(); }
+        let mut f = fs::File::create(path).unwrap();
+        let mut state = seed.wrapping_add(0x9E3779B97F4A7C15);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut written = 0;
+        while written < bytes {
+            for b in buf.iter_mut() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *b = (state >> 24) as u8;
+            }
+            let n = (bytes - written).min(buf.len());
+            f.write_all(&buf[..n]).unwrap();
+            written += n;
+        }
+        f.sync_all().unwrap();
+    }
+
+    fn vault_entry_exists(orig: &str) -> bool {
+        crate::vault::list_vault_batches().iter().any(|b| {
+            b.entries.iter().any(|e| e.original_path == orig && fsutil::exists_no_follow(&e.vault_path))
+        })
+    }
+
+    #[test]
+    #[ignore]
+    fn ablation_core_probe() {
+        let mode = std::env::var("FXC_PROBE").unwrap_or_default();
+        if mode == "split" {
+            let orig_home = std::env::var("HOME").ok();
+            let _guard = HomeGuard(orig_home);
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let sandbox = std::env::temp_dir().join(format!("fxc_abl_split_{}_{}", std::process::id(), nanos));
+            fs::create_dir_all(&sandbox).unwrap();
+            unsafe { std::env::set_var("HOME", &sandbox) };
+            let sh = sandbox.to_string_lossy().into_owned();
+
+            let pref_domain = format!("com.fxclear.ablprobe.s{}_{}", std::process::id(), nanos % 1_000_000);
+            let p1 = format!("{sh}/Library/Caches/com.example.cachea/cache.bin");
+            let p2 = format!("{sh}/Library/Caches/org.example.cacheb/cache.bin");
+            let p3 = format!("{sh}/Library/Logs/ExampleApp/app.log");
+            let p4 = format!("{sh}/Library/Preferences/{pref_domain}.plist");
+            let p5 = format!("{sh}/Library/Application Support/ExampleApp/profile.dat");
+
+            write_pseudo_random(Path::new(&p1), 4 * 1024 * 1024, 11);
+            write_pseudo_random(Path::new(&p2), 4 * 1024 * 1024, 22);
+            write_pseudo_random(Path::new(&p3), 2 * 1024 * 1024, 33);
+            fs::create_dir_all(Path::new(&p4).parent().unwrap()).unwrap();
+            fs::write(&p4, b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>k</key><string>v</string></dict></plist>").unwrap();
+            write_pseudo_random(Path::new(&p5), 2 * 1024 * 1024, 55);
+
+            let paths = [&p1, &p2, &p3, &p4, &p5];
+            let sizes: Vec<u64> = paths.iter().map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect();
+            let items: Vec<PlannedItem> = paths.iter().map(|p| PlannedItem {
+                label: Path::new(p).file_name().unwrap().to_string_lossy().into_owned(),
+                action: RemovalAction::Path(p.to_string()), size_bytes: sizes[paths.iter().position(|x| *x == *p).unwrap()],
+            }).collect();
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let avail0 = crate::auto_guard::total_disk_free_bytes();
+            let rep = execute_removal(&items, RemovalMode::Vault, None, cancel, |_, _, _| {});
+            let avail1 = crate::auto_guard::total_disk_free_bytes();
+
+            let mut physically_gone = 0u64;
+            let mut still_in_vault = 0u64;
+            for (p, sz) in paths.iter().zip(sizes.iter()) {
+                if !fsutil::exists_no_follow(p) && !vault_entry_exists(p) {
+                    physically_gone += sz;
+                } else if vault_entry_exists(p) {
+                    still_in_vault += sz;
+                }
+            }
+
+            let out = json!({
+                "input_bytes": sizes.iter().sum::<u64>(),
+                "physically_gone_bytes": physically_gone,
+                "still_in_vault_bytes": still_in_vault,
+                "reported_freed_bytes": rep.freed_bytes,
+                "reported_vault_bytes": rep.vault_stored_bytes,
+                "prefs_safely_in_vault": vault_entry_exists(&p4),
+                "support_safely_in_vault": vault_entry_exists(&p5),
+                "prefs_left_at_orig": fsutil::exists_no_follow(&p4),
+                "statvfs_delta_bytes": avail1 as i128 - avail0 as i128,
+            });
+            let _ = fs::remove_dir_all(&sandbox);
+            println!("ABLATION_JSON:{out}");
+        } else if mode == "lsreg" {
+            let real_home = crate::safety::home_dir().to_string_lossy().into_owned();
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let tag = format!("{}_{}", std::process::id(), nanos % 1_000_000_000);
+            let parent = format!("{real_home}/Library/Caches/com.fxclear.abl-lsr-{tag}");
+            let app = format!("{parent}/Ghost{tag}.app");
+            let macos = format!("{app}/Contents/MacOS");
+            fs::create_dir_all(&macos).unwrap();
+            fs::copy("/usr/bin/true", format!("{macos}/ghost")).unwrap();
+            let bid = format!("com.fxclear.fake.{tag}");
+            fs::write(format!("{app}/Contents/Info.plist"), format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{bid}</string><key>CFBundleName</key><string>Ghost</string><key>CFBundleExecutable</key><string>ghost</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>"
+            )).unwrap();
+
+            let count_hits = |path: &str| -> usize {
+                let r = fsutil::run_process(LSREGISTER_BIN, &["-dump"], 30);
+                r.stdout.matches(path).count()
+            };
+            let _ = fsutil::run_process(LSREGISTER_BIN, &["-f", &app], 20);
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let mut reg_hits = count_hits(&app);
+            if reg_hits == 0 {
+                let _ = fsutil::run_process(LSREGISTER_BIN, &["-f", &app], 20);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                reg_hits = count_hits(&app);
+            }
+
+            let item = PlannedItem { label: format!("Ghost{tag}.app"), action: RemovalAction::Path(app.clone()), size_bytes: 100_000 };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let rep = execute_removal(&[item], RemovalMode::Permanent, None, cancel, |_, _, _| {});
+            let file_gone = !fsutil::exists_no_follow(&app);
+            let after_hits = count_hits(&app);
+
+            // 无条件收尾，绝不给真实 LaunchServices 留测试注册
+            let _ = fsutil::run_process(LSREGISTER_BIN, &lsregister_unregister_args(&app), 10);
+            let _ = fs::remove_dir_all(&parent);
+
+            let out = json!({
+                "registered_before": reg_hits > 0,
+                "reg_hits_before": reg_hits,
+                "file_gone": file_gone,
+                "deleted_count": rep.deleted_count,
+                "reg_hits_after": after_hits,
+                "registry_entry_left": after_hits > 0,
+            });
+            println!("ABLATION_JSON:{out}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod leftover_permission_repro_tests {
+    use super::*;
+    use std::os::unix::io::AsRawFd;
+
+    #[test]
+    fn needs_fda_grant_never_triggers_admin_prompt_on_tcc_containers() {
+        let rh = crate::fsutil::real_login_home().to_string_lossy().into_owned();
+        let c1 = format!("{rh}/Library/Containers/com.dead.app");
+        let c2 = format!("{rh}/Library/Group Containers/TEAM.dead");
+        assert!(needs_fda_grant_for_cleanup(&c1, false));
+        assert!(needs_fda_grant_for_cleanup(&c2, false));
+        assert!(!needs_fda_grant_for_cleanup(&c1, true));
+        assert!(!needs_fda_grant_for_cleanup("/Library/LaunchDaemons/com.dead.plist", false));
+    }
+
+    #[test]
+    fn chflags_uchg_leftover_succeeds_in_vault_and_permanent_modes_without_admin() {
+        // 跨进程 HOME 文件锁 + 恢复，严守仓库测试纪律
+        let lock_file = fs::File::create("/tmp/fxc-test-exclusive-home.lock").unwrap();
+        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX); }
+        let orig_home = std::env::var("HOME").unwrap_or_default();
+        let sand = std::env::temp_dir().join(format!("fxc_uchg_e2e_{}_{}", std::process::id(), crate::fsutil::now_timestamp()));
+        let _ = fs::remove_dir_all(&sand);
+        fs::create_dir_all(&sand).unwrap();
+        unsafe { std::env::set_var("HOME", &sand); }
+
+        // 1. 保险箱模式：带 uchg 不可变锁的假卸载残留（父目录 Unix W_OK 可写，rename 初尝必报 EPERM）
+        let p1 = sand.join("Library/Application Support/FakeDeadAppVault");
+        fs::create_dir_all(&p1).unwrap();
+        fs::write(p1.join("config.plist"), vec![b'a'; 8192]).unwrap();
+        let rc = fsutil::run_process("/usr/bin/chflags", &["-R", "uchg", &p1.to_string_lossy()], 10);
+        assert!(rc.ok(), "测试准备 chflags uchg 失败: {}", rc.stderr);
+        assert!(fsutil::can_remove_without_admin(&p1.to_string_lossy()), "前置条件：父目录 access(W_OK) 必须判定为可写（旧逻辑误判根源）");
+
+        let it1 = vec![PlannedItem {
+            label: "FakeDeadAppVault".into(), action: RemovalAction::Path(p1.to_string_lossy().into_owned()), size_bytes: 8192,
+        }];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rep1 = execute_removal(&it1, RemovalMode::Vault, None, cancel.clone(), |_, _, _| {});
+        assert_eq!(rep1.failed_count, 0, "保险箱模式遇到 uchg 解锁重试后必须成功，不得报权限失败: {:?}", rep1.failures);
+        assert_eq!(rep1.vault_stored_count, 1, "uchg 残留必须成功入保险箱暂存");
+        assert!(!fsutil::exists_no_follow(&p1.to_string_lossy()), "原路径必须已移入保险箱");
+
+        // 2. 彻底删除模式：另一份带 uchg 的残留
+        let p2 = sand.join("Library/Application Support/FakeDeadAppPermanent");
+        fs::create_dir_all(&p2).unwrap();
+        fs::write(p2.join("data.bin"), vec![b'b'; 16384]).unwrap();
+        fsutil::run_process("/usr/bin/chflags", &["-R", "uchg", &p2.to_string_lossy()], 10);
+        let it2 = vec![PlannedItem {
+            label: "FakeDeadAppPermanent".into(), action: RemovalAction::Path(p2.to_string_lossy().into_owned()), size_bytes: 16384,
+        }];
+        let rep2 = execute_removal(&it2, RemovalMode::Permanent, None, cancel.clone(), |_, _, _| {});
+        assert_eq!(rep2.failed_count, 0, "彻底删除模式 uchg 解锁后必须成功: {:?}", rep2.failures);
+        assert_eq!(rep2.deleted_count, 1);
+        assert!(rep2.freed_bytes >= 16384);
+        assert!(!fsutil::exists_no_follow(&p2.to_string_lossy()));
+
+        // 清理沙盒残留（保险箱目录内）并恢复 HOME 解锁
+        let _ = fsutil::run_process("/usr/bin/chflags", &["-R", "nouchg", &sand.to_string_lossy()], 20);
+        unsafe { std::env::set_var("HOME", orig_home); }
+        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN); }
+        let _ = fs::remove_dir_all(&sand);
+    }
+}
+
+#[cfg(test)]
+mod ablation_perm_probe {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn make_uchg_leftover(root: &Path, name: &str, bytes: usize) -> PathBuf {
+        let d = root.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("data.bin"), vec![b'x'; bytes]).unwrap();
+        let r = fsutil::run_process("/usr/bin/chflags", &["-R", "uchg", &d.to_string_lossy()], 10);
+        assert!(r.ok());
+        d
+    }
+
+    /// 纯复刻改动前的旧执行逻辑（不含 chflags 解锁与 TCC 提前指引）用于 A/B 真对照
+    fn legacy_vault_rename(src: &Path, dst: &Path) -> bool {
+        let c_s = std::ffi::CString::new(src.as_os_str().as_encoded_bytes()).unwrap();
+        let c_d = std::ffi::CString::new(dst.as_os_str().as_encoded_bytes()).unwrap();
+        (unsafe { libc::rename(c_s.as_ptr(), c_d.as_ptr()) }) == 0 && !src.exists()
+    }
+
+    fn legacy_permanent(src: &Path) -> bool {
+        let _ = fs::remove_dir_all(src);
+        let _ = fsutil::run_process("/bin/chmod", &["-R", "u+w", &src.to_string_lossy()], 10);
+        fsutil::run_process("/bin/rm", &["-rf", &src.to_string_lossy()], 30).ok() && !src.exists()
+    }
+
+    #[test]
+    #[ignore]
+    fn ablation_permission_fix_probe_entry() {
+        let mode = std::env::var("FXC_PERM_AB_MODE").unwrap_or_else(|_| "compare".into());
+        // 每个子进程用独立 HOME（由调用方通过环境变量传入沙盒目录）
+        let home = std::env::var("HOME").unwrap_or_default();
+        let root = PathBuf::from(&home).join("probe_work");
+        fs::create_dir_all(&root).unwrap();
+
+        if mode == "compare" {
+            // 1. 旧策略 A/B（20 项 uchg 残留：10 项走旧保险箱 rename、10 项走旧彻底删除）
+            let legacy_root = root.join("legacy");
+            fs::create_dir_all(legacy_root.join("vault_dest")).unwrap();
+            let mut legacy_vault_ok = 0;
+            let mut legacy_perm_ok = 0;
+            for i in 0..10 {
+                let p = make_uchg_leftover(&legacy_root, &format!("lv_{i}"), 4096);
+                let dst = legacy_root.join("vault_dest").join(format!("item_{i}"));
+                if legacy_vault_rename(&p, &dst) { legacy_vault_ok += 1; }
+                let p2 = make_uchg_leftover(&legacy_root, &format!("lp_{i}"), 4096);
+                if legacy_permanent(&p2) { legacy_perm_ok += 1; }
+            }
+
+            // 2. 新策略（直接调用生产 execute_removal！）
+            let new_root = root.join("new");
+            let mut new_items = Vec::new();
+            for i in 0..10 {
+                let pv = make_uchg_leftover(&new_root, &format!("vault_item_{i}"), 8192);
+                new_items.push(PlannedItem { label: format!("v{i}"), action: RemovalAction::Path(pv.to_string_lossy().into_owned()), size_bytes: 8192 });
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let rep_v = execute_removal(&new_items, RemovalMode::Vault, None, cancel.clone(), |_, _, _| {});
+
+            let mut perm_items = Vec::new();
+            for i in 0..10 {
+                let pp = make_uchg_leftover(&new_root, &format!("perm_item_{i}"), 8192);
+                perm_items.push(PlannedItem { label: format!("p{i}"), action: RemovalAction::Path(pp.to_string_lossy().into_owned()), size_bytes: 8192 });
+            }
+            let rep_p = execute_removal(&perm_items, RemovalMode::Permanent, None, cancel.clone(), |_, _, _| {});
+
+            let raw_errors_in_new = rep_v.failures.iter().chain(rep_p.failures.iter()).filter(|m| m.contains("Operation not permitted")).count();
+
+            // 3. TCC 沙盒容器无 FDA 决策契约（10 项路径 -> 100% 走权限指引，0 弹密码框，0 英文内核错误）
+            let mut tcc_guidance_ok = 0;
+            for i in 0..10 {
+                let tp = format!("{}/Library/Containers/com.example.dead{i}", crate::fsutil::real_login_home().to_string_lossy());
+                let g = fsutil::permission_failure_guidance(&tp, "测试容器", false, "清理");
+                if needs_fda_grant_for_cleanup(&tp, false) && g.contains("完全磁盘访问权限") && !g.contains("改用") && !g.contains("Operation not permitted") {
+                    tcc_guidance_ok += 1;
+                }
+            }
+
+            // 4. 自签名 DR 稳定性实测
+            let app_dir = root.join("DrTest.app");
+            fs::create_dir_all(app_dir.join("Contents/MacOS")).unwrap();
+            fs::write(app_dir.join("Contents/Info.plist"), "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.fxclear.app</string><key>CFBundleExecutable</key><string>fxClear</string></dict></plist>").unwrap();
+            let bin_f = app_dir.join("Contents/MacOS/fxClear");
+            fs::write(&bin_f, "#!/bin/sh\nexit 0\na\n").unwrap();
+            let app_s = app_dir.to_string_lossy().into_owned();
+            // 旧默认 ad-hoc
+            fsutil::run_process("/usr/bin/codesign", &["--force", "--deep", "--sign", "-", &app_s], 30);
+            let o_dr1 = fsutil::run_process("/usr/bin/codesign", &["-d", "-r-", &app_s], 10);
+            let old_dr1 = o_dr1.stderr + &o_dr1.stdout;
+            fs::write(&bin_f, "#!/bin/sh\nexit 0\nb\n").unwrap();
+            fsutil::run_process("/usr/bin/codesign", &["--force", "--deep", "--sign", "-", &app_s], 30);
+            let o_dr2 = fsutil::run_process("/usr/bin/codesign", &["-d", "-r-", &app_s], 10);
+            let old_dr2 = o_dr2.stderr + &o_dr2.stdout;
+            let legacy_dr_drifted = old_dr1.contains("cdhash") && old_dr1 != old_dr2;
+
+            // 新稳定 DR
+            fs::write(&bin_f, "#!/bin/sh\nexit 0\nc1\n").unwrap();
+            fsutil::adhoc_sign_app_bundle_stable(&app_dir).unwrap();
+            let n_dr1 = { let r = fsutil::run_process("/usr/bin/codesign", &["-d", "-r-", &app_s], 10); r.stderr + &r.stdout };
+            fs::write(&bin_f, "#!/bin/sh\nexit 0\nc2\n").unwrap();
+            fsutil::adhoc_sign_app_bundle_stable(&app_dir).unwrap();
+            let n_dr2 = { let r = fsutil::run_process("/usr/bin/codesign", &["-d", "-r-", &app_s], 10); r.stderr + &r.stdout };
+            let stable_check = fsutil::run_process("/usr/bin/codesign", &["-v", "-R=identifier \"com.fxclear.app\"", &app_s], 10);
+            let new_dr_stable_ok = n_dr1 == n_dr2 && n_dr2.contains("identifier \"com.fxclear.app\"") && !n_dr2.contains("cdhash") && stable_check.ok();
+
+            let _ = fsutil::run_process("/usr/bin/chflags", &["-R", "nouchg", &root.to_string_lossy()], 20);
+            println!("ABLATION_JSON:{}", serde_json::json!({
+                "legacy_vault_ok": legacy_vault_ok, "legacy_perm_ok": legacy_perm_ok,
+                "new_vault_ok": rep_v.vault_stored_count, "new_perm_ok": rep_p.deleted_count,
+                "new_failed": rep_v.failed_count + rep_p.failed_count,
+                "new_raw_eperm_errors": raw_errors_in_new,
+                "tcc_guidance_ok": tcc_guidance_ok,
+                "legacy_dr_drifted": legacy_dr_drifted, "new_dr_stable_ok": new_dr_stable_ok,
+            }));
+        }
     }
 }

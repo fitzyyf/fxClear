@@ -108,7 +108,7 @@ pub fn render_history_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         let spec = RowSpec::new(if r.vault_stored_count > 0 { IconName::Archive } else { IconName::Check },
                             kit::hue_on(if r.vault_stored_count > 0 { 0xA78BFA } else { 0x2FBF8F }, surface), &title_c)
                             .badge(&mode_badge.0, mode_badge.1)
-                            .size(format_bytes(r.freed_bytes + r.vault_stored_bytes + r.trashed_bytes))
+                            .size(fxcore::history::history_row_size_label(r))
                             .detail(&detail_full, None);
                         kit::info_row_with_extra(ui, &key, &mut app.expanded_rows, &mut dummy, false, &spec, |ui, _| {
                             if ui.button("移除").small().ghost().tooltip("仅移除这条日志，不影响已清理文件").clicked() {

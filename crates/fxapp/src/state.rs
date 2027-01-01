@@ -27,6 +27,25 @@ use fxcore::removal::execute_removal;
 use crate::icons::IconCache;
 use crate::worker::{ExecKind, PendingExec, WorkerMsg};
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClusterPending {
+    Quit { name: String, pids: Vec<i32>, force: bool },
+    Restart { name: String, app_path: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RouterPendingAction {
+    DeleteMap { port: u16, proto: String },
+    RebootUpnp,
+    RebootHuawei,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NetFixPending {
+    Action(fxcore::net_diag::NetworkActionKind),
+    RestoreLatest,
+}
+
 pub struct FxClearApp {
     pub git: crate::view_states::GitViewState,
     pub threads: crate::view_states::ThreadViewState,
@@ -124,6 +143,44 @@ pub struct FxClearApp {
     pub docker_search: String,
 
     pub procs: Vec<ProcessInfo>,
+    pub proc_footprints: std::collections::HashMap<i32, (u64, u64)>,
+    /// 0=按应用簇聚合（真实 footprint） 1=单进程列表
+    pub proc_list_mode: usize,
+    pub mem_pressure: Option<fxcore::mem_mgr::MemoryPressureInfo>,
+    pub mem_pressure_loading: bool,
+    pub mem_pressure_last: Option<Instant>,
+    pub cluster_confirm: Option<ClusterPending>,
+    pub mem_action_running: bool,
+    pub net_diag: Option<fxcore::net_diag::NetDiagReport>,
+    pub router_info: Option<fxcore::router_mgr::RouterInfo>,
+    pub router_info_loading: bool,
+    pub router_auto_started: bool,
+    pub router_session: Option<fxcore::router_mgr::HuaweiSession>,
+    pub router_session_info: Option<fxcore::router_mgr::RouterInfo>,
+    pub router_session_loading: bool,
+    pub router_action_running: bool,
+    pub router_show_login: bool,
+    pub router_show_add_map: bool,
+    pub router_user: String,
+    pub router_pass: String,
+    pub router_map_ext: String,
+    pub router_map_int: String,
+    pub router_map_proto_tcp: bool,
+    pub router_confirm: Option<RouterPendingAction>,
+    pub router_tune: Option<fxcore::router_tune::TuneReport>,
+    pub last_fda_guide_action: Option<bool>,
+    pub router_tune_loading: bool,
+    pub router_tune_auto_started: bool,
+    pub mtu_original: Option<(String, u32)>,
+    pub tune_confirm: Option<fxcore::router_tune::TuneAction>,
+    pub tune_action_running: bool,
+    pub net_diag_detail_open: bool,
+    pub net_diag_loading: bool,
+    pub net_diag_gen: u64,
+    pub net_fix_running: bool,
+    pub net_fix_confirm: Option<NetFixPending>,
+    pub net_snapshots: Vec<fxcore::net_diag::NetFixSnapshotRecord>,
+    pub net_snapshots_loaded: bool,
     pub procs_loading: bool,
     pub proc_auto: bool,
     pub last_proc_refresh: Option<Instant>,
@@ -367,6 +424,43 @@ let mut app = Self {
             confirm_remove_context: None,
             docker_search: String::new(),
             procs: Vec::new(),
+            proc_footprints: std::collections::HashMap::new(),
+            proc_list_mode: 0,
+            mem_pressure: None,
+            mem_pressure_loading: false,
+            mem_pressure_last: None,
+            cluster_confirm: None,
+            mem_action_running: false,
+            net_diag: None,
+            router_info: None,
+            router_info_loading: false,
+            router_auto_started: false,
+            router_session: None,
+            router_session_info: None,
+            router_session_loading: false,
+            router_action_running: false,
+            router_show_login: false,
+            router_show_add_map: false,
+            router_user: String::new(),
+            router_pass: String::new(),
+            router_map_ext: String::new(),
+            router_map_int: String::new(),
+            router_map_proto_tcp: true,
+            router_confirm: None,
+            router_tune: None,
+            last_fda_guide_action: None,
+            router_tune_loading: false,
+            router_tune_auto_started: false,
+            mtu_original: None,
+            tune_confirm: None,
+            tune_action_running: false,
+            net_diag_detail_open: false,
+            net_diag_loading: false,
+            net_diag_gen: 0,
+            net_fix_running: false,
+            net_fix_confirm: None,
+            net_snapshots: Vec::new(),
+            net_snapshots_loaded: false,
             procs_loading: false,
             proc_auto: proc_auto,
             last_proc_refresh: None,
@@ -567,6 +661,11 @@ let mut app = Self {
                 parts.push("软件升级正在进行".to_string());
             }
         }
+        if self.mem_action_running { parts.push("正在优雅退出/重启应用簇".to_string()); }
+        if self.net_fix_running { parts.push("正在执行网络设置变更".to_string()); }
+        if self.router_action_running { parts.push("正在下发并核验路由器配置".to_string()); }
+        if self.router_session_loading { parts.push("正在登录路由器会话".to_string()); }
+        if self.tune_action_running { parts.push("正在执行网络与路由器调优".to_string()); }
         if self.brew.action_running {
             let lbl = if self.brew.action_label.trim().is_empty() { "安装/卸载中".to_string() } else { self.brew.action_label.clone() };
             parts.push(format!("软件市场任务进行中（{lbl}）"));
@@ -867,6 +966,7 @@ let mut app = Self {
                 self.orphan_view.items = items;
                 self.orphan_view.scanning = false;
                 self.orphan_view.checked.clear(); // 孤儿残留始终默认不勾
+                self.orphan_view.perm_blocked_count = 0;
             }
             WorkerMsg::OrphanItemSize { job_gen, id, size } => {
                 if job_gen != self.orphan_view.job_gen {
@@ -1363,6 +1463,187 @@ let mut app = Self {
                     self.toasts.push((format!("保险箱自动过期清理：已释放 {}（可在记录中查看）", fxcore::models::format_bytes(rep.freed_bytes)), 0));
                 }
             }
+            WorkerMsg::ProcessSignalDone { pid, ok, exited, msg } => {
+                let succeeded = ok && exited;
+                let mut rep = fxcore::models::RemovalReport {
+                    requested_count: 1,
+                    deleted_count: if succeeded { 1 } else { 0 },
+                    failed_count: if succeeded { 0 } else { 1 },
+                    failures: if succeeded { vec![] } else { vec![msg.clone()] },
+                    ..Default::default()
+                };
+                rep.removed_count = rep.deleted_count;
+                let mut rec = make_record(&format!("结束进程 PID {pid}"), fxcore::models::RemovalMode::Permanent, &rep);
+                rec.mode = "结束进程".into();
+                #[cfg(not(test))]
+                {
+                    let _ = append_history(&rec);
+                    self.history = load_history();
+                }
+                #[cfg(test)]
+                {
+                    self.history.insert(0, rec);
+                    self.history.truncate(300);
+                }
+                let tone = if succeeded { 0 } else { 2 };
+                self.toasts.push((msg, tone));
+                self.procs_loading = false;
+                if self.page == 4 {
+                    self.start_proc_refresh();
+                }
+                if self.page == 8 && !self.port.auto_refresh_paused {
+                    self.start_port_refresh(false, false);
+                }
+            }
+            WorkerMsg::ProcFootprintsLoaded(m) => {
+                self.proc_footprints = m;
+            }
+            WorkerMsg::MemPressureLoaded(info) => {
+                self.mem_pressure_loading = false;
+                self.mem_pressure_last = Some(Instant::now());
+                self.mem_pressure = Some(info);
+            }
+            WorkerMsg::MemClusterActionDone { ok, msg, is_restart } => {
+                self.mem_action_running = false;
+                let mode_str = if is_restart { "重启应用" } else { "结束进程" };
+                let mut rep = fxcore::models::RemovalReport {
+                    requested_count: 1, deleted_count: if ok { 1 } else { 0 }, failed_count: if ok { 0 } else { 1 },
+                    failures: if ok { vec![] } else { vec![msg.clone()] }, ..Default::default()
+                };
+                rep.removed_count = rep.deleted_count;
+                let mut rec = make_record(&msg, fxcore::models::RemovalMode::Permanent, &rep);
+                rec.title = if is_restart { format!("应用重启：{msg}") } else { format!("应用簇退出：{msg}") };
+                rec.mode = mode_str.into();
+                #[cfg(not(test))]
+                {
+                    let _ = append_history(&rec);
+                    self.history = load_history();
+                }
+                #[cfg(test)]
+                {
+                    self.history.insert(0, rec);
+                    self.history.truncate(300);
+                }
+                self.toasts.push((msg, if ok { 0 } else { 2 }));
+                if self.page == 4 {
+                    self.procs_loading = false;
+                    self.start_proc_refresh();
+                }
+            }
+            WorkerMsg::NetDiagDone { job_gen, report } => {
+                if job_gen != self.net_diag_gen {
+                    return;
+                }
+                self.net_diag_loading = false;
+                self.net_diag = Some(report);
+            }
+            WorkerMsg::NetFixDone { ok, msg } => {
+                self.net_fix_running = false;
+                #[cfg(not(test))]
+                {
+                    self.net_snapshots = fxcore::net_diag::list_snapshot_records(&fxcore::net_diag::default_snapshot_root());
+                    let rep = fxcore::models::RemovalReport {
+                        requested_count: 1, deleted_count: if ok { 1 } else { 0 }, failed_count: if ok { 0 } else { 1 },
+                        failures: if ok { vec![] } else { vec![msg.clone()] }, ..Default::default()
+                    };
+                    let mut rec = make_record(&msg, fxcore::models::RemovalMode::Permanent, &rep);
+                    rec.mode = "网络设置".into();
+                    let _ = append_history(&rec);
+                    self.history = load_history();
+                }
+                #[cfg(test)]
+                {
+                    let mut rec = make_record(&msg, fxcore::models::RemovalMode::Permanent, &fxcore::models::RemovalReport {
+                        requested_count: 1, deleted_count: if ok { 1 } else { 0 }, failed_count: if ok { 0 } else { 1 }, ..Default::default()
+                    });
+                    rec.mode = "网络设置".into();
+                    self.history.insert(0, rec);
+                }
+                self.toasts.push((msg, if ok { 0 } else { 2 }));
+            }
+            WorkerMsg::RouterInfoLoaded(info) => {
+                self.router_info_loading = false;
+                // 会话分析数据优先展示，但基础信息也更新
+                self.router_info = Some(info);
+            }
+            WorkerMsg::RouterSessionDone { ok, msg, session, info } => {
+                self.router_session_loading = false;
+                self.router_pass.clear(); // 密码用后即清，绝不留存在状态字段
+                if ok {
+                    self.router_session = session;
+                    self.router_session_info = info;
+                    self.router_show_login = false;
+                    // 会话信息中若拿到更精确的型号/固件也回写基础信息
+                    if let Some(si) = &self.router_session_info {
+                        if let Some(base) = self.router_info.as_mut() {
+                            base.model = si.model.clone();
+                            if si.version_text.is_some() { base.version_text = si.version_text.clone(); }
+                        }
+                    }
+                } else {
+                    self.router_session = None;
+                    self.router_session_info = None;
+                }
+                self.toasts.push((msg, if ok { 0 } else { 2 }));
+            }
+            WorkerMsg::RouterActionDone { ok, msg } => {
+                self.router_action_running = false;
+                #[cfg(not(test))]
+                {
+                    let rep = fxcore::models::RemovalReport {
+                        requested_count: 1, deleted_count: if ok { 1 } else { 0 }, failed_count: if ok { 0 } else { 1 },
+                        failures: if ok { vec![] } else { vec![msg.clone()] }, ..Default::default()
+                    };
+                    let mut rec = make_record(&msg, fxcore::models::RemovalMode::Permanent, &rep);
+                    rec.mode = "路由器配置".into();
+                    let _ = append_history(&rec);
+                    self.history = load_history();
+                    if ok {
+                        self.router_map_ext.clear();
+                        self.start_router_info();
+                    }
+                }
+                #[cfg(test)]
+                {
+                    let mut rec = make_record(&msg, fxcore::models::RemovalMode::Permanent, &fxcore::models::RemovalReport {
+                        requested_count: 1, deleted_count: if ok { 1 } else { 0 }, failed_count: if ok { 0 } else { 1 }, ..Default::default()
+                    });
+                    rec.mode = "路由器配置".into();
+                    self.history.insert(0, rec);
+                }
+                self.toasts.push((msg, if ok { 0 } else { 2 }));
+            }
+            WorkerMsg::RouterTuneLoaded(tr) => {
+                self.router_tune_loading = false;
+                self.router_tune = Some(tr);
+            }
+            WorkerMsg::RouterTuneActionDone { ok, msg, tune, mtu_original } => {
+                self.tune_action_running = false;
+                if let Some(t) = tune { self.router_tune = Some(t); }
+                if mtu_original.is_some() || ok {
+                    self.mtu_original = mtu_original;
+                }
+                #[cfg(not(test))]
+                {
+                    let rep = fxcore::models::RemovalReport {
+                        requested_count: 1, deleted_count: if ok { 1 } else { 0 }, failed_count: if ok { 0 } else { 1 },
+                        failures: if ok { vec![] } else { vec![msg.clone()] }, ..Default::default()
+                    };
+                    let mut rec = make_record(&msg, fxcore::models::RemovalMode::Permanent, &rep);
+                    rec.mode = "路由器配置".into();
+                    let _ = append_history(&rec);
+                    self.history = load_history();
+                }
+                #[cfg(test)]
+                {
+                    let mut rec = make_record(&msg, fxcore::models::RemovalMode::Permanent, &fxcore::models::RemovalReport {
+                        requested_count: 1, deleted_count: if ok { 1 } else { 0 }, failed_count: if ok { 0 } else { 1 }, ..Default::default()
+                    });
+                    rec.mode = "路由器配置".into();
+                    self.history.insert(0, rec);
+                }
+                self.toasts.push((msg, if ok { 0 } else { 2 }));
+            }
             WorkerMsg::UploadTick(snap) => {
                 // 进化 2：实时累计今日公网流量去向账本（即使稍后切换页面，只要监控在跑就不丢账，且落盘跨重启保留）
                 self.ledger.tracker.feed_snapshot(&snap, fxcore::upload_ledger::today_ymd().len() as u64 * 0 + now_epoch_millis_u64());
@@ -1485,11 +1766,11 @@ let mut app = Self {
                 };
                 self.toasts.push((report.summary_text(), tone));
                 if tone == 0 && self.config.warm_animations {
-                    let restored_freed = report.freed_bytes.saturating_add(report.trashed_bytes);
-                    if removed_any || report.vault_stored_count > 0 {
-                        let amt = if restored_freed > 0 { restored_freed } else { report.vault_stored_bytes };
-                        let seed = (self.history.len() as u64).wrapping_mul(1315423911).wrapping_add(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-                        self.celebration = Some(crate::warmth::CelebrationState::new(amt, false, seed));
+                    let seed = (self.history.len() as u64).wrapping_mul(1315423911).wrapping_add(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+                    if report.freed_bytes > 0 {
+                        self.celebration = Some(crate::warmth::CelebrationState::new(report.freed_bytes, false, seed));
+                    } else if report.vault_stored_count > 0 || report.trashed_count > 0 {
+                        self.celebration = Some(crate::warmth::CelebrationState::staged(report.vault_stored_count > 0, seed));
                     }
                 }
                 self.show_failures = !report.failures.is_empty();
@@ -1546,6 +1827,7 @@ let mut app = Self {
                         self.dedup.checked.retain(|p| fxcore::models::path_exists(p));
                     }
                     ExecKind::CleanOrphans => {
+                        self.orphan_view.perm_blocked_count = report.failures.iter().filter(|f| f.contains("完全磁盘访问权限")).count();
                         self.orphan_view.items.retain(|it| {
                             let keep = match &it.action {
                                 fxcore::models::RemovalAction::Path(p) => fxcore::models::path_exists(p.as_str()),
@@ -1613,4 +1895,128 @@ impl FxClearApp {
 
 fn now_epoch_millis_u64() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod trunk_consolidation_tests {
+    use super::*;
+
+    #[test]
+    fn signal_guard_blocks_during_exec_and_done_records_honestly_without_disk_write() {
+        let mut app = FxClearApp::new_with_args(20, None);
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        app.exec_running = true;
+        app.exec_signal_process(pid, true);
+        assert!(app.toasts.last().map(|t| t.1 == 2 && t.0.contains("正在进行")).unwrap_or(false));
+        assert!(child.try_wait().unwrap().is_none(), "互斥拦截期间子进程绝不能被杀死");
+        app.exec_running = false;
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let before = app.history.len();
+        app.handle_msg(WorkerMsg::ProcessSignalDone {
+            pid: 4242, ok: true, exited: false, msg: "已发送信号但仍在运行".into(),
+        });
+        assert_eq!(app.history.len(), before + 1);
+        assert_eq!(app.history[0].mode, "结束进程");
+        assert_eq!(app.history[0].freed_bytes, 0);
+        assert_eq!(app.history[0].failed_count, 1);
+        assert_eq!(fxcore::history::history_row_size_label(&app.history[0]), "未结束");
+        assert_eq!(app.toasts.last().map(|t| t.1), Some(2));
+
+        app.handle_msg(WorkerMsg::ProcessSignalDone {
+            pid: 4243, ok: true, exited: true, msg: "已结束".into(),
+        });
+        assert_eq!(app.history[0].deleted_count, 1);
+        assert_eq!(app.history[0].freed_bytes, 0);
+        assert_eq!(app.toasts.last().map(|t| t.1), Some(0));
+
+        let c = crate::warmth::CelebrationState::staged(true, 1);
+        assert!(!c.headline.contains("释放"), "纯暂存横幅绝不能声称已释放");
+        let c2 = crate::warmth::CelebrationState::staged(false, 1);
+        assert!(!c2.headline.contains("释放"));
+    }
+}
+
+#[cfg(test)]
+mod ablation_signal_probe {
+    use super::*;
+
+    fn pump_for(app: &mut FxClearApp, ms: u64) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(ms) {
+            while let Ok(m) = app.rx.try_recv() {
+                app.handle_msg(m);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn ablation_signal_probe_entry() {
+        let norm_pid: i32 = std::env::var("FXC_NORM_PID").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ign_pid: i32 = std::env::var("FXC_IGN_PID").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let guard_pid: i32 = std::env::var("FXC_GUARD_PID").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+
+        let mut app = FxClearApp::new_with_args(20, None);
+
+        let t0 = app.toasts.len();
+        let h0 = app.history.len();
+        app.exec_signal_process(norm_pid, false);
+        pump_for(&mut app, 2500);
+        let new_t0 = &app.toasts[t0.min(app.toasts.len())..];
+        let norm_ok_toasts = new_t0.iter().filter(|t| t.1 == 0).count();
+        let norm_err_toasts = new_t0.iter().filter(|t| t.1 == 2).count();
+        let norm_hist_written = app.history.len().saturating_sub(h0);
+
+        let t1 = app.toasts.len();
+        let h1 = app.history.len();
+        app.exec_signal_process(ign_pid, false);
+        pump_for(&mut app, 3000);
+        let new_t1 = &app.toasts[t1.min(app.toasts.len())..];
+        let ign_ok_toasts = new_t1.iter().filter(|t| t.1 == 0).count();
+        let ign_err_toasts = new_t1.iter().filter(|t| t.1 == 2).count();
+        let ign_hist_written = app.history.len().saturating_sub(h1);
+
+        app.exec_running = true;
+        app.exec_signal_process(guard_pid, true);
+        pump_for(&mut app, 1200);
+        app.exec_running = false;
+
+        let out = serde_json::json!({
+            "norm_ok_toasts": norm_ok_toasts,
+            "norm_err_toasts": norm_err_toasts,
+            "norm_hist_written": norm_hist_written,
+            "ign_ok_toasts": ign_ok_toasts,
+            "ign_err_toasts": ign_err_toasts,
+            "ign_hist_written": ign_hist_written,
+            "total_ledger_records": app.history.len(),
+        });
+        println!("ABLATION_JSON:{out}");
+    }
+}
+
+impl FxClearApp {
+    pub fn open_fda_permission_guide(&mut self, reset_records: bool) {
+        self.last_fda_guide_action = Some(reset_records);
+        #[cfg(test)]
+        {
+            self.toasts.push((format!("（测试模拟权限引导 reset={reset_records}）"), 0));
+        }
+        #[cfg(not(test))]
+        {
+            if reset_records {
+                std::thread::spawn(|| {
+                    let _ = fxcore::fda::reset_own_fda_records();
+                    fxcore::fda::open_fda_settings();
+                    fxcore::fda::reveal_app_in_finder_for_fda();
+                });
+            } else {
+                fxcore::fda::open_fda_settings();
+                fxcore::fda::reveal_app_in_finder_for_fda();
+            }
+        }
+    }
 }

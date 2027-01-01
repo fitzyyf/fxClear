@@ -85,7 +85,7 @@ chmod +x dist/fxclear
 
 echo "==> 4/5 本地 ad-hoc 签名与校验"
 xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
-codesign --force --deep --sign - "$APP_DIR"
+codesign --force --deep --sign - --requirements '=designated => identifier "com.fxclear.app"' "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 if [[ "${1:-}" == "--install" ]]; then

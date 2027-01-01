@@ -36,6 +36,23 @@ impl CelebrationState {
             seed,
         }
     }
+
+    /// 仅入保险箱或移入废纸篓、尚未真正释放物理磁盘空间时的诚实横幅（文案绝不声称「已释放」）
+    pub fn staged(in_vault: bool, seed: u64) -> Self {
+        let (headline, warm_tip) = if in_vault {
+            ("已收好，随时可还原".to_string(), "已放进保险箱暂存；确认没问题后再彻底清倒，空间才会真正多出来。".to_string())
+        } else {
+            ("已放进废纸篓".to_string(), "文件已收进废纸篓；清倒废纸篓后才会真正释放磁盘空间。".to_string())
+        };
+        Self {
+            started_at: Instant::now(),
+            freed_bytes: 0,
+            is_restore: false,
+            headline,
+            warm_tip,
+            seed,
+        }
+    }
 }
 
 // ==================== 纯数学与状态计算（确定性、可精确单元测试） ====================

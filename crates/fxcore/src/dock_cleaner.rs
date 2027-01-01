@@ -71,95 +71,96 @@ pub fn filter_stale_dock_entries(entries: &[DockEntryInfo], exists_checker: impl
     entries.iter().filter(|e| !exists_checker(&e.local_path)).cloned().collect()
 }
 
-/// 实际读取当前 Dock 中的失效磁贴（只读）
-pub fn scan_orphan_icons() -> Vec<DockEntryInfo> {
-    let tmp = std::env::temp_dir().join(format!("fxc_dock_scan_{}.json", std::process::id()));
+fn export_dock_to_json(tmp_tag: &str) -> Result<String, String> {
+    let xml_tmp = std::env::temp_dir().join(format!("fxc_dock_{tmp_tag}_{}.xml", std::process::id()));
+    let json_tmp = std::env::temp_dir().join(format!("fxc_dock_{tmp_tag}_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&xml_tmp);
+    let _ = std::fs::remove_file(&json_tmp);
 
-    // plutil 需要输入文件：用 defaults export 导出到临时 xml 再转 json
-    let xml_tmp = std::env::temp_dir().join(format!("fxc_dock_scan_{}.xml", std::process::id()));
-    let ex = std::process::Command::new("/usr/bin/defaults")
-        .arg("export").arg("com.apple.dock").arg(xml_tmp.as_os_str())
-        .output();
-    let Ok(ex) = ex else { return Vec::new() };
-    if !ex.status.success() { let _ = std::fs::remove_file(&xml_tmp); return Vec::new(); }
-    let conv = std::process::Command::new("/usr/bin/plutil")
-        .arg("-convert").arg("json").arg("-o").arg(tmp.as_os_str()).arg(xml_tmp.as_os_str())
-        .output();
-    let mut result = Vec::new();
-    if conv.map(|o| o.status.success()).unwrap_or(false) {
-        if let Ok(txt) = std::fs::read_to_string(&tmp) {
-            let entries = parse_dock_entries_from_json(&txt);
-            result = filter_stale_dock_entries(&entries, |p| Path::new(p).exists());
+    let ex = crate::fsutil::run_process("/usr/bin/defaults", &["export", "com.apple.dock", &xml_tmp.to_string_lossy()], 15);
+    if !ex.ok() {
+        let _ = std::fs::remove_file(&xml_tmp);
+        return Err("无法导出当前 Dock 配置（超时或系统拒绝）".into());
+    }
+    let conv = crate::fsutil::run_process("/usr/bin/plutil", &["-convert", "json", "-o", &json_tmp.to_string_lossy(), &xml_tmp.to_string_lossy()], 10);
+    let _ = std::fs::remove_file(&xml_tmp);
+    if !conv.ok() {
+        let _ = std::fs::remove_file(&json_tmp);
+        return Err("Dock 配置格式转换失败".into());
+    }
+    let txt = std::fs::read_to_string(&json_tmp).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&json_tmp);
+    txt
+}
+
+/// 纯函数：计算给定失效路径在当前 Dock JSON 中的 persistent-apps 下标（升序去重）。
+pub fn compute_stale_dock_indices(json_text: &str, stale_paths: &[String]) -> Vec<usize> {
+    let entries = parse_dock_entries_from_json(json_text);
+    let mut targets: Vec<usize> = Vec::new();
+    for e in filter_stale_dock_entries(&entries, |p| Path::new(p).exists()) {
+        if stale_paths.iter().any(|sp| sp == &e.local_path) {
+            targets.push(e.index);
         }
     }
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(&xml_tmp);
-    result
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+/// 实际读取当前 Dock 中的失效磁贴（只读，使用带超时与独立进程组的 run_process）
+pub fn scan_orphan_icons() -> Vec<DockEntryInfo> {
+    let Ok(txt) = export_dock_to_json("scan") else { return Vec::new() };
+    let entries = parse_dock_entries_from_json(&txt);
+    filter_stale_dock_entries(&entries, |p| Path::new(p).exists())
 }
 
 /// 按「已失效 App 的本地路径集合」安全删除当前 Dock 上的对应磁贴。
-/// 每次执行都重新读取最新 Dock 配置再计算下标（从大到小删），彻底避免用户拖动图标导致下标位移的竞态。
-/// 任一环节失败则不写回，绝不损坏 Dock 配置。
+/// 每次执行都重新读取最新 Dock 配置再计算下标（从大到小删），写回后回读确认真实消失数量才返回。
 pub fn remove_stale_icons_by_paths(stale_paths: &[String]) -> Result<usize, String> {
     if stale_paths.is_empty() { return Ok(0); }
     if std::env::var("FXC_DISABLE_DOCK_MUTATION").ok().as_deref() == Some("1") { return Ok(stale_paths.len()); }
 
+    let txt = export_dock_to_json("mod")?;
+    let targets = compute_stale_dock_indices(&txt, stale_paths);
+    if targets.is_empty() {
+        // 用户已手动拖走或已不存在，回读即达成目标，返回 0 新增移除（不虚报）
+        return Ok(0);
+    }
+
     let tmp_xml = std::env::temp_dir().join(format!("fxc_dock_mod_{}.plist", std::process::id()));
-    let ex = std::process::Command::new("/usr/bin/defaults")
-        .arg("export").arg("com.apple.dock").arg(tmp_xml.as_os_str())
-        .output().map_err(|e| e.to_string())?;
-    if !ex.status.success() {
+    // 重新导出 XML 用于 plutil 精确下标删除
+    let ex = crate::fsutil::run_process("/usr/bin/defaults", &["export", "com.apple.dock", &tmp_xml.to_string_lossy()], 15);
+    if !ex.ok() {
         let _ = std::fs::remove_file(&tmp_xml);
         return Err("无法导出当前 Dock 配置".into());
     }
 
-    // 转成 JSON 解析当前真实条目，找到需要删除的下标
-    let tmp_json = std::env::temp_dir().join(format!("fxc_dock_mod_{}.json", std::process::id()));
-    let conv = std::process::Command::new("/usr/bin/plutil")
-        .arg("-convert").arg("json").arg("-o").arg(tmp_json.as_os_str()).arg(tmp_xml.as_os_str())
-        .output();
-    let mut targets: Vec<usize> = Vec::new();
-    if conv.map(|o| o.status.success()).unwrap_or(false) {
-        if let Ok(txt) = std::fs::read_to_string(&tmp_json) {
-            let entries = parse_dock_entries_from_json(&txt);
-            for e in filter_stale_dock_entries(&entries, |p| Path::new(p).exists()) {
-                if stale_paths.iter().any(|sp| sp == &e.local_path) {
-                    targets.push(e.index);
-                }
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&tmp_json);
-    targets.sort_unstable();
-    targets.dedup();
-
     for idx in targets.iter().rev() {
-        let key = format!("persistent-apps.{}", idx);
-        let r = std::process::Command::new("/usr/bin/plutil")
-            .arg("-remove").arg(&key).arg(tmp_xml.as_os_str())
-            .output();
-        if !r.map(|o| o.status.success()).unwrap_or(false) {
+        let key = format!("persistent-apps.{idx}");
+        let r = crate::fsutil::run_process("/usr/bin/plutil", &["-remove", &key, &tmp_xml.to_string_lossy()], 10);
+        if !r.ok() {
             let _ = std::fs::remove_file(&tmp_xml);
-            return Err(format!("移除 Dock 下标 {} 失败，已中止写回以保护 Dock 配置", idx));
+            return Err(format!("移除 Dock 下标 {idx} 失败，已中止写回以保护 Dock 配置"));
         }
     }
 
-    let mut removed = targets.len();
-    if removed > 0 {
-        let imp = std::process::Command::new("/usr/bin/defaults")
-            .arg("import").arg("com.apple.dock").arg(tmp_xml.as_os_str())
-            .output().map_err(|e| e.to_string())?;
-        if !imp.status.success() {
-            let _ = std::fs::remove_file(&tmp_xml);
-            return Err("写回 Dock 配置失败".into());
-        }
-        let _ = std::process::Command::new("/usr/bin/killall").arg("Dock").output();
-    } else {
-        // 可能用户已手动拖走，无需重载 Dock
-        removed = 0;
-    }
+    let imp = crate::fsutil::run_process("/usr/bin/defaults", &["import", "com.apple.dock", &tmp_xml.to_string_lossy()], 15);
     let _ = std::fs::remove_file(&tmp_xml);
-    Ok(removed)
+    if !imp.ok() {
+        return Err(format!("写回 Dock 配置失败或超时：{}", imp.stderr.trim().chars().take(120).collect::<String>()));
+    }
+    let _ = crate::fsutil::run_process("/usr/bin/killall", &["Dock"], 5);
+
+    // 回读核验：重新读取最新 Dock，统计目标失效路径还有几个仍在 Dock 上（不虚报预期数）
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let after_txt = export_dock_to_json("verify")?;
+    let after_entries = parse_dock_entries_from_json(&after_txt);
+    let still_present = after_entries.iter().filter(|e| stale_paths.iter().any(|sp| sp == &e.local_path)).count();
+    let confirmed = targets.len().saturating_sub(still_present);
+    if confirmed == 0 {
+        return Err("Dock 配置写回后回读发现目标磁贴仍在（未确认生效，不虚报清理结果）".into());
+    }
+    Ok(confirmed)
 }
 
 #[cfg(test)]
@@ -191,5 +192,25 @@ mod tests {
         assert_eq!(stale[0].label, "DeadOne");
         assert_eq!(stale[0].index, 1);
         assert_eq!(stale[0].local_path, "/Applications/Deleted One.app");
+    }
+}
+
+#[cfg(test)]
+mod dock_index_tests {
+    use super::*;
+
+    #[test]
+    fn compute_stale_indices_only_counts_nonexistent_apps_matching_stale_list() {
+        let json = r#"{"persistent-apps":[
+          {"tile-data":{"file-label":"Alive","file-data":{"_CFURLString":"file:///System/Applications/Utilities/Terminal.app/"}}},
+          {"tile-data":{"file-label":"DeadA","file-data":{"_CFURLString":"file:///nonexistent_fx_path_xyz/DeadA.app"}}},
+          {"tile-data":{"file-label":"DeadB","file-data":{"_CFURLString":"file:///nonexistent_fx_path_xyz/DeadB.app"}}}
+        ]}"#;
+        // 只请求清理 DeadB 对应路径，index 应为 2
+        let idx = compute_stale_dock_indices(json, &["/nonexistent_fx_path_xyz/DeadB.app".into()]);
+        assert_eq!(idx, vec![2]);
+        // 两个都失效且在请求列表里 -> [1, 2]
+        let idx2 = compute_stale_dock_indices(json, &["/nonexistent_fx_path_xyz/DeadA.app".into(), "/nonexistent_fx_path_xyz/DeadB.app".into()]);
+        assert_eq!(idx2, vec![1, 2]);
     }
 }

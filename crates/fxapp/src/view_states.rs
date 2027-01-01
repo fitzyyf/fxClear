@@ -255,6 +255,7 @@ pub struct OrphanViewState {
     pub excavate_active: bool,
     pub excavate_items: Vec<OrphanItem>,
     pub family_open: HashSet<String>,
+    pub perm_blocked_count: usize,
 }
 
 impl Default for OrphanViewState {
@@ -277,6 +278,7 @@ impl Default for OrphanViewState {
             excavate_active: false,
             excavate_items: Vec::new(),
             family_open: HashSet::new(),
+            perm_blocked_count: 0,
         }
     }
 }

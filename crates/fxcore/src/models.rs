@@ -451,6 +451,64 @@ pub struct PlannedItem {
     pub size_bytes: u64,
 }
 
+/// 仅用于 Scripts/ablation_study.py 消融实验的单因子关闭开关；正常启动未设置 FXC_ABLATION_DISABLE 时恒返回 true。
+pub fn ablation_factor_enabled(factor: &str) -> bool {
+    match std::env::var("FXC_ABLATION_DISABLE") {
+        Ok(list) => !list.split(',').any(|x| x.trim() == factor),
+        Err(_) => true,
+    }
+}
+
+/// 可再生性：决定一项数据能否自动清理、是否值得放进保险箱暂存的唯一底线属性。
+/// 与「GoalPolicy（磁盘优先等目标权重）」解耦：目标只影响排序，绝不突破这里的安全底线。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Regenerability {
+    /// 纯缓存/运行日志：系统可自行重建，直接物理回收，进保险箱等 30 天只会造成「假释放」
+    PureCache,
+    /// 可重下但成本较高的依赖仓库（store / repo / GOMODCACHE 等）：手动可清，自动守护禁入
+    RebuildableCostly,
+    /// 可快照还原的配置与用户数据：必须带快照（保险箱）才允许改动
+    Snapshotable,
+    /// 不可再生数据（聊天库、文档、会话记录等）：默认不触碰
+    Irreplaceable,
+}
+
+impl Regenerability {
+    pub fn allows_vaultless_purge(self) -> bool {
+        matches!(self, Self::PureCache)
+    }
+
+    pub fn allows_auto_guard(self) -> bool {
+        matches!(self, Self::PureCache)
+    }
+}
+
+/// 严格判断路径是否为「非 Apple 应用的纯缓存或日志文件」，用于保险箱模式下的直接回收分流。
+/// 保守白名单：仅 `<home>/Library/Caches/<非 com.apple 域>` 子目录（或其内部路径）与 `<home>/Library/Logs/...`，
+/// 绝不包含 Preferences、Application Support、Containers、Group Containers、包管理器 store 与数据库文件。
+pub fn is_renewable_cache_path(path: &str, home: &str) -> bool {
+    let p = std::path::Path::new(path);
+    if p.extension().and_then(|s| s.to_str()).map(|e| matches!(e.to_ascii_lowercase().as_str(), "sqlite" | "sqlite3" | "db" | "db3")) == Some(true) {
+        return false;
+    }
+    if path.ends_with("-wal") || path.ends_with("-shm") {
+        return false;
+    }
+    let home_norm = home.trim_end_matches('/');
+    let caches_prefix = format!("{home_norm}/Library/Caches/");
+    if let Some(rest) = path.strip_prefix(&caches_prefix) {
+        let first_seg = rest.split('/').next().unwrap_or("");
+        // 必须是某个具体应用的缓存子目录（或其内部路径），不能是 Caches 根目录本身；排除 Apple 系统缓存与隐藏目录
+        return !first_seg.is_empty() && first_seg != ".." && !first_seg.starts_with("com.apple") && !first_seg.starts_with('.');
+    }
+    let logs_prefix = format!("{home_norm}/Library/Logs/");
+    if let Some(rest) = path.strip_prefix(&logs_prefix) {
+        let first_seg = rest.split('/').next().unwrap_or("");
+        return !first_seg.is_empty() && !first_seg.starts_with("com.apple") && !first_seg.starts_with('.');
+    }
+    false
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut val = bytes as f64;
@@ -505,4 +563,57 @@ pub struct AgentCacheItem {
     pub risk: RiskLevel,
     /// 会话历史类专用：只包含这些目录下匹配扩展名的文件，按天数过滤
     pub scan_extensions: Vec<String>,
+}
+
+
+#[cfg(test)]
+mod regenerability_tests {
+    use super::*;
+
+    #[test]
+    fn pure_cache_path_only_whitelists_user_caches_and_logs() {
+        let home = "/Users/tester";
+        assert!(is_renewable_cache_path("/Users/tester/Library/Caches/com.example.app/chunks/a.tmp", home));
+        assert!(is_renewable_cache_path("/Users/tester/Library/Caches/org.mozilla.firefox", home));
+        assert!(is_renewable_cache_path("/Users/tester/Library/Logs/MyApp/debug.log", home));
+        // Caches 根目录本身不直删；具体应用缓存目录整体可直删
+        assert!(!is_renewable_cache_path("/Users/tester/Library/Caches", home));
+        // Apple 系统缓存与隐藏目录不碰
+        assert!(!is_renewable_cache_path("/Users/tester/Library/Caches/com.apple.Safari/x", home));
+        assert!(!is_renewable_cache_path("/Users/tester/Library/Caches/.private/x", home));
+        // 配置、容器、个人数据、数据库绝不进纯缓存直删
+        assert!(!is_renewable_cache_path("/Users/tester/Library/Preferences/com.example.app.plist", home));
+        assert!(!is_renewable_cache_path("/Users/tester/Library/Application Support/App/data", home));
+        assert!(!is_renewable_cache_path("/Users/tester/Library/Containers/com.example.app", home));
+        assert!(!is_renewable_cache_path("/Users/tester/Library/Group Containers/TEAM.app", home));
+        assert!(!is_renewable_cache_path("/Users/tester/Library/Caches/com.example.app/db.sqlite", home));
+        assert!(!is_renewable_cache_path("/Users/tester/Library/Caches/com.example.app/x.sqlite3-wal", home));
+        assert!(!Regenerability::RebuildableCostly.allows_vaultless_purge());
+        assert!(Regenerability::PureCache.allows_vaultless_purge());
+        assert!(!Regenerability::Irreplaceable.allows_auto_guard());
+    }
+
+    #[test]
+    fn history_row_size_label_never_counts_staged_as_freed() {
+        let mut r = crate::models::HistoryRecord {
+            id: "1".into(), timestamp: 1, date_text: "2026".into(), title: "t".into(), mode: "保险箱暂存".into(),
+            requested_count: 1, trashed_count: 0, deleted_count: 0, failed_count: 0, freed_bytes: 0,
+            trashed_bytes: 0, vault_stored_count: 1, vault_stored_bytes: 50 * 1024 * 1024, failures: vec![],
+        };
+        assert_eq!(crate::history::history_row_size_label(&r), "已暂存");
+        assert!(crate::history::space_summary_line(&r).contains("保险箱暂存"));
+        r.vault_stored_bytes = 0;
+        r.trashed_bytes = 10 * 1024 * 1024;
+        r.mode = "移到废纸篓".into();
+        assert_eq!(crate::history::history_row_size_label(&r), "待清倒");
+        r.mode = "彻底删除".into();
+        r.freed_bytes = 1024 * 1024;
+        assert_eq!(crate::history::history_row_size_label(&r), crate::models::format_bytes(1024 * 1024));
+        r.mode = "结束进程".into();
+        r.freed_bytes = 0;
+        r.vault_stored_bytes = 0;
+        assert_eq!(crate::history::history_row_size_label(&r), "未结束");
+        r.deleted_count = 1;
+        assert_eq!(crate::history::history_row_size_label(&r), "已结束");
+    }
 }

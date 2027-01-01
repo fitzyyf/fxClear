@@ -619,15 +619,8 @@ pub fn apply_delta_to_files(
 
     // 5. 全部文件替换完毕后，统一对整个 .app 执行一次 ad-hoc 重签并严格验证签名
     if let Some(app_root) = locate_app_root(gui_target) {
-        let cs_res = fsutil::run_process("/usr/bin/codesign", &["--force", "--deep", "--sign", "-", &app_root.to_string_lossy()], 60);
-        if cs_res.ok() {
-            let verify = fsutil::run_process("/usr/bin/codesign", &["--verify", "--deep", "--strict", &app_root.to_string_lossy()], 30);
-            if !verify.ok() {
-                return Err(format!("升级后应用签名验证失败（可恢复 fxClear.prev 回滚）：{}", verify.stderr.trim()));
-            }
-        } else {
-            return Err(format!("对升级后的应用重新签名失败：{}", cs_res.stderr.trim()));
-        }
+        fsutil::adhoc_sign_app_bundle_stable(&app_root)
+            .map_err(|e| format!("升级后应用签名处理失败（可恢复 fxClear.prev 回滚）：{e}"))?;
     } else {
         let _ = fsutil::run_process("/usr/bin/codesign", &["--force", "--sign", "-", &gui_target.to_string_lossy()], 30);
     }

@@ -175,7 +175,44 @@ pub fn ok_item_count(r: &crate::models::HistoryRecord) -> usize {
 }
 
 /// 历史记录空间口径的诚实说明（区分真正释放磁盘、废纸篓待清倒与保险箱暂存，绝不把暂存混作已释放）
+/// 纯函数：右侧体积栏短标签——只把真正物理释放的字节当数字展示，暂存/废纸篓显示状态词，避免把没释放的字节加起来误导用户
+pub fn history_row_size_label(r: &crate::models::HistoryRecord) -> String {
+    if r.mode == "结束进程" {
+        return if r.deleted_count > 0 { "已结束".into() } else { "未结束".into() };
+    }
+    if r.mode == "重启应用" {
+        return if r.deleted_count > 0 { "已重启".into() } else { "未重启".into() };
+    }
+    if r.mode == "网络设置" {
+        return if r.deleted_count > 0 { "已生效".into() } else { "未变更".into() };
+    }
+    if r.mode == "路由器配置" {
+        return if r.deleted_count > 0 { "已生效".into() } else { "未生效".into() };
+    }
+    if r.freed_bytes > 0 {
+        crate::models::format_bytes(r.freed_bytes)
+    } else if r.vault_stored_bytes > 0 {
+        "已暂存".into()
+    } else if r.trashed_bytes > 0 {
+        "待清倒".into()
+    } else {
+        "—".into()
+    }
+}
+
 pub fn space_summary_line(r: &crate::models::HistoryRecord) -> String {
+    if r.mode == "结束进程" {
+        return if r.deleted_count > 0 { "已成功结束目标进程".into() } else { "目标进程未结束，已保留现场".into() };
+    }
+    if r.mode == "重启应用" {
+        return if r.deleted_count > 0 { "已完成优雅重启".into() } else { "重启未完成（未强杀应用）".into() };
+    }
+    if r.mode == "网络设置" {
+        return if r.deleted_count > 0 { "网络设置已更新（可按快照还原）".into() } else { "网络设置未变更".into() };
+    }
+    if r.mode == "路由器配置" {
+        return if r.deleted_count > 0 { "路由器配置已下发并回读/复测确认".into() } else { "路由器配置未生效，已如实回报原因".into() };
+    }
     let mut parts = Vec::new();
     if r.freed_bytes > 0 { parts.push(format!("已释放磁盘 {}", crate::models::format_bytes(r.freed_bytes))); }
     if r.trashed_bytes > 0 { parts.push(format!("废纸篓待清倒 {}", crate::models::format_bytes(r.trashed_bytes))); }

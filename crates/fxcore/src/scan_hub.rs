@@ -46,7 +46,7 @@ impl ScanCategory {
     pub fn title(self) -> &'static str {
         match self {
             Self::AgentCache => "AI 助手缓存",
-            Self::SocialCache => "社交纯缓存",
+            Self::SocialCache => "浏览器与日常缓存",
             Self::DevCache => "开发缓存",
             Self::OrphanLeftover => "卸载残留与失效项",
             Self::ZombieBuild => "闲置工程构建",
@@ -57,7 +57,7 @@ impl ScanCategory {
     pub fn short_desc(self) -> &'static str {
         match self {
             Self::AgentCache => "Claude / Cursor 等工具的纯缓存与日志",
-            Self::SocialCache => "企业微信 / 微信 / QQ 等纯缓存，不含聊天数据",
+            Self::SocialCache => "浏览器与桌面应用纯缓存，以及社交软件纯缓存（不含聊天数据）",
             Self::DevCache => "npm / pip / cargo 等包管理器与工具链缓存",
             Self::OrphanLeftover => "已卸载软件的残留文件、死账本与 Dock 问号图标",
             Self::ZombieBuild => "30 天未动且未被占用的 target / node_modules 等",
@@ -161,6 +161,91 @@ fn size_map_for(paths: Vec<String>, cancel: &Arc<AtomicBool>) -> HashMap<String,
         .collect()
 }
 
+
+/// 通用浏览器缓存、日常桌面软件纯缓存与陈旧安装镜像：全部并入现有 SocialCache 槽位，
+/// 不新增 ScanCategory、不新增 Tab，统一走 PlannedItem → execute_removal（纯缓存自动直删释放）。
+fn scan_general_cache_entries(cancel: &Arc<AtomicBool>) -> Vec<ScanEntry> {
+    use crate::models::{path_exists, PlannedItem, RemovalAction};
+    if is_cancelled(cancel) {
+        return Vec::new();
+    }
+    // (id, 标题, 说明, 相对 HOME 路径)
+    let specs: [(&str, &str, &str, &str); 8] = [
+        ("cache-chrome", "Chrome 浏览器缓存", "Google Chrome 网页与资源纯缓存（不含密码与 Cookie），重开网页会自动重建", "~/Library/Caches/com.google.Chrome"),
+        ("cache-arc", "Arc 浏览器缓存", "Arc 浏览器页面缓存，清理后下次访问自动重新拉取", "~/Library/Caches/company.thebrowser.Browser"),
+        ("cache-edge", "Edge 浏览器缓存", "Microsoft Edge 网页缓存纯目录，不含收藏夹与登录状态", "~/Library/Caches/com.microsoft.edgemac"),
+        ("cache-brave", "Brave 浏览器缓存", "Brave 浏览器纯缓存，不影响书签与历史", "~/Library/Caches/com.brave.Browser"),
+        ("cache-firefox", "Firefox 浏览器缓存", "Firefox 离线网页缓存，清理后自动重新缓存", "~/Library/Caches/Firefox"),
+        ("cache-spotify", "Spotify 流媒体缓存", "Spotify 已缓存的歌曲分片（非下载到曲库的文件），下次播放按需重下", "~/Library/Caches/com.spotify.client"),
+        ("cache-notion", "Notion 桌面端缓存", "Notion 桌面应用本地页面渲染缓存，不含云端笔记正文", "~/Library/Caches/notion.id"),
+        ("cache-dingtalk", "钉钉应用缓存", "钉钉界面与静态资源缓存（不含接收文件与聊天库）", "~/Library/Caches/com.alibaba.DingTalkMac"),
+    ];
+    let home = crate::safety::home_dir().to_string_lossy().into_owned();
+    let mut candidates: Vec<(String, String, String, String)> = Vec::new();
+    for (id, title, desc, rel) in specs {
+        let p = crate::safety::lexical_standardize(&home_dir_join(&home, rel)).to_string_lossy().into_owned();
+        if path_exists(&p) {
+            candidates.push((id.into(), title.into(), desc.into(), p));
+        }
+    }
+    // 下载目录里已安装完的 .dmg 安装镜像（Snapshotable：在保险箱模式下进保险箱可还原）
+    let dl_dir = std::path::PathBuf::from(&home).join("Downloads");
+    let mut dmgs: Vec<(String, String, String, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dl_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("dmg")) != Some(true) {
+                continue;
+            }
+            let fname = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "安装镜像.dmg".into());
+            let sp = p.to_string_lossy().into_owned();
+            dmgs.push((format!("dmg-{}", fname), format!("安装镜像 {fname}"), "下载目录里的 .dmg 安装盘镜像。若软件已经安装好，通常可以清理；保险箱模式下会先暂存可还原。".into(), sp));
+        }
+    }
+    dmgs.sort_by(|a, b| a.0.cmp(&b.0));
+    dmgs.truncate(20);
+    candidates.extend(dmgs.into_iter().map(|(id, t, d, p)| (id, t, d, p)));
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let map = size_map_for(candidates.iter().map(|(_, _, _, p)| p.clone()).collect(), cancel);
+    let mut out = Vec::new();
+    for (id, title, desc, p) in candidates {
+        if is_cancelled(cancel) {
+            break;
+        }
+        let size = map.get(&p).copied().unwrap_or(0);
+        if size == 0 {
+            continue;
+        }
+        let is_dmg = id.starts_with("dmg-");
+        let planned = vec![PlannedItem {
+            label: title.clone(), action: RemovalAction::Path(p.clone()), size_bytes: size,
+        }];
+        out.push(ScanEntry {
+            id: format!("social:{id}"),
+            category: ScanCategory::SocialCache,
+            title,
+            detail: desc,
+            path_hint: p,
+            size_bytes: size,
+            default_selected: false, // 日常缓存与安装镜像默认不自动勾选，由用户按需勾选
+            risk: if is_dmg { RiskLevel::Standard } else { RiskLevel::Safe },
+            tag: if is_dmg { "安装镜像".into() } else { "纯缓存".into() },
+            tag_tone: if is_dmg { 2 } else { 0 },
+            needs_admin: false,
+            planned,
+        });
+    }
+    out
+}
+
+fn home_dir_join(home: &str, rel: &str) -> String {
+    let sub = rel.strip_prefix("~/").unwrap_or(rel);
+    format!("{}/{sub}", home.trim_end_matches('/'))
+}
+
 fn sort_entries(entries: &mut [ScanEntry]) {
     entries.sort_by(|a, b| {
         b.default_selected
@@ -182,7 +267,11 @@ pub fn scan_one_category(
     }
     let mut out = match cat {
         ScanCategory::AgentCache => scan_agent_entries(opts, cancel, progress),
-        ScanCategory::SocialCache => scan_social_entries(cancel, progress),
+        ScanCategory::SocialCache => {
+            let mut v = scan_social_entries(cancel, progress);
+            v.extend(scan_general_cache_entries(cancel));
+            v
+        },
         ScanCategory::DevCache => scan_dev_entries(cancel, progress),
         ScanCategory::OrphanLeftover => scan_orphan_entries(cancel, progress),
         ScanCategory::ZombieBuild => scan_zombie_entries(opts, cancel, progress),

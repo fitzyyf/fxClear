@@ -256,15 +256,24 @@ pub fn render_settings_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         if !notes.trim().is_empty() {
                             ui.text(notes).text_size(12).muted().line_clamp(5).w_fill();
                         }
-                        ui.text("只下载新旧版本变化的部分，打补丁快速完成更新，无需本机编译。").text_size(13).font_medium().w_fill();
-                        let has_delta = rel.find_delta_asset_for().is_some();
-                        if let Some(da) = rel.find_delta_asset_for() {
-                            ui.text(format!("增量包：{} · 约 {:.1} KB", da.name, da.size as f64 / 1024.0)).text_size(12).muted().mono();
-                        } else {
-                            ui.text("注意：当前 Release 暂未提供 .cxdelta 增量包，请等发布者上传后再升级").text_size(13).font_medium();
-                        }
+                        let cur_v = fxcore::self_update::CURRENT_VERSION.to_string();
+                        let plan = rel.plan_upgrade_for(&cur_v);
+                        let (btn_label, can_run) = match plan {
+                            Some(fxcore::self_update::UpgradePlan::Delta(da)) => {
+                                ui.text(format!("增量秒更 · 约 {:.1} MB", da.size as f64 / 1048576.0)).text_size(12).muted();
+                                (format!("下载增量包并升级到 {}", rel.tag_name), true)
+                            }
+                            Some(fxcore::self_update::UpgradePlan::FullZip(fa)) => {
+                                ui.text(format!("跨版本直升官方完整包 · 约 {:.1} MB", fa.size as f64 / 1048576.0)).text_size(12).font_medium();
+                                (format!("下载完整包并升级到 {}", rel.tag_name), true)
+                            }
+                            None => {
+                                ui.text("远端暂无可下载安装包").text_size(12).muted();
+                                (format!("升级到 {}", rel.tag_name), false)
+                            }
+                        };
                         ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                            if ui.button(format!("下载增量包并升级到 {}", rel.tag_name)).small().primary().disabled(app.update_running || !has_delta).clicked() {
+                            if ui.button(btn_label).small().primary().disabled(app.update_running || !can_run).clicked() {
                                 app.start_do_delta_upgrade();
                             }
                         });

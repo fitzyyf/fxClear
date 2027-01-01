@@ -88,21 +88,69 @@ pub fn list_processes() -> Vec<ProcessInfo> {
     list
 }
 
+/// 纯函数：从 `ps -p <pid> -o stat=` 的输出判断是否仍在运行（僵尸态 Z 已终止只是尚未被父进程回收，视为已退出）。
+pub fn parse_running_from_stat(stat_text: &str, ps_ok: bool) -> bool {
+    if !ps_ok {
+        return false;
+    }
+    let s = stat_text.trim();
+    !s.is_empty() && !s.starts_with('Z')
+}
+
+/// 查询进程是否仍在运行（含僵尸排除）；用于结束进程后的真实退出核验。
+pub fn process_is_running(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    }
+    let res = fsutil::run_process("/bin/ps", &["-p", &pid.to_string(), "-o", "stat="], 3);
+    parse_running_from_stat(&res.stdout, res.ok())
+}
+
 /// 向非保护进程发送信号（force=false 发 SIGTERM 优雅退出，force=true 发 SIGKILL 强制结束）
+/// 通过 macOS libproc 内核接口直接读取进程可执行路径，避免 fork 外部 ps 子进程造成延迟与超时。
+pub fn process_executable_path(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    let len = (n as usize).min(buf.len());
+    let bytes = &buf[..len];
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if end == 0 { None } else { Some(String::from_utf8_lossy(&bytes[..end]).into_owned()) }
+}
+
 pub fn signal_process(pid: i32, force: bool) -> Result<String, String> {
     if pid <= 1 || pid == std::process::id() as i32 {
         return Err("安全红线：禁止向 PID 0/1 或 fxClear 自身发送信号".into());
     }
-    // 用 ps 复查目标进程路径是否受保护，防止传入系统 PID
-    let res = fsutil::run_process("/bin/ps", &["-p", &pid.to_string(), "-o", "comm="], 5);
-    let path = res.stdout.trim().to_string();
+    let exited_check = || unsafe { libc::kill(pid, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    if exited_check() {
+        return Ok(format!("进程 PID {pid} 已自行退出"));
+    }
+    // 优先用内核 libproc 接口毫秒级复查路径（零子进程 fork）；失败时再回退 ps 一次
+    let mut path = process_executable_path(pid).unwrap_or_default();
+    if path.is_empty() {
+        let res = fsutil::run_process("/bin/ps", &["-p", &pid.to_string(), "-o", "comm="], 3);
+        path = res.stdout.trim().to_string();
+    }
+    if path.is_empty() {
+        if exited_check() {
+            return Ok(format!("进程 PID {pid} 已自行退出"));
+        }
+        return Err(format!("无法确认进程 PID {pid} 的可执行路径，已保护跳过（未发送结束信号）"));
+    }
     let name = Path::new(&path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let (prot, reason) = evaluate_protection(pid, &path, &name);
     if prot {
         return Err(format!("已拦截对受保护进程的操作（{reason}）"));
-    }
-    if path.is_empty() {
-        return Ok(format!("进程 PID {pid} 已自行退出"));
     }
 
     let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
@@ -137,5 +185,15 @@ mod tests {
         // 绝对禁止杀自身与 PID 1
         assert!(signal_process(1, true).is_err());
         assert!(signal_process(std::process::id() as i32, true).is_err());
+        assert!(!process_is_running(999_999));
+    }
+
+    #[test]
+    fn stat_parsing_excludes_zombie_and_dead() {
+        assert!(parse_running_from_stat("Ss\n", true));
+        assert!(parse_running_from_stat("R+\n", true));
+        assert!(!parse_running_from_stat("Z\n", true), "僵尸进程应视为已退出");
+        assert!(!parse_running_from_stat("", true), "空输出表示进程不存在");
+        assert!(!parse_running_from_stat("Ss\n", false), "ps 非零退出码表示进程不存在");
     }
 }

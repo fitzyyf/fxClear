@@ -93,56 +93,54 @@ impl HeadlessUi {
         self.step(app, 2);
     }
 
-    /// 在当前可见的辅助功能树里查找 label 包含指定文字、且未禁用的控件矩形中心坐标
-    fn click_label(&mut self, app: &mut FxClearApp, label_part: &str) -> bool {
+    /// 通过 CPUI 原生 accessibility_action(Click) 激活目标控件。
+    /// 规避 CPUI 0.4.3 多 pass 下 Id 序号随布局漂移导致队列点击找不到目标被丢弃的上游缺陷：
+    /// 点击的几帧内临时将 app.rx 换为空频道（crossbeam 原 Receiver 克隆共享原队列，原队列消息零丢失且保留原顺序），
+    /// 使 app.ui() 在这几帧不消费后台 WorkerMsg、布局完全静止，点击生效后再恢复原接收器。
+    fn click_matched_label(&mut self, app: &mut FxClearApp, label: &str, exact: bool) -> bool {
         let roles = [
             cpui::accesskit::Role::Button, cpui::accesskit::Role::Link, cpui::accesskit::Role::Tab,
             cpui::accesskit::Role::RadioButton, cpui::accesskit::Role::CheckBox, cpui::accesskit::Role::Switch,
         ];
-        // 通过 CPUI 原生无障碍动作精确激活目标按钮（与 VoiceOver 同一通道，不受滚动裁剪坐标偏差影响）
-        let tree = self.ctx.accessibility();
-        for (node_id, n) in &tree.nodes {
-            if roles.contains(&n.role()) && !n.is_disabled() {
-                if let Some(lbl) = n.label() {
-                    if lbl.contains(label_part) {
-                        let req = cpui::accesskit::ActionRequest {
-                            target_tree: cpui::accesskit::TreeId::ROOT,
-                            target_node: *node_id,
-                            action: cpui::accesskit::Action::Click,
-                            data: None,
-                        };
-                        if self.ctx.accessibility_action(req) {
-                            self.step(app, 3);
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn click_label_exact(&mut self, app: &mut FxClearApp, exact_label: &str) -> bool {
-        let roles = [
-            cpui::accesskit::Role::Button, cpui::accesskit::Role::Link, cpui::accesskit::Role::Tab,
-            cpui::accesskit::Role::RadioButton, cpui::accesskit::Role::CheckBox, cpui::accesskit::Role::Switch,
-        ];
-        let tree = self.ctx.accessibility();
-        for (node_id, n) in &tree.nodes {
-            if roles.contains(&n.role()) && !n.is_disabled() {
-                if n.label() == Some(exact_label) {
+        let orig_rx = app.rx.clone();
+        let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded::<crate::worker::WorkerMsg>();
+        app.rx = quiet_rx;
+        let result = (|| {
+            self.step(app, 3);
+            for exact_pass in [true, false] {
+                if !exact_pass && exact { break; }
+                let target = {
+                    let tree = self.ctx.accessibility();
+                    tree.nodes.iter().find(|(_, n)| {
+                        roles.contains(&n.role()) && !n.is_disabled() && n.label().map(|l| {
+                            if exact || exact_pass { l == label } else { l.contains(label) }
+                        }).unwrap_or(false)
+                    }).map(|(nid, _)| *nid)
+                };
+                if let Some(nid) = target {
                     let req = cpui::accesskit::ActionRequest {
-                        target_tree: cpui::accesskit::TreeId::ROOT, target_node: *node_id,
+                        target_tree: cpui::accesskit::TreeId::ROOT, target_node: nid,
                         action: cpui::accesskit::Action::Click, data: None,
                     };
                     if self.ctx.accessibility_action(req) {
-                        self.step(app, 3);
+                        self.step(app, 4);
                         return true;
                     }
                 }
             }
-        }
-        false
+            false
+        })();
+        app.rx = orig_rx;
+        drop(quiet_tx);
+        result
+    }
+
+    fn click_label(&mut self, app: &mut FxClearApp, label_part: &str) -> bool {
+        self.click_matched_label(app, label_part, false)
+    }
+
+    fn click_label_exact(&mut self, app: &mut FxClearApp, exact_label: &str) -> bool {
+        self.click_matched_label(app, exact_label, true)
     }
 
     fn find_text_or_label(&self, exact_or_part: &str, exact: bool) -> bool {
@@ -406,8 +404,9 @@ fn all_pages_render_and_safe_buttons_click_without_panic() {
 fn execute_pending_main_pipeline_end_to_end_with_vault_restore() {
     with_sandbox_home(|| {
         let home = std::env::home_dir().unwrap();
-        // 在沙盒内造一个模拟要清理的缓存目录与文件
-        let cache_dir = home.join("Library/Caches/com.fxclear.fake-target");
+        // 保险箱还原管道的专项道具：放在 Application Support（Snapshotable 非纯缓存）下；
+        // 纯缓存直接释放不进保险箱的新规则由专门测试覆盖。
+        let cache_dir = home.join("Library/Application Support/FakeAgentProfile");
         std::fs::create_dir_all(&cache_dir).unwrap();
         std::fs::write(cache_dir.join("a.bin"), b"fake-cache-payload-123").unwrap();
 
@@ -446,7 +445,7 @@ fn execute_pending_main_pipeline_end_to_end_with_vault_restore() {
             h.step(&mut app, 1); // ui() 内部会 try_iter 收 WorkerMsg::ExecDone 并 handle_msg
         }
         assert!(!app.exec_running, "后台清理任务必须在 10 秒内完成！如果卡在这里说明后台线程死锁了");
-        assert!(!cache_dir.exists(), "执行完成后原缓存目录必须已移入保险箱！");
+        assert!(!cache_dir.exists(), "执行完成后原数据目录必须已移入保险箱！");
         assert_eq!(app.history.len(), 1, "完成后历史记录列表应立即包含新产生的清理记录");
         assert_eq!(app.history[0].title, "AI Agent 缓存清理（1 个文件项）", "历史记录标题应与发起页一致");
 
@@ -534,6 +533,7 @@ fn uninstall_pipeline_and_port_kill_double_confirm_verified() {
         println!("✓ 应用卸载完整计划生成→执行入箱→状态清场→一键还原全链路实测通过！");
 
         // ===== 端口页「强制结束」二次确认测试：用真实 sleep 子进程验证 =====
+
         let mut child = std::process::Command::new("/bin/sleep").arg("60").spawn().expect("启动测试用 sleep 子进程");
         let pid = child.id() as i32;
 
@@ -594,11 +594,12 @@ fn uninstall_pipeline_and_port_kill_double_confirm_verified() {
         let d3 = Instant::now() + Duration::from_secs(5);
         let mut exited_ok = false;
         while Instant::now() < d3 {
+            h.step(&mut app, 1);
             if let Ok(Some(_)) = child.try_wait() {
                 exited_ok = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(80));
         }
         if !exited_ok {
             let _ = child.kill();
@@ -1311,8 +1312,9 @@ fn upload_monitor_page_filters_sorts_pause_and_kill_confirm_verified() {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut exited = false;
         while Instant::now() < deadline {
+            h.step(&mut app, 1);
             if let Ok(Some(_)) = child.try_wait() { exited = true; break; }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(60));
         }
         if !exited {
             let _ = child.kill();
@@ -3139,10 +3141,13 @@ fn home_steward_page_health_check_and_safe_vault_clean_pipeline() {
         let home = std::env::home_dir().unwrap();
         let safe_dir = home.join("Library/Caches/home-steward-safe");
         let keep_dir = home.join("Library/Caches/home-steward-keep");
+        let prof_dir = home.join("Library/Application Support/home-steward-profile");
         std::fs::create_dir_all(&safe_dir).unwrap();
         std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::create_dir_all(&prof_dir).unwrap();
         std::fs::write(safe_dir.join("c.bin"), b"0123456789").unwrap();
         std::fs::write(keep_dir.join("c.bin"), b"abcdefghij").unwrap();
+        std::fs::write(prof_dir.join("p.bin"), b"profile-data").unwrap();
 
         let mut app = FxClearApp::new_with_args(20, None);
         app.updates_loaded = true;
@@ -3162,7 +3167,10 @@ fn home_steward_page_health_check_and_safe_vault_clean_pipeline() {
         app.tx.send(crate::worker::WorkerMsg::ScanHubCategoryDone {
             job_gen: app.scan_hub.job_gen,
             category: fxcore::scan_hub::ScanCategory::DevCache,
-            entries: vec![make_test_scan_entry("hs:s", fxcore::scan_hub::ScanCategory::DevCache, "安全缓存 A", &safe_dir.to_string_lossy(), 10, true)],
+            entries: vec![
+                make_test_scan_entry("hs:s", fxcore::scan_hub::ScanCategory::DevCache, "安全缓存 A", &safe_dir.to_string_lossy(), 10, true),
+                make_test_scan_entry("hs:p", fxcore::scan_hub::ScanCategory::OrphanLeftover, "应用配置数据 P", &prof_dir.to_string_lossy(), 12, true),
+            ],
         }).unwrap();
         app.tx.send(crate::worker::WorkerMsg::ScanHubCategoryDone {
             job_gen: app.scan_hub.job_gen,
@@ -3173,7 +3181,7 @@ fn home_steward_page_health_check_and_safe_vault_clean_pipeline() {
         h.step(&mut app, 5);
 
         assert!(h.find_text_or_label("给你的清理建议", false), "体检完成后应显示建议卡区");
-        assert_eq!(app.scan_hub.checked.len(), 1, "管家推荐只自动勾选安全缓存");
+        assert_eq!(app.scan_hub.checked.len(), 2, "管家推荐自动勾选安全缓存与推荐配置项");
 
         // 3. 点击「一键清理推荐」-> 强制保险箱模式确认弹窗 -> 确认执行 -> 原文件移入保险箱、未推荐项保留
         assert!(h.click_label_exact(&mut app, "一键清理推荐"), "一键清理推荐按钮可点击");
@@ -3186,11 +3194,12 @@ fn home_steward_page_health_check_and_safe_vault_clean_pipeline() {
             h.step(&mut app, 1);
         }
         assert!(!app.exec_running);
-        assert!(!safe_dir.exists(), "推荐安全缓存已移入保险箱");
+        assert!(!safe_dir.exists(), "推荐安全纯缓存已直接物理清理释放");
         assert!(keep_dir.exists(), "未推荐的闲置大件未被一键误删！");
-        assert_eq!(app.vault_batches.len(), 1, "保险箱新增 1 个可还原批次");
+        assert!(!prof_dir.exists(), "推荐配置数据已移入保险箱暂存");
+        assert_eq!(app.vault_batches.len(), 1, "配置类数据进保险箱新增 1 个可还原批次，纯缓存不占保险箱");
 
-        // 4. 点击建议区/守护区「打开」或直接进保险箱全部还原，验证管家首页清理也能完整还原
+        // 4. 进保险箱全部还原：验证配置数据完整还原，而纯缓存保持物理释放不复活
         app.page = 6;
         h.step(&mut app, 3);
         assert!(h.click_label(&mut app, "全部还原"), "保险箱页全部还原按钮可点击");
@@ -3199,7 +3208,8 @@ fn home_steward_page_health_check_and_safe_vault_clean_pipeline() {
             std::thread::sleep(Duration::from_millis(50));
             h.step(&mut app, 1);
         }
-        assert!(safe_dir.join("c.bin").exists(), "管家首页清理的文件可从保险箱完整还原");
+        assert!(prof_dir.join("p.bin").exists(), "管家首页移入保险箱的配置数据可从保险箱完整还原");
+        assert!(!safe_dir.exists(), "纯缓存已物理释放，保险箱还原不应把它变回来");
     });
 }
 
@@ -3545,4 +3555,642 @@ fn export_liquid_and_particles_visual_preview() {
         h.step(&mut app, 40);
         save_ppm("/tmp/fx-liquid-settle.ppm", &h.target.snapshot());
     });
+}
+
+#[test]
+fn vault_mode_pure_cache_split_frees_now_and_keeps_prefs_restorable() {
+    with_sandbox_home(|| {
+        let home = std::env::home_dir().unwrap();
+        let cache_dir = home.join("Library/Caches/com.example.demo");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("blob.bin"), vec![0xABu8; 8192]).unwrap();
+        let dom = format!("com.fxclear.utest.split{}", std::process::id());
+        let pref_file = home.join(format!("Library/Preferences/{dom}.plist"));
+        std::fs::create_dir_all(pref_file.parent().unwrap()).unwrap();
+        std::fs::write(&pref_file, b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>u</key><string>keepme</string></dict></plist>").unwrap();
+
+        let items = vec![
+            fxcore::models::PlannedItem {
+                label: "demo cache".into(),
+                action: fxcore::models::RemovalAction::Path(cache_dir.to_string_lossy().into_owned()),
+                size_bytes: 8192,
+            },
+            fxcore::models::PlannedItem {
+                label: "demo prefs".into(),
+                action: fxcore::models::RemovalAction::Path(pref_file.to_string_lossy().into_owned()),
+                size_bytes: 80,
+            },
+        ];
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pref_alloc_bytes = fxcore::fsutil::total_size(&pref_file.to_string_lossy(), &cancel);
+        let rep = fxcore::removal::execute_removal(&items, fxcore::models::RemovalMode::Vault, None, cancel, |_, _, _| {});
+        assert_eq!(rep.freed_bytes, 8192, "纯缓存必须立即真实释放");
+        assert_eq!(rep.deleted_count, 1);
+        assert_eq!(rep.vault_stored_count, 1, "只有配置数据进保险箱");
+        assert_eq!(rep.vault_stored_bytes, pref_alloc_bytes, "保险箱按真实磁盘占用记录配置数据大小");
+        assert!(!cache_dir.exists());
+        assert!(!pref_file.exists(), "原位置不应被 defaults delete 重新留下空壳文件");
+        assert_eq!(rep.failed_count, 0, "无失败项：{:?}", rep.failures);
+
+        let bid = rep.vault_batch_id.expect("应有保险箱批次");
+        let r = fxcore::vault::restore_vault_batch(&bid);
+        assert_eq!(r.failed_count, 0, "还原不应因原位置有残留空文件而失败：{:?}", r.failures);
+        assert!(pref_file.exists(), "配置文件已完整还原回原位置");
+        assert!(!cache_dir.exists(), "纯缓存不在保险箱中所以不会复活");
+        let _ = std::fs::remove_file(&pref_file);
+    });
+}
+
+#[test]
+fn integrated_memory_cluster_and_network_diag_panels_work_end_to_end() {
+    with_sandbox_home(|| {
+        // ==================== 1. 内存簇视图与普通确认弹窗 ====================
+        let mut app = FxClearApp::new_with_args(4, None);
+        app.updates_loaded = true;
+        app.proc_auto = false;
+        app.proc_view_tab = 0;
+        app.proc_list_mode = 0;
+        app.procs = vec![
+            fxcore::process_mgr::ProcessInfo {
+                pid: 91001, name: "GhostHelper".into(), path: "/tmp/OldGhost.app/Contents/MacOS/GhostHelper".into(),
+                cpu_percent: 0.5, mem_bytes: 100 * 1024 * 1024, protected: false, protect_reason: "".into(),
+                app_bundle: Some("/tmp/OldGhost.app".into()),
+            },
+            fxcore::process_mgr::ProcessInfo {
+                pid: 91002, name: "GhostMain".into(), path: "/tmp/OldGhost.app/Contents/MacOS/OldGhost".into(),
+                cpu_percent: 1.0, mem_bytes: 80 * 1024 * 1024, protected: false, protect_reason: "".into(),
+                app_bundle: Some("/tmp/OldGhost.app".into()),
+            },
+            fxcore::process_mgr::ProcessInfo {
+                pid: 1, name: "launchd".into(), path: "/sbin/launchd".into(),
+                cpu_percent: 0.1, mem_bytes: 10 * 1024 * 1024, protected: true, protect_reason: "系统核心进程".into(), app_bundle: None,
+            },
+        ];
+        app.proc_footprints = [(91001, (200 * 1024 * 1024, 210 * 1024 * 1024)), (91002, (180 * 1024 * 1024, 190 * 1024 * 1024)), (1, (10 * 1024 * 1024, 10 * 1024 * 1024))].into_iter().collect();
+        app.mem_pressure = Some(fxcore::mem_mgr::MemoryPressureInfo {
+            status_label: "偏紧".into(), headroom_pct: 40, swap_used_bytes: 2 * 1024 * 1024 * 1024,
+            swap_total_bytes: 4 * 1024 * 1024 * 1024, compressed_bytes: 500 * 1024 * 1024, free_bytes: 1024, wired_bytes: 1024,
+            advice: "测试建议文案".into(),
+        });
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 4);
+
+        assert!(h.find_text_or_label("● 内存偏紧", false), "应显示真实内存压力标签");
+        assert!(h.find_text_or_label("Swap", false), "应显示 Swap 用量");
+        assert!(h.find_text_or_label("OldGhost（App 已删除·驻留）", false), "已删除 App 的驻留进程应标为幽灵簇");
+
+        // 点击幽灵簇「退出」→ 弹普通确认框，取消后不改状态不杀进程
+        assert!(h.click_label_exact(&mut app, "退出"), "非保护簇应有整簇「退出」按钮");
+        h.step(&mut app, 2);
+        assert!(app.cluster_confirm.is_some(), "点击整簇退出应产生待确认项");
+        assert!(h.click_label(&mut app, "取消"), "确认弹窗取消按钮可点击");
+        h.step(&mut app, 2);
+        assert!(app.cluster_confirm.is_none());
+        assert!(!app.mem_action_running);
+
+        // 真实起一个 sleep 子进程走完整后台簇退出→核验→账本回执链路
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        app.exec_cluster_pending(crate::state::ClusterPending::Quit { name: "测试子簇".into(), pids: vec![pid], force: true });
+        assert!(app.mem_action_running);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.mem_action_running && Instant::now() < deadline {
+            while let Ok(m) = app.rx.try_recv() { app.handle_msg(m); }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!app.mem_action_running, "簇动作回执必须到达");
+        assert!(child.try_wait().unwrap().is_some(), "子进程必须真实退出（否则核验不会报成功）");
+        assert_eq!(app.history[0].mode, "结束进程");
+        assert_eq!(app.history[0].freed_bytes, 0, "进程操作绝不占用磁盘释放字节统计");
+        assert_eq!(app.toasts.last().map(|t| t.1), Some(0));
+
+        // ==================== 2. 网络诊断面板整合在端口页内（不加新 Tab） ====================
+        app.page = 8;
+        app.port.auto_refresh_paused = true;
+        app.ports_started = true;
+        app.last_port_refresh = Some(Instant::now());
+        let nd_input = fxcore::net_diag::NetDiagInput {
+            has_default_route: true, iface: "en0".into(), gateway: "192.168.1.1".into(),
+            local_ipv4: vec!["192.168.1.50".into()], proxy_enabled: true, proxy_summary: "已开启本机代理".into(),
+            dead_local_proxy: vec!["127.0.0.1:7890".into()], gateway_reachable: true, gateway_loss_pct: 0.0, gateway_rtt_ms: Some(1.0),
+            public_ip_ok: true, dns_ok: true, dns_ms: 10, https_ok: true, https_ms: 100,
+        };
+        app.net_diag = Some(fxcore::net_diag::NetDiagReport {
+            ts: 1, iface: "en0".into(), gateway: "192.168.1.1".into(),
+            diagnosis: fxcore::net_diag::diagnose_network(&nd_input, None, None), wifi_signal: None,
+            router_upnp_responded: false, router_wan_ip: None, public_ip: Some("1.2.3.4".into()),
+            upnp_mapping_count: 0, exposed_local_matches: vec![], need_service_name: "Ethernet".into(),
+            router_profile: Some(fxcore::net_diag::RouterProfile {
+                gateway: "192.168.1.1".into(), mac: Some("5C:C0:A0:11:87:DC".into()), vendor_label: "华为光猫 / 网关".into(),
+                admin_reachable: true, upnp_summary: "UPnP 自动端口映射未开启".into(), dns_note: "DNS 由网关转发".into(),
+                topology_title: "运营商大内网（CGNAT 双层内网）".into(), topology_detail: "第 2 跳 100.82.0.1".into(),
+                topology_advice: "普通上网无碍".into(), is_cgnat_or_doublenat: true,
+            }),
+        });
+        h.step(&mut app, 3);
+        assert!(h.find_text_or_label("网络与路由诊断", false), "端口与网络页内应直接出现整合的网络诊断面板");
+        assert!(h.find_text_or_label("公网", false), "网络卡应显示指标胶囊");
+        assert!(h.click_label(&mut app, "执行网络修复方案"), "代理假死结论应给出可点击的一键修复入口");
+        h.step(&mut app, 2);
+        assert!(app.net_fix_confirm.is_some(), "点击修复应先弹确认框而不是直接改系统网络");
+        let mut clicked_ok = false;
+        for _ in 0..20 {
+            if h.click_label(&mut app, "确认修改网络参数") { clicked_ok = true; break; }
+            h.step(&mut app, 4);
+        }
+        assert!(clicked_ok, "确认弹窗完成入场后按钮必须可点击");
+        // 测试态下只走模拟回执，绝不弹真实 osascript 密码框、绝不改真实网络
+        let d2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < d2 {
+            while let Ok(m) = app.rx.try_recv() { app.handle_msg(m); }
+            if app.history.first().map(|r| r.mode.as_str()) == Some("网络设置") { break; }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(app.history[0].mode, "网络设置", "确认网络修复后应产生网络设置账本记录（测试态仅写内存）");
+        assert!(!app.net_fix_running);
+        assert!(!app.exec_running);
+        println!("INTEGRATED MEMORY CLUSTER & NETWORK DIAG UI TESTS PASSED!");
+    });
+}
+
+#[test]
+#[ignore]
+fn export_integrated_live_preview_screens() {
+    // 显式导出真实数据渲染截图（不修改 HOME、不触发删除/管理员操作）
+    let real_procs = fxcore::process_mgr::list_processes();
+    let pids: Vec<i32> = real_procs.iter().map(|p| p.pid).collect();
+    let fps = fxcore::mem_mgr::sample_footprints(&pids);
+    let mp = fxcore::mem_mgr::sample_memory_pressure();
+    {
+        let mut app = FxClearApp::new_with_args(4, None);
+        app.updates_loaded = true;
+        app.proc_auto = false;
+        app.proc_view_tab = 0;
+        app.proc_list_mode = 0;
+        app.procs = real_procs.clone();
+        app.proc_footprints = fps;
+        app.mem_pressure = Some(mp);
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 5);
+        save_ppm("/tmp/fxc_live_procs.ppm", &h.target.snapshot());
+    }
+    {
+        let real_ports = fxcore::port_mgr::list_ports(true);
+        let mut listeners = Vec::new();
+        for b in &real_ports {
+            for p in &b.processes {
+                listeners.push((b.port, p.name.clone(), p.pid));
+            }
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let rep = fxcore::net_diag::collect_network_report(&cancel, &listeners);
+        let mut app = FxClearApp::new_with_args(8, None);
+        app.updates_loaded = true;
+        app.ports_started = true;
+        app.port.auto_refresh_paused = true;
+        app.port.list = real_ports;
+        app.last_port_refresh = Some(Instant::now());
+        app.net_diag = Some(rep);
+        app.net_diag_loading = false;
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 5);
+        save_ppm("/tmp/fxc_live_net.ppm", &h.target.snapshot());
+    }
+}
+
+#[test]
+#[ignore]
+fn export_light_ports_map_screen() {
+    let real_ports = fxcore::port_mgr::list_ports(true);
+    let mut listeners = Vec::new();
+    for b in &real_ports {
+        for p in &b.processes { listeners.push((b.port, p.name.clone(), p.pid)); }
+    }
+    let rep = fxcore::net_diag::collect_network_report(&std::sync::atomic::AtomicBool::new(false), &listeners);
+    for (mode, out) in [(1u8, "/tmp/fxc_light_map.ppm"), (2u8, "/tmp/fxc_dark_map.ppm")] {
+        let mut app = FxClearApp::new_with_args(8, None);
+        app.config.theme_mode = mode;
+        app.updates_loaded = true;
+        app.ports_started = true;
+        app.port.auto_refresh_paused = true;
+        app.port.list = real_ports.clone();
+        app.last_port_refresh = Some(Instant::now());
+        app.public_ip_info = fxcore::net_info::fetch_public_ip_info().ok();
+        app.net_diag = Some(rep.clone());
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 5);
+        save_ppm(out, &h.target.snapshot());
+    }
+}
+
+#[test]
+#[ignore]
+fn export_compact_layout_screens() {
+    let real_procs = fxcore::process_mgr::list_processes();
+    let pids: Vec<i32> = real_procs.iter().map(|p| p.pid).collect();
+    let fps = fxcore::mem_mgr::sample_footprints(&pids);
+    let mp = fxcore::mem_mgr::sample_memory_pressure();
+    let real_ports = fxcore::port_mgr::list_ports(true);
+    let mut listeners = Vec::new();
+    for b in &real_ports {
+        for p in &b.processes { listeners.push((b.port, p.name.clone(), p.pid)); }
+    }
+    let net_rep = fxcore::net_diag::collect_network_report(&std::sync::atomic::AtomicBool::new(false), &listeners);
+
+    {
+        let mut app = FxClearApp::new_with_args(4, None);
+        app.config.theme_mode = 2;
+        app.updates_loaded = true; app.proc_auto = false; app.proc_view_tab = 0; app.proc_list_mode = 0;
+        app.procs = real_procs; app.proc_footprints = fps; app.mem_pressure = Some(mp);
+        let mut h = HeadlessUi::new(); h.step(&mut app, 5);
+        save_ppm("/tmp/fxc_cmp_proc_dark.ppm", &h.target.snapshot());
+    }
+    {
+        let mut app = FxClearApp::new_with_args(8, None);
+        app.config.theme_mode = 2;
+        app.updates_loaded = true; app.ports_started = true; app.port.auto_refresh_paused = true;
+        app.port.list = real_ports.clone(); app.last_port_refresh = Some(Instant::now());
+        app.net_diag = Some(net_rep.clone());
+        let mut h = HeadlessUi::new(); h.step(&mut app, 5);
+        save_ppm("/tmp/fxc_cmp_port_dark.ppm", &h.target.snapshot());
+    }
+    {
+        let mut app = FxClearApp::new_with_args(8, None);
+        app.config.theme_mode = 1;
+        app.updates_loaded = true; app.ports_started = true; app.port.auto_refresh_paused = true;
+        app.port.list = real_ports; app.last_port_refresh = Some(Instant::now());
+        app.net_diag = Some(net_rep);
+        let mut h = HeadlessUi::new(); h.step(&mut app, 5);
+        save_ppm("/tmp/fxc_cmp_port_light.ppm", &h.target.snapshot());
+    }
+}
+
+#[test]
+fn router_analysis_and_config_panel_workflows_verified() {
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(8, None);
+        app.updates_loaded = true;
+        app.port.auto_refresh_paused = true;
+        app.ports_started = true;
+        app.last_port_refresh = Some(Instant::now());
+
+        // 1. UPnP 开启的路由器：分析结果 + 映射增删 + 重启确认与账本
+        app.router_info = Some(fxcore::router_mgr::RouterInfo {
+            gateway: "192.168.1.1".into(), vendor: "TP-Link".into(), model: "AX3000".into(), device_desc: "TP-Link Router".into(),
+            version_text: Some("1.2.3".into()), wan_status: Some("已连接".into()), wan_uptime_text: Some("3天4小时".into()),
+            wan_ip: Some("100.88.1.5".into()),
+            wifi: vec![fxcore::router_mgr::WifiBandInfo { band: "2.4G".into(), ssid: "HomeWiFi".into(), channel: "6".into(), enabled: true, security: "WPA2".into() }],
+            upnp_available: true, can_portmap_upnp: true, can_reboot_upnp: true,
+            mappings: vec![fxcore::router_mgr::PortMappingItem { ext_port: 18080, protocol: "TCP".into(), internal_ip: "192.168.1.50".into(), internal_port: 8080, description: "NAS".into() }],
+            topology_label: "运营商大内网（CGNAT 双层内网）".into(), topology_advice: "提示".into(),
+            huawei_login_supported: false, probed_ts: 1,
+        });
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 4);
+        assert!(h.find_text_or_label("AX3000", false), "应显示路由器型号");
+        assert!(h.find_text_or_label("HomeWiFi", false), "应显示真实 Wi-Fi SSID");
+        assert!(h.find_text_or_label("3天4小时", false), "应显示路由器 WAN 在线时长");
+
+        // 展开添加映射表单并下发（测试态走安全模拟回执，绝不访问真实路由器）
+        assert!(h.click_label(&mut app, "添加端口映射"), "应有添加端口映射按钮");
+        h.step(&mut app, 2);
+        app.router_map_ext = "18081".into();
+        app.router_map_int = "8081".into();
+        assert!(h.click_label(&mut app, "下发映射"), "下发映射按钮可点");
+        let d0 = Instant::now() + Duration::from_secs(3);
+        while app.history.first().map(|r| r.mode.as_str()) != Some("路由器配置") && Instant::now() < d0 {
+            h.step(&mut app, 2);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(app.history.first().map(|r| r.mode.as_str()), Some("路由器配置"), "配置动作应写入路由器配置账本");
+        assert_eq!(app.history[0].freed_bytes, 0, "路由器配置绝不计入磁盘释放字节");
+
+        // 点击删映射 → 弹确认框 → 点取消 → 不改配置
+        assert!(h.click_label(&mut app, "删映射 :18080"), "应可点删映射按钮");
+        h.step(&mut app, 2);
+        assert!(app.router_confirm.is_some(), "删除映射需二次确认");
+        assert!(h.click_label(&mut app, "取消"), "取消确认框");
+        h.step(&mut app, 2);
+        assert!(app.router_confirm.is_none());
+
+        // 重启路由器 → 确认框出现 → 确认执行（测试态模拟回执）
+        assert!(h.click_label(&mut app, "重启路由器"), "重启按钮可点");
+        h.step(&mut app, 8);
+        let mut clicked_cfg = false;
+        for _ in 0..20 {
+            if h.click_label(&mut app, "确认下发配置") { clicked_cfg = true; break; }
+            h.step(&mut app, 4);
+        }
+        assert!(clicked_cfg, "确认下发配置按钮可点");
+        h.step(&mut app, 4);
+
+        // 2. 华为光猫（UPnP 关闭）模式：型号识别 + 登录会话回执 + 密码即清 + 失败不假登录
+        app.history.clear();
+        app.router_info = Some(fxcore::router_mgr::RouterInfo {
+            gateway: "192.168.1.1".into(), vendor: "华为（Huawei）".into(), model: "HS8546V5".into(), device_desc: "HGU 光猫网关".into(),
+            version_text: Some("Web 1.1.1.1".into()), wan_status: None, wan_uptime_text: None, wan_ip: None, wifi: vec![],
+            upnp_available: false, can_portmap_upnp: false, can_reboot_upnp: false, mappings: vec![],
+            topology_label: "运营商大内网（CGNAT 双层内网）".into(), topology_advice: "".into(),
+            huawei_login_supported: true, probed_ts: 1,
+        });
+        app.router_session = None;
+        app.router_session_info = None;
+        app.router_show_login = false;
+        h.step(&mut app, 4);
+        assert!(h.find_text_or_label("HS8546V5", false), "华为光猫应显示精确型号 HS8546V5");
+
+        // 展开登录表单 → 密码框填入内容后模拟失败回执：绝不建立会话，且密码字段被清空
+        assert!(h.click_label(&mut app, "登录路由器"), "应显示登录路由器按钮");
+        h.step(&mut app, 2);
+        app.router_pass = "wrong-pass".into();
+        app.handle_msg(crate::worker::WorkerMsg::RouterSessionDone { ok: false, msg: "账号或密码不正确".into(), session: None, info: None });
+        assert!(app.router_session.is_none(), "登录失败绝不能建立会话");
+        assert!(app.router_pass.is_empty(), "失败后密码框必须清空");
+
+        // 模拟成功回执：建立内存会话并显示真实 WAN/固件参数与重启光猫配置按钮
+        let fake_sess = fxcore::router_mgr::HuaweiSession { gateway: "192.168.1.1".into(), cookie_pairs: vec![], language: "chinese".into() };
+        let mut sess_info = app.router_info.clone().unwrap();
+        sess_info.wan_ip = Some("100.82.9.9".into());
+        sess_info.wan_status = Some("已连接".into());
+        sess_info.wan_uptime_text = Some("10小时".into());
+        app.handle_msg(crate::worker::WorkerMsg::RouterSessionDone { ok: true, msg: "已登录".into(), session: Some(fake_sess), info: Some(sess_info) });
+        assert!(app.router_session.is_some(), "成功回执应建立会话");
+        h.step(&mut app, 4);
+        assert!(h.find_text_or_label("100.82.9.9", false), "登录后应显示真实 WAN IP");
+        assert!(h.click_label(&mut app, "重启光猫"), "登录后应出现重启光猫配置按钮");
+        h.step(&mut app, 4);
+        assert!(app.router_confirm.is_some(), "重启光猫必须二次确认");
+
+        // 清除会话：内存凭据全部清空
+        app.clear_router_session();
+        assert!(app.router_session.is_none() && app.router_pass.is_empty());
+        println!("ROUTER ANALYSIS & CONFIG UI WORKFLOW TESTS PASSED!");
+    });
+}
+
+#[test]
+#[ignore]
+fn export_router_live_panel_screens() {
+    let rt = fxcore::fsutil::run_process("/sbin/route", &["-n", "get", "default"], 3);
+    let gw = fxcore::net_diag::parse_default_route(&rt.stdout).map(|r| r.gateway).unwrap_or_else(|| "192.168.1.1".into());
+    let rinfo = fxcore::router_mgr::probe_router_info(&gw, "");
+    let real_ports = fxcore::port_mgr::list_ports(true);
+    let mut listeners = Vec::new();
+    for b in &real_ports {
+        for p in &b.processes { listeners.push((b.port, p.name.clone(), p.pid)); }
+    }
+    let net_rep = fxcore::net_diag::collect_network_report(&std::sync::atomic::AtomicBool::new(false), &listeners);
+    for (open_login, out) in [(false, "/tmp/fxc_r_live_default.ppm"), (true, "/tmp/fxc_r_live_login.ppm")] {
+        let mut app = FxClearApp::new_with_args(8, None);
+        app.updates_loaded = true;
+        app.ports_started = true;
+        app.port.auto_refresh_paused = true;
+        app.port.list = real_ports.clone();
+        app.last_port_refresh = Some(Instant::now());
+        app.net_diag = Some(net_rep.clone());
+        app.router_info = Some(rinfo.clone());
+        app.router_auto_started = true; // 防止视图重复触发
+        app.router_show_login = open_login;
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 5);
+        save_ppm(out, &h.target.snapshot());
+    }
+}
+
+#[test]
+fn settings_cross_version_upgrade_button_enabled_with_full_zip_plan() {
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(7, None);
+        app.updates_loaded = true;
+        // 模拟线上 v0.8.2 但只有 0.8.0->0.8.2 增量包：当前运行 0.8.1 跨版本无匹配增量，但有完整包 zip
+        app.update_info = Some(fxcore::self_update::RemoteRelease {
+            tag_name: "v0.8.2".into(), name: "跨版本测试".into(), body: "跨版本直升测试".into(),
+            published_at: "2026-12-31T00:00:00Z".into(), html_url: "".into(),
+            assets: vec![
+                fxcore::self_update::RemoteAsset { name: "chengjing-0.8.0-to-0.8.2.cxdelta".into(), browser_download_url: "u1".into(), size: 3_010_133, digest: String::new() },
+                fxcore::self_update::RemoteAsset { name: "chengjing-macos-arm64-v0.8.2.zip".into(), browser_download_url: "u2".into(), size: 14_495_073, digest: String::new() },
+            ],
+        });
+        let mut h = HeadlessUi::new();
+        h.ctx.input.pointer = Some((700.0, 500.0));
+        let mut found_visible = false;
+        for _ in 0..60 {
+            h.ctx.input.scroll = -36.0;
+            h.step(&mut app, 1);
+            h.ctx.input.scroll = 0.0;
+            if h.find_text_or_label("跨版本直升官方完整包", false) || h.find_text_or_label("下载完整包并升级到", false) {
+                found_visible = true;
+                break;
+            }
+        }
+        assert!(found_visible, "跨版本设置页必须展示「跨版本直升官方完整包」可用升级按钮（不再禁用或提示等发布者）");
+        assert!(!h.find_text_or_label("暂未提供 .cxdelta 增量包", false), "不得再出现阻止跨版本升级的提示文案");
+    });
+}
+
+#[test]
+#[ignore]
+fn export_cross_version_upgrade_screen() {
+    let mut app = FxClearApp::new_with_args(7, None);
+    app.updates_loaded = true;
+    app.update_info = Some(fxcore::self_update::RemoteRelease {
+        tag_name: "v0.8.2".into(), name: "跨版本更新示例".into(), body: "支持跨版本直升最新版".into(),
+        published_at: "2026-12-31T00:00:00Z".into(), html_url: "".into(),
+        assets: vec![
+            fxcore::self_update::RemoteAsset { name: "chengjing-0.8.0-to-0.8.2.cxdelta".into(), browser_download_url: "u1".into(), size: 3_010_133, digest: String::new() },
+            fxcore::self_update::RemoteAsset { name: "chengjing-macos-arm64-v0.8.2.zip".into(), browser_download_url: "u2".into(), size: 14_495_073, digest: String::new() },
+        ],
+    });
+    let mut h = HeadlessUi::new();
+    h.ctx.input.pointer = Some((700.0, 500.0));
+    for _ in 0..60 {
+        h.ctx.input.scroll = -40.0;
+        h.step(&mut app, 1);
+        h.ctx.input.scroll = 0.0;
+        let tree = h.ctx.accessibility();
+        let hit = tree.nodes.iter().any(|(_, n)| {
+            n.label().map(|l| l.contains("下载完整包并升级到")).unwrap_or(false)
+                && n.bounds().map(|b| b.y1 > 80.0 && b.y0 < 860.0).unwrap_or(false)
+        });
+        if hit { break; }
+    }
+    h.step(&mut app, 3);
+    save_ppm("/tmp/fxc_cross_ver_upd.ppm", &h.target.snapshot());
+}
+
+#[test]
+fn router_tune_audit_row_and_actions_workflow_test() {
+    with_sandbox_home(|| {
+        use fxcore::router_tune::{TuneAction, TuneStatus};
+        let mut app = FxClearApp::new_with_args(8, None);
+        app.updates_loaded = true;
+        app.port.auto_refresh_paused = true;
+        app.ports_started = true;
+        app.last_port_refresh = Some(Instant::now());
+        app.router_auto_started = true;
+        app.router_tune_auto_started = true;
+
+        app.router_info = Some(fxcore::router_mgr::RouterInfo {
+            gateway: "192.168.1.1".into(), vendor: "华为（Huawei）".into(), model: "HS8546V5".into(), device_desc: "HGU".into(),
+            version_text: Some("Web 1.1.1.1".into()), wan_status: None, wan_uptime_text: None, wan_ip: None, wifi: vec![],
+            upnp_available: false, can_portmap_upnp: false, can_reboot_upnp: false, mappings: vec![],
+            topology_label: "运营商大内网（CGNAT 双层内网）".into(), topology_advice: "".into(),
+            huawei_login_supported: true, probed_ts: 1,
+        });
+        app.router_tune = Some(fxcore::router_tune::TuneReport {
+            ts: 1, iface: "en0".into(), service_name: "Ethernet".into(), path_mtu: 1492, current_mtu: 1500,
+            channel_advice: fxcore::router_tune::recommend_wifi_channels(&[
+                fxcore::router_tune::NeighborAp { channel: 6, rssi_dbm: -50 },
+                fxcore::router_tune::NeighborAp { channel: 1, rssi_dbm: -85 },
+            ]),
+            neighbor_count: 2,
+            items: vec![
+                fxcore::router_tune::TuneCheckItem { key: "nic_speed".into(), title: "链路速率".into(), current_short: "100M".into(), optimal_short: "千兆".into(), status: TuneStatus::Warn, detail: "掉到百兆".into(), action: Some(TuneAction::RenegotiateNic), action_label: "重协商".into() },
+                fxcore::router_tune::TuneCheckItem { key: "mtu_align".into(), title: "MTU 对齐".into(), current_short: "1500".into(), optimal_short: "1492".into(), status: TuneStatus::Suggest, detail: "MTU 未对齐".into(), action: Some(TuneAction::ApplyOptimalMtu), action_label: "设为 1492".into() },
+                fxcore::router_tune::TuneCheckItem { key: "wifi_channel".into(), title: "Wi-Fi 信道".into(), current_short: "2.4G→1 · 5G→36".into(), optimal_short: "邻频 2 个".into(), status: TuneStatus::Suggest, detail: "推荐信道".into(), action: Some(TuneAction::CopyWifiChannel), action_label: "复制信道".into() },
+            ],
+        });
+
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 4);
+        assert!(h.find_text_or_label("链路速率", false), "体检行应显示链路速率胶囊");
+        assert!(h.find_text_or_label("重协商", false), "百兆瓶颈应显示重协商按钮");
+        assert!(h.find_text_or_label("设为 1492", false), "MTU 偏离应显示设为 1492 按钮");
+        assert!(h.find_text_or_label("复制信道", false), "信道项应显示复制信道按钮");
+
+        assert!(h.click_label(&mut app, "重协商"), "重协商按钮可点击");
+        h.step(&mut app, 3);
+        assert!(app.tune_confirm.is_some(), "重协商需要二次确认");
+        let mut confirmed = false;
+        for _ in 0..20 {
+            if h.click_label(&mut app, "执行调优") { confirmed = true; break; }
+            h.step(&mut app, 3);
+        }
+        assert!(confirmed, "执行调优按钮可点");
+        h.step(&mut app, 3);
+        let d0 = Instant::now() + Duration::from_secs(3);
+        while app.history.first().map(|r| r.mode.as_str()) != Some("路由器配置") && Instant::now() < d0 {
+            h.step(&mut app, 2);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(app.history.first().map(|r| r.mode.as_str()), Some("路由器配置"), "调优动作需写统一账本");
+
+        let tune_clone = app.router_tune.clone();
+        app.handle_msg(crate::worker::WorkerMsg::RouterTuneActionDone {
+            ok: true, msg: "MTU 已设 1492".into(), tune: tune_clone.clone(),
+            mtu_original: Some(("Ethernet".into(), 1500)),
+        });
+        h.step(&mut app, 3);
+        assert!(app.mtu_original.is_some() && h.find_text_or_label("还原 MTU", false), "成功设 MTU 后必须给出还原入口");
+        app.handle_msg(crate::worker::WorkerMsg::RouterTuneActionDone {
+            ok: false, msg: "模拟失败".into(), tune: tune_clone, mtu_original: None,
+        });
+        assert!(app.mtu_original.is_some(), "后续无关失败不应误清已有可还原快照");
+        assert!(app.history.iter().all(|r| r.mode != "路由器配置" || r.freed_bytes == 0));
+
+        app.tune_confirm = Some(TuneAction::RenegotiateNic);
+        h.step(&mut app, 2);
+        assert!(h.click_label(&mut app, "取消"));
+        h.step(&mut app, 2);
+        assert!(app.tune_confirm.is_none());
+    });
+}
+
+#[test]
+#[ignore]
+fn export_router_tune_live_screen() {
+    let rt = fxcore::fsutil::run_process("/sbin/route", &["-n", "get", "default"], 3);
+    let route_info = fxcore::net_diag::parse_default_route(&rt.stdout).unwrap();
+    let gw = route_info.gateway.clone();
+    let rinfo = fxcore::router_mgr::probe_router_info(&gw, "");
+    let tr = fxcore::router_tune::audit_link_and_router_config(&route_info.iface);
+    let real_ports = fxcore::port_mgr::list_ports(true);
+    let mut listeners = Vec::new();
+    for b in &real_ports { for p in &b.processes { listeners.push((b.port, p.name.clone(), p.pid)); } }
+    let net_rep = fxcore::net_diag::collect_network_report(&std::sync::atomic::AtomicBool::new(false), &listeners);
+    let mut app = FxClearApp::new_with_args(8, None);
+    app.updates_loaded = true; app.ports_started = true; app.port.auto_refresh_paused = true;
+    app.port.list = real_ports; app.last_port_refresh = Some(Instant::now());
+    app.net_diag = Some(net_rep); app.router_info = Some(rinfo); app.router_tune = Some(tr);
+    app.router_auto_started = true; app.router_tune_auto_started = true;
+    let mut h = HeadlessUi::new();
+    h.step(&mut app, 5);
+    save_ppm("/tmp/fxc_tune_live.ppm", &h.target.snapshot());
+}
+
+#[test]
+fn orphan_permission_guidance_row_shows_and_buttons_work() {
+    with_sandbox_home(|| {
+        let mut app = FxClearApp::new_with_args(5, None);
+        app.updates_loaded = true;
+        app.orphan_view.started = true;
+        app.orphan_view.scanning = false;
+        app.orphan_view.items = vec![fxcore::models::OrphanItem {
+            id: "test-orphan-c1".into(), path: "/Users/tester/Library/Containers/com.example.dead".into(),
+            name: "示例沙盒残留".into(), kind_label: "卸载残留".into(), size_bytes: 1024 * 1024, verdict: 1,
+            needs_admin: false, confidence: 0.8, reason: "".into(), plain_source: "示例".into(),
+            plain_what: "沙盒残留".into(), inferred_identifier: "".into(), size_known: true, last_modified_ts: 0,
+            action: fxcore::models::RemovalAction::Path("/Users/tester/Library/Containers/com.example.dead".into()),
+        }];
+        app.orphan_view.perm_blocked_count = 2;
+        let mut h = HeadlessUi::new();
+        h.step(&mut app, 4);
+        assert!(h.find_text_or_label("开启磁盘权限", false), "权限受限时卸载残留页必须出现「开启磁盘权限」闭环按钮");
+        assert!(h.find_text_or_label("重置旧授权", false), "权限受限时必须出现「重置旧授权」按钮");
+        // 先把底部权限引导行滚入视口（bay_container 为 scroll 容器）
+        for _ in 0..30 {
+            let in_view = h.ctx.accessibility().nodes.iter().any(|(_, n)| {
+                n.label().map(|l| l.contains("开启磁盘权限")).unwrap_or(false) && n.bounds().map(|b| b.y0 > 60.0 && b.y1 < 900.0).unwrap_or(false)
+            });
+            if in_view { break; }
+            h.ctx.input.pointer = Some((700.0, 500.0));
+            h.ctx.input.scroll = -45.0;
+            h.step(&mut app, 1);
+            h.ctx.input.scroll = 0.0;
+        }
+        assert!(h.click_label(&mut app, "开启磁盘权限"), "「开启磁盘权限」按钮可点击");
+        h.step(&mut app, 2);
+        assert_eq!(app.last_fda_guide_action, Some(false), "点击开启磁盘权限应触发引导逻辑");
+        assert!(h.click_label(&mut app, "重置旧授权"), "「重置旧授权」按钮可点击");
+        h.step(&mut app, 2);
+        assert_eq!(app.last_fda_guide_action, Some(true), "点击重置旧授权应触发重置逻辑");
+
+        // 正常无权限受限时不显示该行（不占日常界面空间）
+        app.orphan_view.perm_blocked_count = 0;
+        app.toasts.clear();
+        h.step(&mut app, 3);
+        assert!(!h.find_text_or_label("重置旧授权", false), "平时无权限受限不应常驻多余按钮");
+    });
+}
+
+#[test]
+#[ignore]
+fn export_orphan_permission_guide_screen() {
+    let mut app = FxClearApp::new_with_args(5, None);
+    app.updates_loaded = true;
+    app.orphan_view.started = true;
+    app.orphan_view.scanning = false;
+    app.orphan_view.items = vec![
+        fxcore::models::OrphanItem {
+            id: "o1".into(), path: "/Users/fitz.yyf/Library/Containers/com.example.unused".into(),
+            name: "ExampleStudio".into(), kind_label: "沙盒容器".into(), size_bytes: 48 * 1024 * 1024, verdict: 0,
+            needs_admin: false, confidence: 0.95, reason: "".into(), plain_source: "ExampleStudio".into(),
+            plain_what: "已卸载软件遗留容器".into(), inferred_identifier: "".into(), size_known: true, last_modified_ts: 1700000000,
+            action: fxcore::models::RemovalAction::Path("/Users/fitz.yyf/Library/Containers/com.example.unused".into()),
+        },
+        fxcore::models::OrphanItem {
+            id: "o2".into(), path: "/Users/fitz.yyf/Library/Application Support/OldHelper".into(),
+            name: "OldHelper".into(), kind_label: "配置目录".into(), size_bytes: 12 * 1024 * 1024, verdict: 0,
+            needs_admin: false, confidence: 0.95, reason: "".into(), plain_source: "OldHelper".into(),
+            plain_what: "已卸载软件残留配置".into(), inferred_identifier: "".into(), size_known: true, last_modified_ts: 1700000000,
+            action: fxcore::models::RemovalAction::Path("/Users/fitz.yyf/Library/Application Support/OldHelper".into()),
+        },
+    ];
+    app.orphan_view.checked.insert("o1".into());
+    app.orphan_view.family_open.insert("ExampleStudio".into());
+    app.orphan_view.family_open.insert("OldHelper".into());
+    app.orphan_view.perm_blocked_count = 1;
+    let mut h = HeadlessUi::new();
+    h.step(&mut app, 5);
+    save_ppm("/tmp/fxc_orphan_perm.ppm", &h.target.snapshot());
 }

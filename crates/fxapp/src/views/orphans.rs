@@ -198,6 +198,18 @@ pub fn render_orphans_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             app.orphan_view.items.iter().filter(|i| app.orphan_view.checked.contains(&i.id)).cloned().collect()
         };
         let est: u64 = selected.iter().map(|i| i.size_bytes).sum();
+        if app.orphan_view.perm_blocked_count > 0 {
+            ui.row().w_fill().px(12).py(4).gap(8).items_center().children(|ui| {
+                let wc = crate::theme::status_text_on_panels(ui.theme().warning, ui.theme());
+                ui.text(format!("{} 项容器受隐私保护需「完全磁盘访问」", app.orphan_view.perm_blocked_count)).text_size(12).font_medium().text_color(wc).w_fill().tooltip("开启一次权限后即可清理沙盒容器残留；升级重签后权限已改为持久 identifier 规则不再失效");
+                if ui.button("开启磁盘权限").small().outline().clicked() {
+                    app.open_fda_permission_guide(false);
+                }
+                if ui.button("重置旧授权").small().ghost().tooltip("清除旧签名留下的失效授权条目并打开权限设置，其他软件权限不受影响").clicked() {
+                    app.open_fda_permission_guide(true);
+                }
+            });
+        }
         foundation_beam(ui, |ui| {
             ui.text(format!("已选 {} 项 · {}", selected.len(), format_bytes(est))).text_size(14).font_medium().w_fill();
             ui.tabs(&mut app.orphan_view.mode_idx, &[(0usize, "保险箱暂存"), (1, "废纸篓"), (2, "彻底删除")]);

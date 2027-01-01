@@ -779,3 +779,158 @@ mod app_usage_quad_tests {
         assert_eq!(classify_app_quadrant(small, f_never), 3, "80MB 从没打开 → 左下冷宫小件");
     }
 }
+
+// ==================== 权限与签名根因修复辅助 ====================
+
+/// 解锁文件/目录树的不可变标志（uchg/noschg）并补充用户写权限。
+/// 用于处理 Operation not permitted (EPERM=1)：chflags uchg 与 TCC 拦截都返回同一 EPERM，先解锁再重试成本极低。
+pub fn clear_immutable_and_writable(path: &str) {
+    let _ = run_process("/usr/bin/chflags", &["-R", "nouchg,noschg", path], 20);
+    chmod_u_plus_rw(path);
+    let _ = run_process("/bin/chmod", &["u+w", path], 10);
+}
+
+/// 是否位于 macOS TCC 隐私保护的沙盒容器子项路径（Containers/Group Containers/Application Scripts）。
+/// root 权限密码无法绕过 TCC（内核沙箱层检查），只有 App 自身拥有生效的「完全磁盘访问权限」才可移动/删除。
+pub fn is_tcc_protected_container_path(path: &str) -> bool {
+    is_tcc_protected_container_path_in_home(path, &real_login_home())
+}
+
+/// 获取系统用户数据库中登记的真实登录家目录（不受环境变量 HOME / TMPDIR 沙盒重定向影响，与 macOS TCC 判定基准一致）。
+pub fn real_login_home() -> PathBuf {
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() && !(*pw).pw_dir.is_null() {
+            let s = std::ffi::CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned();
+            if !s.is_empty() { return PathBuf::from(s); }
+        }
+    }
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/Users/Shared"))
+}
+
+/// 纯函数：判断路径是否精确位于指定真实家目录的 TCC 保护容器目录内（嵌套测试沙盒目录不会误判）。
+pub fn is_tcc_protected_container_path_in_home(path: &str, real_home: &Path) -> bool {
+    let p = crate::safety::lexical_standardize(path);
+    let home = crate::safety::lexical_standardize(&real_home.to_string_lossy());
+    let home_s = home.to_string_lossy().into_owned();
+    if home_s.is_empty() { return false; }
+    let p_s = p.to_string_lossy();
+    for sub in ["Library/Containers", "Library/Group Containers", "Library/Application Scripts"] {
+        let base = format!("{}/{}", home_s, sub);
+        let prefix_with_slash = format!("{base}/");
+        if p_s.starts_with(&prefix_with_slash) {
+            let rest = &p_s[prefix_with_slash.len()..];
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 统一的人话权限失败指引（不再甩英文 Operation not permitted，也不诱导用户换模式撞墙）。
+pub fn permission_failure_guidance(path: &str, label: &str, fda_ok: bool, action_verb: &str) -> String {
+    if is_tcc_protected_container_path(path) {
+        if !fda_ok {
+            return format!(
+                "「{label}」在 macOS 隐私保护的沙盒容器里，普通权限和管理员密码都会被系统拦截。需要给澄净开启「完全磁盘访问权限」（开启后点下方按钮直达设置；若列表里已有勾选却不生效，请先点「重置旧授权」再重新添加）。原文件未动。"
+            );
+        }
+        return format!(
+            "「{label}」{action_verb}未完成：受 macOS 沙盒容器保护限制，系统拒绝了操作。原文件未动，可尝试在「完全磁盘访问」中重新勾选澄净后再试。"
+        );
+    }
+    format!("「{label}」{action_verb}因系统权限限制未完成，原文件已保留未丢失（可稍后重试）")
+}
+
+/// 稳定的自签名（ad-hoc）App 包重签：指定不带 CDHash 的 designated requirement（identifier "<bundle_id>"）。
+/// 解决 ad-hoc 默认按 CDHash 绑定 TCC 授权，导致每次重打包/升级后「完全磁盘访问」假生效、老说没权限的问题。
+pub fn adhoc_sign_app_bundle_stable(app_root: &Path) -> Result<(), String> {
+    if !app_root.join("Contents").is_dir() {
+        return Err(format!("不是有效的 .app 包目录：{}", app_root.display()));
+    }
+    let plist = app_root.join("Contents/Info.plist").to_string_lossy().into_owned();
+    let raw_bid = run_process("/usr/bin/plutil", &["-extract", "CFBundleIdentifier", "raw", &plist], 5).stdout;
+    let raw_exe = run_process("/usr/bin/plutil", &["-extract", "CFBundleExecutable", "raw", &plist], 5).stdout;
+    let bid: String = raw_bid.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).collect();
+    // 极简/不规范包若未声明完整 BundleIdentifier 与 Executable，回退普通 ad-hoc（避免 --deep 主程序被当嵌套代码签名不一致）
+    if bid.is_empty() || raw_exe.trim().is_empty() {
+        let target = app_root.to_string_lossy().into_owned();
+        let cs = run_process("/usr/bin/codesign", &["--force", "--deep", "--sign", "-", &target], 60);
+        if !cs.ok() { return Err(format!("应用签名失败：{}", cs.stderr.trim())); }
+        return Ok(());
+    }
+    let req = format!("=designated => identifier \"{bid}\"");
+    let target = app_root.to_string_lossy().into_owned();
+    let cs = run_process("/usr/bin/codesign", &["--force", "--deep", "--sign", "-", "--requirements", &req, &target], 60);
+    if !cs.ok() {
+        return Err(format!("应用稳定签名失败：{}", cs.stderr.trim().chars().take(160).collect::<String>()));
+    }
+    let verify = run_process("/usr/bin/codesign", &["--verify", "--deep", "--strict", &target], 30);
+    if !verify.ok() {
+        return Err(format!("签名后严格验证未通过：{}", verify.stderr.trim().chars().take(160).collect::<String>()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod permission_root_cause_tests {
+    use super::*;
+
+    #[test]
+    fn tcc_container_classifier_and_guidance_copy() {
+        let rh = Path::new("/Users/tester");
+        assert!(is_tcc_protected_container_path_in_home("/Users/tester/Library/Containers/com.foo.bar", rh));
+        assert!(is_tcc_protected_container_path_in_home("/Users/tester/Library/Group Containers/TEAM.group.id", rh));
+        assert!(is_tcc_protected_container_path_in_home("/Users/tester/Library/Application Scripts/com.foo", rh));
+        assert!(!is_tcc_protected_container_path_in_home("/Users/tester/Library/Containers", rh));
+        assert!(!is_tcc_protected_container_path_in_home("/Library/LaunchDaemons/com.foo.plist", rh));
+        assert!(!is_tcc_protected_container_path_in_home("/Users/tester/Library/Application Support/App", rh));
+        assert!(!is_tcc_protected_container_path_in_home("/Users/tester/.config/alma/scratch/sand/Library/Containers/com.foo", rh));
+
+        let tcc_p = format!("{}/Library/Containers/com.foo", real_login_home().to_string_lossy());
+        let no_fda = permission_failure_guidance(&tcc_p, "Foo", false, "清理");
+        assert!(no_fda.contains("完全磁盘访问权限"), "无 FDA 指引必须点明完全磁盘访问权限: {no_fda}");
+        assert!(!no_fda.contains("改用"), "不得再引导用户换模式撞墙");
+        let normal = permission_failure_guidance("/Library/LaunchDaemons/x.plist", "后台", false, "清理");
+        assert!(!normal.contains("Operation not permitted"), "不得向用户展示英文内核错误码");
+    }
+
+    #[test]
+    fn stable_adhoc_dr_survives_resign_with_changed_cdhash() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("fxc_dr_test_{}_{}", std::process::id(), nanos));
+        let app = root.join("澄净.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(app.join("Contents/Info.plist"), "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.fxclear.app</string><key>CFBundleExecutable</key><string>fxClear</string></dict></plist>").unwrap();
+        let bin = app.join("Contents/MacOS/fxClear");
+        fs::write(&bin, "#!/bin/sh\nexit 0\nv1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            fs::set_permissions(&bin, p).unwrap();
+        }
+
+        adhoc_sign_app_bundle_stable(&app).unwrap();
+        let dr1 = run_process("/usr/bin/codesign", &["-d", "-r-", &app.to_string_lossy()], 10).stderr + &run_process("/usr/bin/codesign", &["-d", "-r-", &app.to_string_lossy()], 10).stdout;
+        let h1 = run_process("/usr/bin/codesign", &["-dvvv", &app.to_string_lossy()], 10).stderr;
+
+        // 修改内容模拟升级，重签后 CDHash 改变但 DR 保持稳定 identifier
+        fs::write(&bin, "#!/bin/sh\nexit 0\nv2_changed\n").unwrap();
+        adhoc_sign_app_bundle_stable(&app).unwrap();
+        let dr_out2 = run_process("/usr/bin/codesign", &["-d", "-r-", &app.to_string_lossy()], 10);
+        let dr2 = dr_out2.stderr + &dr_out2.stdout;
+        let h2 = run_process("/usr/bin/codesign", &["-dvvv", &app.to_string_lossy()], 10).stderr;
+
+        assert!(dr1.contains("designated => identifier \"com.fxclear.app\""), "DR 必须为稳定 identifier: {dr1}");
+        assert!(dr2.contains("designated => identifier \"com.fxclear.app\""), "重签后 DR 必须保持稳定 identifier: {dr2}");
+        assert!(!dr2.contains("cdhash"), "DR 绝不能绑定易变 cdhash: {dr2}");
+        assert_ne!(h1, h2, "两次签名 CDHash 应确实不同，证明真的改变了二进制");
+
+        let req_check = run_process("/usr/bin/codesign", &["-v", "-R=identifier \"com.fxclear.app\"", &app.to_string_lossy()], 10);
+        assert!(req_check.ok(), "纯 identifier 权限规则校验必须通过（TCC 按此匹配）: {}", req_check.stderr);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

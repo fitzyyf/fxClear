@@ -439,14 +439,14 @@ fn draw_recent_strip(app: &mut FxClearApp, ui: &mut Ui<'_>) {
             ui.text("第一次清理建议用「保险箱」模式——删错了随时一键放回原处，零负担。").text_size(13).line_height(20).text_color(muted);
         } else {
             for h in app.history.iter().take(3) {
-                let freed = h.freed_bytes + h.vault_stored_bytes + h.trashed_bytes;
+                let freed_label = fxcore::history::history_row_size_label(h);
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     let dot_c = ui.theme().accent;
                     ui.canvas(6, 6).paint(move |p| {
                         p.rounded(Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_c);
                     });
                     ui.text(&h.title).text_size(13).w_fill().truncate();
-                    ui.text(format_bytes(freed)).mono().text_size(12).text_color(muted);
+                    ui.text(freed_label).mono().text_size(12).text_color(muted);
                 });
             }
         }

@@ -11,6 +11,8 @@ pub mod history;
 pub mod launch_sys;
 pub mod orphans;
 pub mod ports;
+pub mod net_diag;
+pub mod router_panel;
 pub mod world_map;
 pub mod processes;
 pub mod settings;

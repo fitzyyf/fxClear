@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use cpui::{Color, Font, Rect, Sizing, Ui};
 use fxcore::network_flow::format_throughput;
-use fxcore::port_mgr::{PortBinding, PeerScope};
+use fxcore::port_mgr::PortBinding;
 
 use crate::state::FxClearApp;
 
@@ -74,6 +74,9 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 }
             });
         });
+
+        crate::views::net_diag::draw_network_diag_panel(app, ui);
+        crate::views::router_panel::draw_router_panel(app, ui);
 
         // ===== 全球地图作为主背景，端口节点、代理跳转与出口 IP 悬浮层直接显示在地图上 =====
         if !app.port.star_collapsed {
@@ -150,8 +153,6 @@ pub fn render_ports_page(app: &mut FxClearApp, ui: &mut Ui<'_>) {
         {
             app.exec_signal_process(pid, true);
             app.port.pending_kill = None;
-            app.toasts.push((format!("已向 PID {} 发送强制结束信号", pid), 1));
-            app.start_port_refresh(true, true);
         }
         if ui.dialog_dismissed("fxclear_port_kill_confirm") {
             app.port.pending_kill = None;
@@ -237,6 +238,11 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
     let mut copy_toast: Option<String> = None;
     let mut do_refresh_ip = false;
     let map_h = 296.0f32;
+    let is_light_theme = !ui.theme().is_dark();
+    let hud_bg_outer = ui.theme().surface.alpha(0.95);
+    let dot_mint = if is_light_theme { Color::hex(0x12805C) } else { Color::hex(0x6EE7B7) };
+    let dot_amber = if is_light_theme { Color::hex(0xB7791F) } else { Color::hex(0xE8D4B0) };
+    let dot_red = if is_light_theme { Color::hex(0xDC2626) } else { Color::hex(0xFCA5A5) };
 
     // 统一的胶囊轨道计算参数（绘制与鼠标命中完全共用同一套公式）
 
@@ -256,25 +262,30 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
             let map_resp = ui.canvas(Sizing::FILL, map_h).track_pointer().paint(move |p| {
                 let (w, h) = p.size();
+                let fallback_bg = if is_light_theme { Color::hex(0xE9F0F6) } else { Color::hex(0x1D1920) };
                 if w < 200.0 || h < 120.0 {
-                    p.rounded(Rect::new(0.0, 0.0, w.max(1.0), h.max(1.0)), 6.0, Color::hex(0x1D1920));
+                    p.rounded(Rect::new(0.0, 0.0, w.max(1.0), h.max(1.0)), 6.0, fallback_bg);
                     return;
                 }
-                // 暖夜渐变背景：暮蓝到暖梅棕
+                // 主题自适应底色：深色为暖夜渐变，浅色为清透浅海蓝渐变
+                let (bg0, bg1) = if is_light_theme {
+                    (Color::hex(0xEAF1F7), Color::hex(0xDCE7F1))
+                } else {
+                    (Color::hex(0x171D2B), Color::hex(0x26202C))
+                };
                 p.fill_gradient(
                     Rect::new(0.0, 0.0, w, h),
                     6.0,
                     cpui::GradientShape::Linear(150.0),
-                    &[
-                        cpui::ColorStop::new(Color::hex(0x171D2B), 0.0),
-                        cpui::ColorStop::new(Color::hex(0x26202C), 1.0),
-                    ],
+                    &[cpui::ColorStop::new(bg0, 0.0), cpui::ColorStop::new(bg1, 1.0)],
                 );
 
-                // ===== 背景层：全球地图铺满整张画布（暖沙海岸、柔和网格） =====
-                let land_fill = Color::hex(0x2A3045);
-                let coast_col = Color::hex(0xEBC99A).alpha(0.30);
-                let grid_col = Color::hex(0x3D3A52).alpha(0.42);
+                // ===== 背景层：全球地图铺满整张画布 =====
+                let (land_fill, coast_col, grid_col) = if is_light_theme {
+                    (Color::hex(0xFBF9F3), Color::hex(0xA8B6C4).alpha(0.95), Color::hex(0xAFC1D2).alpha(0.50))
+                } else {
+                    (Color::hex(0x2A3045), Color::hex(0xEBC99A).alpha(0.30), Color::hex(0x3D3A52).alpha(0.42))
+                };
                 let (mx, my, mw, mh) = crate::views::world_map::map_fit_rect(w, h, 6.0);
                 paint_world_map_base(p, mx, my, mw, mh, land_fill, coast_col, grid_col, true);
 
@@ -285,10 +296,13 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     active_for_paint.as_ref().map(|i| i.latitude).unwrap_or(30.0),
                     mx, my, mw, mh,
                 );
-                crate::views::world_map::paint_warm_glow(p, glow_a.0, glow_a.1, 185.0 + 14.0 * br, Color::hex(0xF2A65A), 0.20 + 0.06 * br);
-                crate::views::world_map::paint_warm_glow(p, w * 0.72, h * 0.72, 230.0, Color::hex(0x7BC9A6), 0.10);
-                for m in crate::views::world_map::warm_map_motes(t_anim, 22, w, h) {
-                    p.rounded(Rect::new(m.x - m.r, m.y - m.r, m.r * 2.0, m.r * 2.0), m.r, Color::hex(0xF5D9A8).alpha(m.alpha));
+                let glow_scale = if is_light_theme { 0.45 } else { 1.0 };
+                crate::views::world_map::paint_warm_glow(p, glow_a.0, glow_a.1, 185.0 + 14.0 * br, Color::hex(0xF2A65A), (0.20 + 0.06 * br) * glow_scale);
+                crate::views::world_map::paint_warm_glow(p, w * 0.72, h * 0.72, 230.0, Color::hex(0x7BC9A6), 0.10 * glow_scale);
+                if !is_light_theme {
+                    for m in crate::views::world_map::warm_map_motes(t_anim, 22, w, h) {
+                        p.rounded(Rect::new(m.x - m.r, m.y - m.r, m.r * 2.0, m.r * 2.0), m.r, Color::hex(0xF5D9A8).alpha(m.alpha));
+                    }
                 }
                 let (ax, ay) = if let Some(ref info) = active_for_paint {
                     project_into_map(info.longitude, info.latitude, mx, my, mw, mh)
@@ -296,11 +310,11 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     project_into_map(112.0, 30.0, mx, my, mw, mh)
                 };
 
-                let accent = Color::hex(0xA5B4FC);
-                let gold = Color::hex(0xF5D9A8);
-                let mint = Color::hex(0x6EE7B7);
-                let amber = Color::hex(0xE8D4B0);
-                let red_c = Color::hex(0xFCA5A5);
+                let (accent, gold, mint, amber, red_c) = if is_light_theme {
+                    (Color::hex(0x3B62D9), Color::hex(0xB45309), Color::hex(0x0E8A5F), Color::hex(0xB7791F), Color::hex(0xDC2626))
+                } else {
+                    (Color::hex(0xA5B4FC), Color::hex(0xF5D9A8), Color::hex(0x6EE7B7), Color::hex(0xE8D4B0), Color::hex(0xFCA5A5))
+                };
 
                 // 代理跳转弧线（跨区流光）
                 if show_direct_for_paint {
@@ -338,7 +352,8 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                             let dw = p.measure(Font::mono(10.5), &dlbl) + 14.0;
                             let bx = (dx - dw * 0.5).max(mx + 4.0).min((mx + mw - dw - 4.0).max(mx + 4.0));
                             let by = (dy + 11.0).max(my + 4.0).min((my + mh - 24.0).max(my + 4.0));
-                            p.rounded(Rect::new(bx, by, dw, 20.0), 4.0, Color::hex(0x0A1E1B).alpha(0.92));
+                            let dlbl_bg = if is_light_theme { Color::hex(0xFFFFFF).alpha(0.95) } else { Color::hex(0x0A1E1B).alpha(0.92) };
+                            p.rounded(Rect::new(bx, by, dw, 20.0), 4.0, dlbl_bg);
                             p.text(Font::mono(10.5), (bx + 7.0, by + 4.5), &dlbl, mint);
                         }
                     }
@@ -355,7 +370,10 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                     active_for_paint.as_ref().map(|i| i.longitude).unwrap_or(112.0),
                     active_for_paint.as_ref().map(|i| i.latitude).unwrap_or(30.0),
                     t_anim, anim_for_paint,
-                    Color::hex(0xF2A65A), Color::hex(0xFFD79A), Color::hex(0x231A14).alpha(0.95), Color::hex(0xFFD79A),
+                    if is_light_theme { Color::hex(0xD97706) } else { Color::hex(0xF2A65A) },
+                    if is_light_theme { Color::hex(0xF59E0B) } else { Color::hex(0xFFD79A) },
+                    if is_light_theme { Color::hex(0xFFFFFF).alpha(0.96) } else { Color::hex(0x231A14).alpha(0.95) },
+                    if is_light_theme { Color::hex(0x92400E) } else { Color::hex(0xFFD79A) },
                     &active_lbl,
                 );
 
@@ -417,18 +435,19 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         if is_hov {
                             crate::views::world_map::paint_warm_glow(p, pl.cx, pl.cy, 36.0, Color::hex(0xF2A65A), 0.42);
                         }
-                        let cap_bg = Color::hex(0x211B21).alpha(0.94);
-                        let border_c = if is_sel || is_hov { gold } else { accent_c.alpha(0.72) };
+                        let cap_bg = if is_light_theme { Color::hex(0xFFFFFF).alpha(0.97) } else { Color::hex(0x211B21).alpha(0.94) };
+                        let pill_txt = if is_light_theme { Color::hex(0x1E293B) } else { Color::hex(0xF8FAFC) };
+                        let border_c = if is_sel || is_hov { gold } else { accent_c.alpha(0.85) };
                         p.rounded(Rect::new(pl.cx - pl.w * 0.5 - 1.2, pl.cy - pl.h * 0.5 - 1.2, pl.w + 2.4, pl.h + 2.4), (pl.h + 2.4) * 0.5, border_c);
                         p.rounded(Rect::new(pl.cx - pl.w * 0.5, pl.cy - pl.h * 0.5, pl.w, pl.h), pl.h * 0.5, cap_bg);
 
-                        // 胶囊内：左侧状态圆点 + 右侧粗体等宽端口号（白字清晰高对比）
+                        // 胶囊内：左侧状态圆点 + 右侧粗体等宽端口号
                         let txt = format!("{}", b.port);
                         let font = Font::mono(11.5);
                         let tw = p.measure(font, &txt);
                         let dot_cx = pl.cx - tw * 0.5 - 3.0;
                         p.rounded(Rect::new(dot_cx - 3.0, pl.cy - 3.0, 6.0, 6.0), 3.0, accent_c);
-                        p.text(font, (pl.cx - tw * 0.5 + 3.0, pl.cy - 6.2), &txt, Color::hex(0xF8FAFC));
+                        p.text(font, (pl.cx - tw * 0.5 + 3.0, pl.cy - 6.2), &txt, pill_txt);
                     }
                 }
 
@@ -441,9 +460,11 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                         let tw = p.measure(font, &label) + 22.0;
                         let bx = (hr.cx - tw * 0.5).max(8.0).min((w - tw - 8.0).max(8.0));
                         let by = (hr.top() - 30.0).max(8.0);
-                        p.rounded(Rect::new(bx, by, tw, 24.0), 12.0, Color::hex(0x2E241C).alpha(0.96));
+                        let hov_bg = if is_light_theme { Color::hex(0xFFFFFF).alpha(0.98) } else { Color::hex(0x2E241C).alpha(0.96) };
+                        let hov_fg = if is_light_theme { Color::hex(0x1E293B) } else { Color::hex(0xFFF3DE) };
+                        p.rounded(Rect::new(bx, by, tw, 24.0), 12.0, hov_bg);
                         p.circle((bx + 10.0, by + 12.0), 2.5, 0.0, Color::hex(0xF2A65A));
-                        p.text(font, (bx + 17.0, by + 6.0), &label, Color::hex(0xFFF3DE));
+                        p.text(font, (bx + 17.0, by + 6.0), &label, hov_fg);
                     }
                 }
             });
@@ -502,7 +523,7 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
 
             // ===== 悬浮在地图左上角的精简信息卡 =====
             ui.row().w_fill().justify_between().items_start().px(10).pt(10).children(|ui| {
-                let hud_bg = Color::hex(0x111827).alpha(0.90);
+                let hud_bg = hud_bg_outer;
                 ui.column().w(318.0).bg(hud_bg).bordered().rounded_md().p(9).gap(4).children(|ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
                         if use_proxy_exit {
@@ -571,17 +592,17 @@ fn draw_world_map_ports_view(app: &mut FxClearApp, ui: &mut Ui<'_>) {
                 });
 
                 // 右上角精简图例
-                ui.column().w(178.0).bg(Color::hex(0x111827).alpha(0.88)).rounded_md().p(8).gap(3).children(|ui| {
+                ui.column().w(178.0).bg(hud_bg_outer).bordered().rounded_md().p(8).gap(3).children(|ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text("●").text_sm().text_color(Color::hex(0x6EE7B7));
+                        ui.text("●").text_sm().text_color(dot_mint);
                         ui.text("仅本机访问").text_sm().muted();
                     });
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text("●").text_sm().text_color(Color::hex(0xE8D4B0));
+                        ui.text("●").text_sm().text_color(dot_amber);
                         ui.text("局域网开放").text_sm().muted();
                     });
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text("●").text_sm().text_color(Color::hex(0xFCA5A5));
+                        ui.text("●").text_sm().text_color(dot_red);
                         ui.text("外部设备连入").text_sm().muted();
                     });
                     ui.text(format!("星图显示 {} 个监听端口", topo.len())).text_sm().muted();
@@ -654,13 +675,14 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
     let mut jump_app: Option<String> = None;
     let mut open_dir: Option<String> = None;
     let mut toast_copy: Option<String> = None;
+    let row_key = format!("port_detail:{}", b.id);
+    let expanded = !app.port.search.trim().is_empty() || app.expanded_rows.contains(&row_key);
 
-    // 端口主卡片
     let p_surf = ui.theme().surface;
-    ui.column().w_fill().bg(p_surf).rounded(14).p(12).gap(8).children(|ui| {
-        // 第一行：端口 + 状态 + 实时流量
+    ui.column().w_fill().bg(p_surf).rounded(10).px(12).py(9).gap(8).children(|ui| {
+        // ===== 默认紧凑行：端口 + 状态 + 进程 + 动作（1 行看懂） =====
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(format!(":{} {}", b.port, b.proto)).font_bold().text_size(15).mono();
+            ui.text(format!(":{} {}", b.port, b.proto)).font_bold().text_size(14).mono();
             if b.state == "LISTEN" {
                 ui.badge("监听中").success();
             } else {
@@ -669,218 +691,158 @@ fn draw_port_detail_block(app: &mut FxClearApp, ui: &mut Ui<'_>, b: &PortBinding
             if b.exposed_lan {
                 ui.badge("对局域网开放 *").warning();
             } else {
-                ui.text(format!("绑定 {}", b.addr)).text_sm().muted();
+                ui.text(&b.addr).text_sm().muted().mono();
             }
             if b.has_external_access {
-                let mut label = String::new();
-                if b.external_lan_count > 0 { label.push_str(&format!("局域网外部连入 ×{}", b.external_lan_count)); }
-                if b.external_public_count > 0 {
-                    if !label.is_empty() { label.push_str(" · "); }
-                    label.push_str(&format!("公网外部连入 ×{}", b.external_public_count));
+                ui.badge(format!("外部连入 {}", b.external_lan_count + b.external_public_count)).danger();
+            }
+
+            if let Some(p0) = b.processes.first() {
+                ui.text(&p0.name).text_sm().font_medium().truncate().tooltip(&p0.name);
+                ui.text(format!("PID {}", p0.pid)).text_sm().muted().mono();
+                if b.processes.len() > 1 {
+                    ui.text(format!("+{} 个进程", b.processes.len() - 1)).text_sm().muted();
                 }
-                ui.badge(label).danger();
             }
 
             ui.spacer();
-
-            // 实时流量速率显示
             if b.rx_bps + b.tx_bps >= 1.0 {
-                ui.text(format!("↓ {}", format_throughput(b.rx_bps))).text_sm().font_medium().mono();
-                ui.text(format!("↑ {}", format_throughput(b.tx_bps))).text_sm().font_medium().mono();
+                ui.text(format!("↓{} ↑{}", format_throughput(b.rx_bps), format_throughput(b.tx_bps))).text_sm().mono().muted();
             } else {
-                ui.text("流量空闲 0 B/s").text_sm().muted().mono();
+                ui.text("0 B/s").text_sm().muted().mono();
+            }
+
+            let toggle_lbl = if expanded { "隐藏参数" } else { "展开参数" };
+            if ui.button(toggle_lbl).small().outline().clicked() {
+                if expanded {
+                    app.expanded_rows.remove(&row_key);
+                } else {
+                    app.expanded_rows.insert(row_key.clone());
+                }
+            }
+
+            if let Some(p0) = b.processes.iter().find(|p| !p.protected) {
+                if ui.button("优雅退出").small().outline().clicked() { term_pid = Some(p0.pid); }
+                if ui.button("强制结束").small().danger().clicked() { kill_pid = Some(p0.pid); }
+                if p0.app_bundle.is_some() && ui.button("卸载软件").small().ghost().clicked() {
+                    jump_app = p0.app_bundle.clone();
+                }
             }
         });
 
-        // ===== 协议分析与快捷测试命令（HTTP 可点击/curl，TCP 给 telnet/nc 等工具命令） =====
+        if !expanded {
+            return;
+        }
+
+        // ===== 展开参数区：协议工具（紧凑一行，无说明废话，按钮 label 保持兼容） =====
         if let Some(info) = app.port.protocols.get(&b.id).cloned() {
             let mut open_url: Option<String> = None;
             let mut copy_cmd: Option<String> = None;
-
-            ui.column().w_fill().bg_muted().rounded(10).p(10).gap(6).children(|ui| {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("协议分析").text_sm().font_medium().w(54);
-                    match info.kind {
-                        fxcore::net_info::ProtocolKind::Http => { ui.badge(&info.badge_label).success(); }
-                        fxcore::net_info::ProtocolKind::Https => { ui.badge(&info.badge_label).primary(); }
-                        fxcore::net_info::ProtocolKind::Ssh => { ui.badge(&info.badge_label).warning(); }
-                        _ => { ui.badge(&info.badge_label); }
-                    };
-                    ui.text(&info.summary).text_sm().muted().w_fill().line_clamp(2);
-                });
-
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    match info.kind {
-                        fxcore::net_info::ProtocolKind::Http | fxcore::net_info::ProtocolKind::Https => {
-                            if let Some(ref u) = info.open_url {
-                                let btn_label = format!("浏览器打开 {}", u.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/'));
-                                if ui.button(btn_label).small().primary().clicked() {
-                                    open_url = Some(u.clone());
-                                }
-                                let u2 = u.clone();
-                                if ui.button("复制链接").small().outline().clicked() {
-                                    copy_cmd = Some(u2);
-                                }
-                            }
-                            if let Some(ref cu) = info.curl_cmd {
-                                let cu2 = cu.clone();
-                                if ui.button("复制 curl 命令").small().outline().clicked() {
-                                    copy_cmd = Some(cu2);
-                                }
-                            }
-                            if let Some(ref lu) = info.lan_open_url {
-                                if ui.button("局域网地址打开").small().outline().clicked() {
-                                    open_url = Some(lu.clone());
-                                }
-                            }
+            ui.row().w_fill().gap(6).items_center().bg_muted().rounded(8).px(8).py(6).children(|ui| {
+                match info.kind {
+                    fxcore::net_info::ProtocolKind::Http => { ui.badge(&info.badge_label).success(); }
+                    fxcore::net_info::ProtocolKind::Https => { ui.badge(&info.badge_label).primary(); }
+                    fxcore::net_info::ProtocolKind::Ssh => { ui.badge(&info.badge_label).warning(); }
+                    _ => { ui.badge(&info.badge_label); }
+                };
+                match info.kind {
+                    fxcore::net_info::ProtocolKind::Http | fxcore::net_info::ProtocolKind::Https => {
+                        if let Some(ref u) = info.open_url {
+                            let btn_label = format!("浏览器打开 {}", u.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/'));
+                            if ui.button(btn_label).small().primary().tooltip(&info.summary).clicked() { open_url = Some(u.clone()); }
+                            if ui.button("复制链接").small().outline().clicked() { copy_cmd = Some(u.clone()); }
                         }
-                        fxcore::net_info::ProtocolKind::Tcp | fxcore::net_info::ProtocolKind::Ssh | fxcore::net_info::ProtocolKind::Udp => {
-                            if let Some(ref sc) = info.ssh_cmd {
-                                let s2 = sc.clone();
-                                if ui.button("复制 ssh 命令").small().primary().clicked() {
-                                    copy_cmd = Some(s2);
-                                }
-                            }
-                            if let Some(ref tc) = info.telnet_cmd {
-                                let t2 = tc.clone();
-                                if ui.button("复制 telnet 命令").small().outline().clicked() {
-                                    copy_cmd = Some(t2);
-                                }
-                            }
-                            if let Some(ref nc) = info.nc_cmd {
-                                let n2 = nc.clone();
-                                if ui.button("复制 nc 测试命令").small().outline().clicked() {
-                                    copy_cmd = Some(n2);
-                                }
-                            }
-                            if let (Some(lbl), Some(ec)) = (&info.extra_label, &info.extra_cmd) {
-                                let ec2 = ec.clone();
-                                if ui.button(format!("复制 {}", lbl)).small().outline().clicked() {
-                                    copy_cmd = Some(ec2);
-                                }
-                            }
+                        if let Some(ref cu) = info.curl_cmd {
+                            if ui.button("复制 curl 命令").small().outline().clicked() { copy_cmd = Some(cu.clone()); }
                         }
-                    };
-                    ui.spacer();
-                    ui.text("点击按钮复制到剪贴板，粘贴到终端运行").text_sm().muted();
-                });
+                        if let Some(ref lu) = info.lan_open_url {
+                            if ui.button("局域网地址打开").small().outline().clicked() { open_url = Some(lu.clone()); }
+                        }
+                    }
+                    fxcore::net_info::ProtocolKind::Tcp | fxcore::net_info::ProtocolKind::Ssh | fxcore::net_info::ProtocolKind::Udp => {
+                        if let Some(ref sc) = info.ssh_cmd {
+                            if ui.button("复制 ssh 命令").small().primary().tooltip(&info.summary).clicked() { copy_cmd = Some(sc.clone()); }
+                        }
+                        if let Some(ref tc) = info.telnet_cmd {
+                            if ui.button("复制 telnet 命令").small().outline().tooltip(&info.summary).clicked() { copy_cmd = Some(tc.clone()); }
+                        }
+                        if let Some(ref nc) = info.nc_cmd {
+                            if ui.button("复制 nc 测试命令").small().outline().tooltip(&info.summary).clicked() { copy_cmd = Some(nc.clone()); }
+                        }
+                        if let (Some(lbl), Some(ec)) = (&info.extra_label, &info.extra_cmd) {
+                            if ui.button(format!("复制 {}", lbl)).small().outline().clicked() { copy_cmd = Some(ec.clone()); }
+                        }
+                    }
+                };
             });
-
             if let Some(u) = open_url {
                 open_in_browser(&u);
-                toast_copy = Some(format!("已在默认浏览器打开 {}", u));
+                toast_copy = Some("已在浏览器打开".into());
             }
             if let Some(c) = copy_cmd {
                 ui.copy_text(&c);
-                toast_copy = Some(format!("已复制：{}", c));
+                toast_copy = Some("命令已复制".into());
             }
         }
 
-        // 每个占用进程详情
+        // 展开后逐进程列出路径/命令（单行截断 + tooltip，复制按钮保持原 label）
         for p in &b.processes {
-            ui.column().w_fill().bg_muted().rounded_md().p(8).gap(5).children(|ui| {
-                // 进程头行
+            ui.column().w_fill().gap(4).px(4).pt(2).children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text(format!("{}  (PID {})", p.name, p.pid)).font_medium().text_sm();
-                    ui.text(format!("用户 {} · 内存 {}", p.user, format_bytes_local(p.rss_bytes))).text_sm().muted();
+                    ui.text(format!("{} (PID {})", p.name, p.pid)).text_sm().font_medium();
+                    ui.text(format!("内存 {}", format_bytes_local(p.rss_bytes))).text_sm().muted();
                     ui.spacer();
                     if p.protected {
-                        ui.text("系统关键进程保护").text_sm().muted().tooltip(&p.protect_reason);
+                        ui.text("系统保护").text_sm().muted().tooltip(&p.protect_reason);
                     } else {
-                        if ui.button("优雅退出").small().outline().clicked() { term_pid = Some(p.pid); }
-                        if ui.button("强制结束").small().danger().clicked() { kill_pid = Some(p.pid); }
-                        if p.app_bundle.is_some() && ui.button("卸载软件").small().ghost().clicked() {
-                            jump_app = p.app_bundle.clone();
-                        }
+                        if ui.button("优雅退出").small().ghost().clicked() { term_pid = Some(p.pid); }
+                        if ui.button("强制结束").small().ghost().clicked() { kill_pid = Some(p.pid); }
+                        if p.app_bundle.is_some() && ui.button("卸载软件").small().ghost().clicked() { jump_app = p.app_bundle.clone(); }
                     }
                 });
-
-                // 工作目录（cwd）
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("工作目录").text_sm().font_medium().w(62);
-                    if p.cwd.is_empty() {
-                        ui.text("（无法读取：进程已退出或受系统权限保护）").text_sm().muted().w_fill();
-                    } else {
-                        let short = shorten_path(&p.cwd);
-                        ui.text(&short).text_sm().mono().truncate().tooltip(&p.cwd);
+                if !p.cwd.is_empty() {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(format!("目录 {}", shorten_path(&p.cwd))).text_sm().mono().muted().truncate().tooltip(&p.cwd);
                         ui.spacer();
                         let cp = p.cwd.clone();
-                        if ui.button("复制目录").small().ghost().clicked() {
-                            ui.copy_text(&cp);
-                            toast_copy = Some("工作目录路径已复制".into());
-                        }
+                        if ui.button("复制目录").small().ghost().clicked() { ui.copy_text(&cp); }
                         let od = p.cwd.clone();
-                        if ui.button("Finder 打开").small().ghost().clicked() {
-                            open_dir = Some(od);
-                        }
-                    }
-                });
-
-                // 可执行文件位置（若与 cwd 不同）
-                if !p.exe_path.is_empty() {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text("程序路径").text_sm().font_medium().w(62);
-                        ui.text(&p.exe_path).text_sm().mono().muted().truncate().tooltip(&p.exe_path);
-                        ui.spacer();
+                        if ui.button("Finder 打开").small().ghost().clicked() { open_dir = Some(od); }
                     });
                 }
-
-                // 完整启动命令（换行完整显示，不截断）
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.row().w_fill().justify_between().items_center().children(|ui| {
-                        ui.text("启动命令").text_sm().font_medium();
-                        let cmd_c = p.command.clone();
-                        if ui.button("复制完整命令").small().ghost().clicked() {
-                            ui.copy_text(&cmd_c);
-                            toast_copy = Some(format!("已复制 :{} 的完整启动命令", b.port));
-                        }
-                    });
-                    ui.text(&p.command).text_sm().mono().line_clamp(6).selectable().w_fill();
+                if !p.exe_path.is_empty() {
+                    ui.text(format!("路径 {}", p.exe_path)).text_sm().mono().muted().truncate().tooltip(&p.exe_path).w_fill();
+                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(&p.command).text_sm().mono().muted().truncate().tooltip(&p.command).w_fill();
+                    let cmd_c = p.command.clone();
+                    if ui.button("复制完整命令").small().ghost().clicked() {
+                        ui.copy_text(&cmd_c);
+                        toast_copy = Some("启动命令已复制".into());
+                    }
                 });
             });
         }
 
-        // 对端连接明细：谁正在访问这个端口 / 本机正在访问谁
         if !b.peers.is_empty() {
-            ui.column().w_fill().gap(3).children(|ui| {
-                ui.text(format!("对端连接明细（当前 {} 条对端，按访问方向区分）", b.peers.iter().map(|p| p.count).sum::<u32>())).text_sm().font_medium().muted();
-                for peer in b.peers.iter().take(8) {
-                    let (scope_txt, tone) = match peer.scope {
-                        PeerScope::Local => ("本机内部", 0),
-                        PeerScope::Lan => ("局域网外部设备", 1),
-                        PeerScope::Public => ("公网远程地址", 2),
-                    };
-                    let dir_txt = if peer.inbound_to_me { "← 对方连入本端口" } else { "→ 本机主动外连" };
+            ui.column().w_fill().gap(3).px(4).pt(2).children(|ui| {
+                let total: u32 = b.peers.iter().map(|p| p.count).sum();
+                ui.text(format!("连接对端（{total} 条）")).text_sm().muted();
+                for peer in b.peers.iter().take(5) {
+                    let dir_txt = if peer.inbound_to_me { "← 连入" } else { "→ 外连" };
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(format!("{}:{}", peer.ip, peer.port)).text_sm().mono().w(200);
-                        match tone {
-                            0 => { ui.badge(scope_txt); }
-                            1 => { ui.badge(scope_txt).warning(); }
-                            _ => { ui.badge(scope_txt).primary(); }
-                        };
+                        ui.text(format!("{}:{}", peer.ip, peer.port)).text_sm().mono().w(160);
                         ui.text(dir_txt).text_sm().muted();
-                        if peer.count > 1 {
-                            ui.text(format!("{} 条连接", peer.count)).text_sm().muted();
-                        }
                     });
-                }
-                if b.peers.len() > 8 {
-                    ui.text(format!("… 其余 {} 个对端未展开（可用上方搜索框按 IP 过滤）", b.peers.len() - 8)).text_sm().muted();
                 }
             });
         }
     });
 
-    if let Some(msg) = toast_copy {
-        app.toasts.push((msg, 0));
-    }
-    if let Some(d) = open_dir {
-        fxcore::macos::open_in_finder(&d);
-    }
-    if let Some(pid) = term_pid { app.exec_signal_process(pid, false); app.start_port_refresh(true, true); }
-    if let Some(pid) = kill_pid {
-        app.port.pending_kill = Some((pid, b.port));
-    }
+    if let Some(msg) = toast_copy { app.toasts.push((msg, 0)); }
+    if let Some(d) = open_dir { fxcore::macos::open_in_finder(&d); }
+    if let Some(pid) = term_pid { app.exec_signal_process(pid, false); }
+    if let Some(pid) = kill_pid { app.port.pending_kill = Some((pid, b.port)); }
     if let Some(a) = jump_app { app.open_app_uninstall_by_path(&a); }
 }
 

@@ -284,7 +284,6 @@ fn draw_upload_card(app: &mut FxClearApp, ui: &mut Ui<'_>, it: &UploadProcessSta
 
     if do_term {
         app.exec_signal_process(pid, false);
-        app.toasts.push((format!("已向 {}（PID {}）发送优雅退出请求", name, pid), 1));
     }
     if do_kill {
         app.upload_pending_kill = Some((pid, name));

@@ -43,3 +43,7 @@ pub mod thread_analyzer;
 pub mod zombie_projects;
 pub mod dedup_cleaner;
 pub mod scan_hub;
+pub mod mem_mgr;
+pub mod net_diag;
+pub mod router_mgr;
+pub mod router_tune;

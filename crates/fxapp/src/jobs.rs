@@ -9,6 +9,7 @@ use fxcore::updater::{check_updates, run_streaming_command};
 
 use crate::state::FxClearApp;
 use crate::worker::WorkerMsg;
+use crate::state::{ClusterPending, NetFixPending};
 
 impl FxClearApp {
 
@@ -263,17 +264,53 @@ impl FxClearApp {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let list = list_processes();
+            let pids: Vec<i32> = list.iter().map(|p| p.pid).collect();
+            let fps = fxcore::mem_mgr::sample_footprints(&pids);
             let _ = tx.send(WorkerMsg::ProcsLoaded(list));
+            let _ = tx.send(WorkerMsg::ProcFootprintsLoaded(fps));
             waker.wake();
         });
     }
 
     pub fn exec_signal_process(&mut self, pid: i32, force: bool) {
-        match fxcore::process_mgr::signal_process(pid, force) {
-            Ok(msg) => self.toasts.push((msg, 0)),
-            Err(msg) => self.toasts.push((msg, 2)),
+        // 消融实验对照：显式关闭 signal_guard 时退回旧的同步盲发逻辑（不检查互斥、不核验死活、不写账本）
+        if !fxcore::models::ablation_factor_enabled("signal_guard") {
+            match fxcore::process_mgr::signal_process(pid, force) {
+                Ok(m) => self.toasts.push((m, 0)),
+                Err(e) => self.toasts.push((e, 2)),
+            }
+            self.start_proc_refresh();
+            return;
         }
-        self.start_proc_refresh();
+        // 统一互斥：主清理/卸载任务进行中禁止裸发信号，避免边卸载边杀错或互相踩踏
+        if self.exec_running {
+            self.toasts.push(("当前有清理或卸载任务正在进行，请完成后再结束进程".into(), 2));
+            return;
+        }
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let (ok, mut msg) = match fxcore::process_mgr::signal_process(pid, force) {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            };
+            let start = std::time::Instant::now();
+            let mut exited = false;
+            while start.elapsed() < std::time::Duration::from_millis(2000) {
+                if !fxcore::process_mgr::process_is_running(pid) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if ok && !exited {
+                msg = format!("已发送信号，但等待 2 秒后进程仍在运行（可能正在等待保存确认或忽略信号）");
+            }
+            let _ = tx.send(WorkerMsg::ProcessSignalDone { pid, ok, exited, msg });
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
     }
 
     pub fn open_app_uninstall_by_path(&mut self, app_path: &str) {
@@ -707,7 +744,7 @@ impl FxClearApp {
                 w_log.wake();
             };
             let cancel = AtomicBool::new(false);
-            let res = fxcore::self_update::run_delta_patch_upgrade(&rel, &cancel, log_cb);
+            let res = fxcore::self_update::run_self_upgrade(&rel, &cancel, log_cb);
             match res {
                 Ok(msg) => {
                     let _ = tx.send(WorkerMsg::UpdateUpgradeDone { ok: true, message: msg, tag });
@@ -1172,5 +1209,377 @@ impl FxClearApp {
             let _ = tx.send(WorkerMsg::ThreadDiagDone { job_gen, result });
             waker.wake();
         });
+    }
+}
+
+
+impl FxClearApp {
+    /// 内存压力轻量采样（后台 1 个 vm_stat 子进程 + sysctl，不覆盖测试进程列表）。
+    pub fn start_mem_pressure_refresh(&mut self) {
+        if self.mem_pressure_loading {
+            return;
+        }
+        self.mem_pressure_loading = true;
+        self.mem_pressure_last = Some(std::time::Instant::now());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let info = fxcore::mem_mgr::sample_memory_pressure();
+            let _ = tx.send(WorkerMsg::MemPressureLoaded(info));
+            if let Some(w) = waker { w.wake(); }
+        });
+    }
+
+    pub fn exec_cluster_pending(&mut self, pending: ClusterPending) {
+        if self.exec_running || self.mem_action_running {
+            self.toasts.push(("当前已有任务正在运行，请稍后再操作应用进程".into(), 2));
+            return;
+        }
+        let is_restart = matches!(pending, ClusterPending::Restart { .. });
+        let name = match &pending {
+            ClusterPending::Quit { name, .. } => name.clone(),
+            ClusterPending::Restart { name, .. } => name.clone(),
+        };
+        self.mem_action_running = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let (ok, msg) = match pending {
+                ClusterPending::Quit { pids, force, .. } => {
+                    let deadline = if force { 3000 } else { 5000 };
+                    let out = fxcore::mem_mgr::quit_pids_verified(&pids, force, deadline);
+                    (out.remaining_pids.is_empty(), format!("{name}：{}", out.message))
+                }
+                ClusterPending::Restart { app_path, .. } => {
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    match fxcore::mem_mgr::graceful_restart_app(&app_path, &cancel) {
+                        Ok(m) => (true, format!("{name}：{m}")),
+                        Err(e) => (false, format!("{name}：{e}")),
+                    }
+                }
+            };
+            let _ = tx.send(WorkerMsg::MemClusterActionDone { ok, msg, is_restart });
+            if let Some(w) = waker { w.wake(); }
+        });
+    }
+
+    pub fn start_network_diag(&mut self) {
+        if self.net_diag_loading || self.net_fix_running {
+            return;
+        }
+        self.net_diag_gen = self.net_diag_gen.wrapping_add(1);
+        let job_gen = self.net_diag_gen;
+        self.net_diag_loading = true;
+        let mut listeners = Vec::new();
+        for b in &self.port.list {
+            for p in &b.processes {
+                listeners.push((b.port, p.name.clone(), p.pid));
+            }
+        }
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let report = fxcore::net_diag::collect_network_report(&cancel, &listeners);
+            let _ = tx.send(WorkerMsg::NetDiagDone { job_gen, report });
+            if let Some(w) = waker { w.wake(); }
+        });
+    }
+
+    pub fn exec_net_fix_pending(&mut self, pending: NetFixPending) {
+        if self.net_fix_running || self.exec_running {
+            self.toasts.push(("当前有任务正在进行，请完成后再修改网络设置".into(), 2));
+            return;
+        }
+        self.net_fix_confirm = None;
+        #[cfg(test)]
+        {
+            let _ = pending;
+            // 测试环境绝不弹管理员密码框，只走内存消息验证回执处理
+            let _ = self.tx.send(WorkerMsg::NetFixDone { ok: true, msg: "（测试环境模拟网络回执，未修改真实网络）".into() });
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            self.net_fix_running = true;
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            let report_iface = self.net_diag.as_ref().map(|r| (r.iface.clone(), r.need_service_name.clone())).unwrap_or_default();
+            let restore_rec = if matches!(pending, NetFixPending::RestoreLatest) {
+                self.net_snapshots.first().cloned()
+            } else { None };
+
+            std::thread::spawn(move || {
+                let result: Result<String, String> = (|| {
+                    if matches!(pending, NetFixPending::RestoreLatest) {
+                        let rec = restore_rec.ok_or_else(|| "没有可还原的网络快照".to_string())?;
+                        let cmds = fxcore::net_diag::build_restore_commands(&rec);
+                        if cmds.is_empty() {
+                            return Err("该快照无可还原命令".into());
+                        }
+                        fxcore::net_diag::execute_network_admin_script(&cmds)?;
+                        let _ = fxcore::net_diag::delete_snapshot_record(&fxcore::net_diag::default_snapshot_root(), &rec.id);
+                        std::thread::sleep(std::time::Duration::from_millis(1200));
+                        Ok(format!("已还原到「{}」之前的网络设置，正在重新体检…", rec.summary))
+                    } else {
+                        let NetFixPending::Action(action) = pending else { return Err("未知动作".into()) };
+                        let (iface, svc) = report_iface;
+                        let service = if svc.is_empty() { "Wi-Fi".to_string() } else { svc };
+                        let before = fxcore::net_diag::capture_service_snapshot(&service)
+                            .ok_or_else(|| format!("无法读取网络服务「{service}」的原设置快照，已中止"))?;
+                        let commands = if action == fxcore::net_diag::NetworkActionKind::DhcpRenew {
+                            let renew = fxcore::net_diag::build_dhcp_renew_command(&iface)
+                                .ok_or_else(|| "当前网卡名称不安全，拒绝执行 DHCP 续租".to_string())?;
+                            vec![renew]
+                        } else {
+                            fxcore::net_diag::build_commands_for_action(action, &before)
+                        };
+                        if commands.is_empty() {
+                            return Err("根据当前设置推导出的变更命令为空，未做改动".into());
+                        }
+                        let kind = match action {
+                            fxcore::net_diag::NetworkActionKind::DisableDeadProxy => "proxy",
+                            fxcore::net_diag::NetworkActionKind::SwitchPublicDns => "dns",
+                            fxcore::net_diag::NetworkActionKind::DhcpRenew => "dhcp",
+                        };
+                        let summary = match action {
+                            fxcore::net_diag::NetworkActionKind::DisableDeadProxy => "关闭失效系统代理".to_string(),
+                            fxcore::net_diag::NetworkActionKind::SwitchPublicDns => "切换公共 DNS".to_string(),
+                            fxcore::net_diag::NetworkActionKind::DhcpRenew => "DHCP 续租".to_string(),
+                        };
+                        let rec = fxcore::net_diag::NetFixSnapshotRecord {
+                            id: format!("net-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)),
+                            ts: fxcore::fsutil::now_timestamp(), kind: kind.into(), service: service.clone(),
+                            iface: iface.clone(), before: before.clone(), summary,
+                        };
+                        // 执行前先存快照，保证即使改完部分失败也能还原
+                        fxcore::net_diag::save_snapshot_record(&fxcore::net_diag::default_snapshot_root(), &rec)?;
+                        fxcore::net_diag::execute_network_admin_script(&commands)?;
+
+                        // 执行后核验效果（绝不只看命令退出码）
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        match action {
+                            fxcore::net_diag::NetworkActionKind::DisableDeadProxy => {
+                                let st = fxcore::net_info::get_proxy_status();
+                                if st.enabled {
+                                    Ok("已下发关闭指令，但部分系统代理仍开启（可在系统设置手动检查），快照已留存可还原".into())
+                                } else {
+                                    Ok("已关闭失效系统代理并实测确认已生效（快照已留存，可一键还原）".into())
+                                }
+                            }
+                            fxcore::net_diag::NetworkActionKind::SwitchPublicDns => {
+                                let after = fxcore::net_diag::capture_service_snapshot(&service).map(|s| s.dns_servers).unwrap_or_default();
+                                if after.iter().any(|d| d == "223.5.5.5") {
+                                    Ok("已切换至公共 DNS 并读回确认生效（原 DNS 快照已留存，可一键还原）".into())
+                                } else {
+                                    Ok(format!("已执行 DNS 切换，当前读回 DNS 为 {after:?}，快照已留存"))
+                                }
+                            }
+                            fxcore::net_diag::NetworkActionKind::DhcpRenew => {
+                                let ips = fxcore::net_diag::local_ipv4_for_iface(&iface);
+                                if !ips.is_empty() && !ips.iter().all(|i| i.starts_with("169.254.")) {
+                                    Ok(format!("DHCP 续租完成，当前网卡地址：{}", ips.join(", ")))
+                                } else {
+                                    Ok(format!("DHCP 已重新请求，当前读回地址为 {ips:?}（若仍为 169.254 请检查路由器 DHCP）"))
+                                }
+                            }
+                        }
+                    }
+                })();
+                let (ok, msg) = match result { Ok(m) => (true, m), Err(e) => (false, e) };
+                let _ = tx.send(WorkerMsg::NetFixDone { ok, msg });
+                if let Some(w) = waker { w.wake(); }
+            });
+        }
+    }
+}
+
+
+impl FxClearApp {
+    /// 无密码采集路由器本体分析（后台线程，全程只读）。
+    pub fn start_router_info(&mut self) {
+        if self.router_info_loading || self.router_action_running {
+            return;
+        }
+        let gw = self.net_diag.as_ref().map(|r| r.gateway.clone()).filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "192.168.1.1".to_string());
+        self.router_info_loading = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let lan_ip = fxcore::net_diag::local_ipv4_for_iface("en0").into_iter().next().unwrap_or_default();
+            let info = fxcore::router_mgr::probe_router_info(&gw, &lan_ip);
+            let _ = tx.send(WorkerMsg::RouterInfoLoaded(info));
+            if let Some(w) = waker { w.wake(); }
+        });
+    }
+
+    /// 登录华为光猫（严格只尝试一次、失败绝不重试防 3 次锁定；密码送入线程后立即从 UI 状态清空）。
+    pub fn exec_router_login(&mut self) {
+        if self.router_session_loading || self.router_action_running {
+            return;
+        }
+        let user = self.router_user.trim().to_string();
+        let pass = std::mem::take(&mut self.router_pass); // 立即清空 UI 密码框内存
+        if user.is_empty() || pass.is_empty() {
+            self.toasts.push(("请输入光猫管理员账号与密码（在光猫背面标签上）".into(), 2));
+            return;
+        }
+        self.router_session_loading = true;
+        let gw = self.router_info.as_ref().map(|r| r.gateway.clone()).or_else(|| self.net_diag.as_ref().map(|r| r.gateway.clone())).unwrap_or_else(|| "192.168.1.1".into());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            match fxcore::router_mgr::HuaweiSession::login(&gw, &user, &pass) {
+                Ok(sess) => {
+                    let info = sess.collect_session_router_info().ok();
+                    let _ = tx.send(WorkerMsg::RouterSessionDone {
+                        ok: true, msg: "光猫管理员会话登录成功，已读取真实参数（密码未保存）".into(),
+                        session: Some(sess), info,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::RouterSessionDone { ok: false, msg: e, session: None, info: None });
+                }
+            }
+            if let Some(w) = waker { w.wake(); }
+        });
+    }
+
+    pub fn clear_router_session(&mut self) {
+        self.router_session = None;
+        self.router_session_info = None;
+        self.router_pass.clear();
+        self.toasts.push(("已清除内存中的光猫会话".into(), 0));
+    }
+
+    pub fn exec_router_add_mapping(&mut self, ext_port: u16, internal_port: u16, proto: &str) {
+        let local_ip = fxcore::net_diag::local_ipv4_for_iface("en0").into_iter().next().unwrap_or_else(|| "192.168.1.50".into());
+        if ext_port == 0 || internal_port == 0 {
+            self.toasts.push(("端口范围必须是 1~65535".into(), 2));
+            return;
+        }
+        let gw = self.router_info.as_ref().map(|r| r.gateway.clone()).unwrap_or_else(|| "192.168.1.1".into());
+        self.router_action_running = true;
+        #[cfg(test)]
+        {
+            let _ = (gw, ext_port, internal_port, proto, local_ip);
+            // 测试环境不访问真实路由器，直接测试回执处理
+            let _ = self.tx.send(WorkerMsg::RouterActionDone { ok: true, msg: format!("（测试环境模拟映射回执 :{ext_port}）") });
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let proto_s = proto.to_string();
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            std::thread::spawn(move || {
+                let res = fxcore::router_mgr::upnp_add_port_mapping(&gw, ext_port, &proto_s, &local_ip, internal_port, "fxClear 映射");
+                let (ok, msg) = match res { Ok(m) => (true, m), Err(e) => (false, e) };
+                let _ = tx.send(WorkerMsg::RouterActionDone { ok, msg });
+                if let Some(w) = waker { w.wake(); }
+            });
+        }
+    }
+
+    pub fn exec_router_confirmed_action(&mut self, act: crate::state::RouterPendingAction) {
+        if self.router_action_running {
+            self.toasts.push(("已有路由器配置正在执行中".into(), 2));
+            return;
+        }
+        self.router_action_running = true;
+        let gw = self.router_info.as_ref().map(|r| r.gateway.clone()).or_else(|| self.router_session_info.as_ref().map(|r| r.gateway.clone())).unwrap_or_else(|| "192.168.1.1".into());
+        let sess = self.router_session.clone();
+        #[cfg(test)]
+        {
+            let _ = (act, gw, sess);
+            let _ = self.tx.send(WorkerMsg::RouterActionDone { ok: true, msg: "（测试环境模拟路由器配置回执）".into() });
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            std::thread::spawn(move || {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let res = match act {
+                    crate::state::RouterPendingAction::DeleteMap { port, proto } =>
+                        fxcore::router_mgr::upnp_delete_port_mapping(&gw, port, &proto),
+                    crate::state::RouterPendingAction::RebootUpnp =>
+                        fxcore::router_mgr::upnp_reboot_router(&gw, &cancel),
+                    crate::state::RouterPendingAction::RebootHuawei => match sess {
+                        Some(s) => s.reboot_huawei_router(&cancel),
+                        None => Err("登录会话已失效，请重新登录后再执行".into()),
+                    },
+                };
+                let (ok, msg) = match res { Ok(m) => (true, m), Err(e) => (false, e) };
+                let _ = tx.send(WorkerMsg::RouterActionDone { ok, msg });
+                if let Some(w) = waker { w.wake(); }
+            });
+        }
+    }
+}
+
+
+impl FxClearApp {
+    pub fn start_router_tune(&mut self) {
+        if self.router_tune_loading || self.tune_action_running { return; }
+        self.router_tune_loading = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let rt = fxcore::fsutil::run_process("/sbin/route", &["-n", "get", "default"], 3);
+            let iface = fxcore::net_diag::parse_default_route(&rt.stdout).map(|r| r.iface).unwrap_or_else(|| "en0".into());
+            let tr = fxcore::router_tune::audit_link_and_router_config(&iface);
+            let _ = tx.send(WorkerMsg::RouterTuneLoaded(tr));
+            if let Some(w) = waker { w.wake(); }
+        });
+    }
+
+    pub fn exec_tune_action(&mut self, act: fxcore::router_tune::TuneAction) {
+        if self.tune_action_running { return; }
+        let Some(tr) = self.router_tune.clone() else { return; };
+        self.tune_action_running = true;
+        let mt_orig_prev = self.mtu_original.clone();
+        #[cfg(test)]
+        {
+            let next_m = match act {
+                fxcore::router_tune::TuneAction::ApplyOptimalMtu => Some((tr.service_name.clone(), tr.current_mtu)),
+                fxcore::router_tune::TuneAction::RestoreMtu => None,
+                _ => mt_orig_prev,
+            };
+            let _ = self.tx.send(WorkerMsg::RouterTuneActionDone { ok: true, msg: "（测试模拟调优回执）".into(), tune: Some(tr), mtu_original: next_m });
+            let _ = mt_orig_prev;
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            let iface = tr.iface.clone();
+            std::thread::spawn(move || {
+                let svc = tr.service_name.clone();
+                let res = match act {
+                    fxcore::router_tune::TuneAction::RenegotiateNic =>
+                        fxcore::router_tune::action_renegotiate_nic(&svc),
+                    fxcore::router_tune::TuneAction::ApplyOptimalMtu =>
+                        fxcore::router_tune::action_set_mtu(&svc, tr.path_mtu),
+                    fxcore::router_tune::TuneAction::RestoreMtu => match &mt_orig_prev {
+                        Some((_, orig_mtu)) => fxcore::router_tune::action_set_mtu(&svc, *orig_mtu),
+                        None => Err("没有可还原的 MTU 快照".into()),
+                    },
+                    _ => Err("该操作无需后台执行".into()),
+                };
+                let next_m = match act {
+                    fxcore::router_tune::TuneAction::ApplyOptimalMtu if res.is_ok() => Some((svc.clone(), tr.current_mtu)),
+                    fxcore::router_tune::TuneAction::RestoreMtu if res.is_ok() => None,
+                    _ => mt_orig_prev.clone(),
+                };
+                let fresh = fxcore::router_tune::audit_link_and_router_config(&iface);
+                let (ok, msg) = match res { Ok(m) => (true, m), Err(e) => (false, e) };
+                let _ = tx.send(WorkerMsg::RouterTuneActionDone { ok, msg, tune: Some(fresh), mtu_original: next_m });
+                if let Some(w) = waker { w.wake(); }
+            });
+        }
     }
 }

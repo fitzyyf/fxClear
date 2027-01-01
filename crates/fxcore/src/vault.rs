@@ -55,6 +55,14 @@ fn rename_move(src: &Path, dst: &Path) -> Result<(), String> {
         }
         return Err(format!("跨卷搬运失败: {err}"));
     }
+    // EPERM (1) / EACCES (13) 常见真因之一是 chflags uchg 不可变锁，先解锁并补写权限后原路重试一次 rename
+    if err.raw_os_error() == Some(libc::EPERM) || err.raw_os_error() == Some(libc::EACCES) {
+        crate::fsutil::clear_immutable_and_writable(&src.to_string_lossy());
+        let rc2 = unsafe { libc::rename(c_src.as_ptr(), c_dst.as_ptr()) };
+        if rc2 == 0 {
+            return Ok(());
+        }
+    }
     Err(format!("移动失败（OS 错误 {}）: {}", err.raw_os_error().unwrap_or(-1), err))
 }
 
@@ -80,15 +88,9 @@ fn move_admin_to_vault(
         }
         let idx = allowed.len();
         allowed.push(t);
-        script.push_str(&format!(
-            "if /bin/mv {} {} 2>/dev/null; then echo \"OK {}\" >> {}; else echo \"FAIL {}\" >> {}; fi\n",
-            shell_quote(&t.0),
-            shell_quote(&t.1),
-            idx,
-            shell_quote(&res_path),
-            idx,
-            shell_quote(&res_path)
-        ));
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        script.push_str(&vault_admin_mv_shell(&t.0, &t.1, uid, gid, idx, &res_path));
     }
     if allowed.is_empty() {
         return;
@@ -260,9 +262,14 @@ pub fn purge_vault_batch(batch_id: &str) -> crate::models::RemovalReport {
                 report.freed_bytes = size;
             }
             Err(_) => {
-                let r = fsutil::run_process("/bin/rm", &["-rf", &std], 120);
+                crate::fsutil::clear_immutable_and_writable(&std);
+                let mut ok_now = fs::remove_dir_all(&std).is_ok() && !fsutil::exists_no_follow(&std);
+                if !ok_now {
+                    let r = fsutil::run_process("/bin/rm", &["-rf", &std], 120);
+                    ok_now = r.ok() && !fsutil::exists_no_follow(&std);
+                }
                 let _ = cflag;
-                if r.ok() {
+                if ok_now {
                     report.deleted_count = 1;
                     report.requested_count = 1;
                     report.freed_bytes = size;
@@ -283,6 +290,14 @@ pub fn vault_total_stored_bytes() -> u64 {
 
 
 /// 统一供 execute_removal 调用的保险箱入箱接口：把路径移入指定批次并正确汇总统计。
+/// 纯函数：管理员 mv 进保险箱后必须 chown 归还给用户，避免之后还原/清空保险箱报权限错误。
+pub fn vault_admin_mv_shell(src: &str, dest: &str, uid: u32, gid: u32, idx: usize, res_path: &str) -> String {
+    format!(
+        "if /bin/mv {s} {d} 2>/dev/null; then /usr/sbin/chown -R {uid}:{gid} {dq} >/dev/null 2>&1 || true; echo \"OK {i}\" >> {rp}; else echo \"FAIL {i}\" >> {rp}; fi\n",
+        s = shell_quote(src), d = shell_quote(dest), dq = shell_quote(dest), uid = uid, gid = gid, i = idx, rp = shell_quote(res_path)
+    )
+}
+
 pub fn store_into_batch(
     batch_id: &str,
     title: &str,
@@ -310,6 +325,7 @@ pub fn store_into_batch(
     let mut entries: Vec<VaultEntry> = existing_batch.as_ref().map(|b| b.entries.clone()).unwrap_or_default();
     let base_idx = entries.len();
     let mut admin_moves: Vec<(String, String, u64)> = Vec::new();
+    let fda_ok = matches!(crate::fda::check_fda_effective(), crate::fda::FdaState::Effective);
 
     for (local_idx, (raw_p, _label)) in items.iter().enumerate() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -328,6 +344,10 @@ pub fn store_into_batch(
         let dest = items_dir.join(format!("item_{:04}", base_idx + local_idx));
         let dest_s = dest.to_string_lossy().into_owned();
 
+        if fsutil::is_tcc_protected_container_path(&std) && !fda_ok {
+            failures.push(fsutil::permission_failure_guidance(&std, _label, false, "移入保险箱"));
+            continue;
+        }
         if fsutil::can_remove_without_admin(&std) {
             match rename_move(Path::new(&std), &dest) {
                 Ok(()) => {
@@ -335,7 +355,15 @@ pub fn store_into_batch(
                     stored_bytes += size;
                     entries.push(VaultEntry { original_path: std, vault_path: dest_s, size_bytes: size });
                 }
-                Err(e) => failures.push(format!("{std} — 移入保险箱失败：{e}")),
+                Err(e) => {
+                    // 用户态重试仍失败：非 TCC 特殊保护路径回退合并管理员批处理（一次密码框）；其余给准确中文原因
+                    if crate::safety::is_admin_removal_allowed(&std, &guard) {
+                        admin_moves.push((std, dest_s, size));
+                    } else {
+                        failures.push(fsutil::permission_failure_guidance(&std, _label, fda_ok, "移入保险箱"));
+                        let _ = e;
+                    }
+                }
             }
         } else {
             admin_moves.push((std, dest_s, size));
@@ -469,5 +497,18 @@ mod vault_expire_tests {
 
         let _ = std::fs::remove_dir_all(&b1_dir);
         let _ = std::fs::remove_dir_all(&b2_dir);
+    }
+}
+
+#[cfg(test)]
+mod vault_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn admin_mv_into_vault_chowns_back_to_user_and_quotes_safely() {
+        let line = vault_admin_mv_shell("/Library/App Support/a'b c", "/Users/me/.fxvault/item_0000", 501, 20, 3, "/tmp/res.out");
+        assert!(line.contains("/bin/mv "), "必须包含 mv: {line}");
+        assert!(line.contains("/usr/sbin/chown -R 501:20 "), "管理员移入保险箱后必须 chown 还给用户: {line}");
+        assert!(line.contains(r"a'\''b c"), "单引号与空格路径必须正确 shell_quote: {line}");
     }
 }
