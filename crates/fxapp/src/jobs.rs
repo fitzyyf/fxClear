@@ -812,16 +812,16 @@ impl FxClearApp {
                     size_bytes: 0,
                 }).collect();
                 let rep = fxcore::removal::execute_removal(&planned, fxcore::models::RemovalMode::Vault, None, cancel, |_, _, _| {});
-                notes.push(format!("已把 {} 个引擎目录移入保险箱（可还原），失败 {} 项", rep.trashed_count + rep.deleted_count, rep.failed_count));
+                notes.push(format!("已把 {} 个引擎目录移入保险箱（可还原），失败 {} 项", rep.vault_stored_count, rep.failed_count));
             }
-            for rp in resolver_paths {
-                let script = format!("/bin/rm -f {}", fxcore::safety::shell_quote(&rp));
-                let osa = format!("do shell script {} with administrator privileges", fxcore::safety::shell_quote(&script));
-                let r = fxcore::fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 120);
-                if r.ok() {
-                    notes.push(format!("已移除系统 DNS 配置残留 {}", rp));
-                } else {
-                    notes.push(format!("移除 {} 需管理员授权，已跳过或取消", rp));
+            if !resolver_paths.is_empty() {
+                match fxcore::engine_residue::remove_resolver_files_batch(&resolver_paths) {
+                    Ok((n, fails)) => {
+                        if n > 0 { notes.push(format!("已真实移除 {n} 个系统 DNS 残留文件（已回读磁盘确认）")); }
+                        if fails.is_empty() && n == 0 { notes.push("DNS 残留文件未发生变更".into()); }
+                        for f in fails.into_iter().take(3) { notes.push(f); }
+                    }
+                    Err(e) => notes.push(e),
                 }
             }
             let msg = if notes.is_empty() { "未找到需要清理的残留项".to_string() } else { notes.join("；") };

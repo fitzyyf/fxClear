@@ -432,7 +432,7 @@ def topology_hint_local(pub_ip, wan_ip):
 import shlex
 
 
-def build_report(vault, prefs_order, prefs_live, lsreg, sig, mem_ab, net_ab, router_ab=None, update_ab=None, tune_ab=None, perm_ab=None, tcc_ab=None, admin_syn_ab=None):
+def build_report(vault, prefs_order, prefs_live, lsreg, sig, mem_ab, net_ab, router_ab=None, update_ab=None, tune_ab=None, perm_ab=None, tcc_ab=None, admin_syn_ab=None, preflight_ab=None):
     L = []
     L.append("# 澄净 fxClear 主干收敛消融实验报告")
     L.append("")
@@ -642,6 +642,16 @@ def build_report(vault, prefs_order, prefs_live, lsreg, sig, mem_ab, net_ab, rou
         L.append("| 旧模板（`then {post};` 空 `post` 拼出 `then ;`） | **%d / %d** | **%d / %d（密码正确也 100%% 失败）** | %d |" % (admin_syn_ab["legacy_sh_n_ok"], admin_syn_ab["rounds"], admin_syn_ab["legacy_real_deleted"], admin_syn_ab["rounds"], admin_syn_ab["legacy_mislabeled_auth"]))
         L.append("| 新策略（纯函数构造，显式分支确保非空 then 体 + 回执核验 + 分类报错） | **%d / %d** | **%d / %d（100%% 真执行成功）** | %d |" % (admin_syn_ab["new_sh_n_ok"], admin_syn_ab["rounds"], admin_syn_ab["new_real_deleted"], admin_syn_ab["rounds"], admin_syn_ab["new_mislabeled_auth"]))
         L.append("")
+    if preflight_ab is not None:
+        L.append("## F13 同类问题统一收编：全仓提权脚本本地预检与进程组硬超时防线")
+        L.append("")
+        L.append("统一总线 `fsutil::run_admin_shell_script` 收编了 `removal` / `vault`（入箱与还原）/ `tcc_cleaner` / `launch_tweaks` / `net_diag` / 引擎 DNS 残留共 7 处提权入口；统一在执行前本地跑 `/bin/sh -n` 预检，并消除 AppleScript 默认 120s 超时与硬编码「未获授权」误报。")
+        L.append("")
+        L.append("- 破损脚本（含 `then ;`）拦截：**%d / %d** 在本地被预检直接拦下（平均单次预检 **%d ms**），弹密码框次数为 **0**（旧分散入口在到达脚本解析前必弹密码框 %d 次）。" % (preflight_ab["caught_local_without_prompt"], preflight_ab["broken_total"], preflight_ab["avg_preflight_ms"], preflight_ab["legacy_password_prompts_on_broken"]))
+        L.append("- 合法脚本不误拦：**%d / %d** 通过预检。" % (preflight_ab["valid_scripts_passed_preflight"], 10))
+        L.append("- 进程组超时硬杀（Git 引用事务/输入管道等裸 `wait` 改为 `run_process_with_stdin`）：注入 `sleep 30` 在 1s 超时下 **%s** 内连子进程整组杀净（`group_timeout_killed_in_4s=%s`，实测耗时 %d ms）。" % ("4 秒", preflight_ab["group_timeout_killed_in_4s"], preflight_ab["group_timeout_elapsed_ms"]))
+        L.append("- 另修复 `vault` 还原函数无视成败硬返回 `true`、还原只看目标不看源消失；Docker 引擎 DNS 残留逐个弹密码框改为单次批处理；引擎目录入箱成功数误读字段（`deleted_count` 改为真实 `vault_stored_count`）等同类假反馈。")
+        L.append("")
     return "\n".join(L)
 
 
@@ -694,7 +704,8 @@ def main():
         shutil.rmtree(p_tmp, ignore_errors=True)
     tcc_ab = run_probe(build_and_find_test_bins()["core"], "ablation_tcc_fake_success_probe_entry", {}, timeout=30)
     admin_syn_ab = run_probe(build_and_find_test_bins()["core"], "ablation_admin_script_probe_entry", {}, timeout=30)
-    report = build_report(v, p_ord, p_live, l, s, mem_ab, net_ab, router_ab, update_ab, tune_ab, perm_ab, tcc_ab, admin_syn_ab)
+    preflight_ab = run_probe(build_and_find_test_bins()["core"], "ablation_admin_preflight_probe_entry", {}, timeout=30)
+    report = build_report(v, p_ord, p_live, l, s, mem_ab, net_ab, router_ab, update_ab, tune_ab, perm_ab, tcc_ab, admin_syn_ab, preflight_ab)
     out_path = os.path.join(ROOT, "docs", "ablation-report.md")
     with open(out_path, "w") as f:
         f.write(report)

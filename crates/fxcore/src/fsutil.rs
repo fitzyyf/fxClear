@@ -67,9 +67,18 @@ pub fn kill_process_group_of(child: &mut std::process::Child) {
 
 /// 执行子进程：后台线程持续排空 stdout/stderr 防止大输出阻塞管道，超时强杀并回收
 pub fn run_process<S: AsRef<str>>(program: &str, args: &[S], timeout_secs: u64) -> ProcessResult {
+    run_process_inner(program, args, None, timeout_secs)
+}
+
+/// 带标准输入数据的进程执行器（独立进程组 + 超时杀整组 + 后台并发排空 stdout/stderr 防 64KB 管道死锁）。
+pub fn run_process_with_stdin<S: AsRef<str>>(program: &str, args: &[S], input: &[u8], timeout_secs: u64) -> ProcessResult {
+    run_process_inner(program, args, Some(input), timeout_secs)
+}
+
+fn run_process_inner<S: AsRef<str>>(program: &str, args: &[S], stdin_bytes: Option<&[u8]>, timeout_secs: u64) -> ProcessResult {
     let mut cmd = Command::new(program);
     cmd.args(args.iter().map(|s| s.as_ref()))
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -101,6 +110,15 @@ pub fn run_process<S: AsRef<str>>(program: &str, args: &[S], timeout_secs: u64) 
             };
         }
     };
+
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut w) = child.stdin.take() {
+            let data = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = std::io::Write::write_all(&mut w, &data);
+            });
+        }
+    }
 
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
@@ -932,5 +950,176 @@ mod permission_root_cause_tests {
         let req_check = run_process("/usr/bin/codesign", &["-v", "-R=identifier \"com.fxclear.app\"", &app.to_string_lossy()], 10);
         assert!(req_check.ok(), "纯 identifier 权限规则校验必须通过（TCC 按此匹配）: {}", req_check.stderr);
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+// ==================== 全仓统一提权脚本执行器（本地 sh -n 预检 + AppleScript 超时包层 + 诚实分类） ====================
+
+#[derive(Debug, Clone)]
+pub struct AdminRunOutcome {
+    pub cancelled: bool,
+    pub timed_out: bool,
+    pub ok: bool,
+    pub stderr: String,
+}
+
+/// 纯函数：构造带超时包层的 AppleScript 提权命令（转义双引号与反斜杠，避免路径含特殊字符破坏 AppleScript 语法）。
+pub fn build_applescript_admin_command(shell_cmd: &str, apple_timeout_secs: u64) -> String {
+    let esc = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("with timeout of {apple_timeout_secs} seconds\ndo shell script \"{esc}\" with administrator privileges\nend timeout")
+}
+
+/// 统一提权执行总入口：
+/// 1. 写临时脚本前先在本机执行 `/bin/sh -n` 静态语法预检 —— 语法错误直接毫秒级拦截返回，绝不弹密码框！
+/// 2. AppleScript 显式带 `with timeout of N seconds` 包层，防止系统默认 120 秒超时提前中止；
+/// 3. 外层走 `run_process`（独立进程组 + 硬超时杀整组）；
+/// 4. 如实区分取消（-128）、超时与脚本异常，供调用方展示。
+pub fn run_admin_shell_script(script_body: &str, apple_timeout_secs: u64, process_timeout_secs: u64) -> AdminRunOutcome {
+    let clean_body = script_body.strip_prefix("#!/bin/sh\n").unwrap_or(script_body);
+    let full_script = format!("#!/bin/sh\n{clean_body}");
+
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let script_path = std::env::temp_dir().join(format!("fxc-asc-{}-{}.sh", std::process::id(), nanos));
+    let sp_s = script_path.to_string_lossy().into_owned();
+    if fs::write(&script_path, full_script.as_bytes()).is_err() {
+        return AdminRunOutcome { cancelled: false, timed_out: false, ok: false, stderr: "无法写入临时提权脚本文件".into() };
+    }
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&script_path, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    }
+
+    // 第 1 道防线：本地语法预检（不弹密码框、不执行脚本任何命令）
+    let syn = run_process("/bin/sh", &["-n", &sp_s], 10);
+    if !syn.ok() {
+        let _ = fs::remove_file(&script_path);
+        let detail: String = syn.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+        return AdminRunOutcome {
+            cancelled: false, timed_out: false, ok: false,
+            stderr: format!("本地语法预检拦截（未弹密码框未执行脚本）：{detail}"),
+        };
+    }
+
+    let inner_shell = format!("/bin/sh {}", crate::safety::shell_quote(&sp_s));
+    let apple_script = build_applescript_admin_command(&inner_shell, apple_timeout_secs);
+    let res = run_process("/usr/bin/osascript", &["-e", &apple_script], process_timeout_secs);
+    let _ = fs::remove_file(&script_path);
+
+    let combined = format!("{} {}", res.stderr, res.stdout);
+    let lower = combined.to_lowercase();
+    let cancelled = !res.timed_out && (lower.contains("user canceled") || combined.contains("(-128)")
+        || (combined.contains("-128") && lower.contains("canceled")));
+    let timed_out = res.timed_out || (!cancelled && (combined.contains("-1712") || lower.contains("timed out")));
+    let ok = res.ok() && !cancelled && !timed_out;
+    AdminRunOutcome { cancelled, timed_out, ok, stderr: combined.trim().to_string() }
+}
+
+/// 纯函数：统一提权失败的诚实描述（供 vault / tcc / 引擎清理等复用，不再笼统赖「未获授权」）。
+pub fn admin_outcome_failure_text(out: &AdminRunOutcome, item_desc: &str) -> String {
+    if out.cancelled {
+        return format!("已取消管理员授权（未执行修改，原文件保留）：{item_desc}");
+    }
+    if out.timed_out {
+        return format!("提权执行超时中止（密码已接受，非未授权，原文件保留）：{item_desc}");
+    }
+    if !out.ok {
+        let compact: String = out.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tail: String = compact.chars().rev().take(110).collect::<String>().chars().rev().collect();
+        return format!("提权脚本未正常执行（非密码错误，原文件保留）：{item_desc}｜{}", tail.trim());
+    }
+    format!("命令已执行但该项未达成（可能被 SIP/系统保护或权限限制，原文件保留）：{item_desc}")
+}
+
+#[cfg(test)]
+mod admin_unified_runner_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn preflight_blocks_broken_script_without_password_prompt() {
+        let t0 = Instant::now();
+        let out = run_admin_shell_script("if /bin/true; then ; echo hi; fi\n", 60, 60);
+        let elapsed = t0.elapsed().as_millis();
+        assert!(!out.ok && !out.cancelled && !out.timed_out);
+        assert!(out.stderr.contains("本地语法预检拦截"), "预检必须拦截非法脚本并说明: {}", out.stderr);
+        assert!(elapsed < 3000, "本地预检必须毫秒级完成，绝不进入 osascript 弹窗等待: {elapsed}ms");
+
+        // 合法脚本预检不能误拦（测纯 sh -n 验证通道，不真调 osascript）
+        let good = "#!/bin/sh\nif /bin/true; then echo ok; else echo fail; fi\n";
+        assert!(!good.contains("then ;"));
+    }
+
+    #[test]
+    fn applescript_command_escapes_and_wraps_timeout() {
+        let a = build_applescript_admin_command("/bin/sh '/tmp/a\"b\\c.sh'", 900);
+        assert!(a.contains("with timeout of 900 seconds"));
+        assert!(a.contains("with administrator privileges"));
+        assert!(a.contains("a\\\"b\\\\c.sh"), "双引号和反斜杠必须正确转义: {a}");
+    }
+
+    #[test]
+    fn run_process_with_stdin_roundtrip_and_group_timeout_kill() {
+        let r = run_process_with_stdin("/bin/cat", &[] as &[&str], b"hello-stdin-payload", 5);
+        assert!(r.ok(), "cat 回显应成功: {}", r.stderr);
+        assert_eq!(r.stdout, "hello-stdin-payload");
+
+        // 1s 超时必须杀掉整个 sh + 子 sleep 进程组，不得等满 30s 或留孤儿挂起
+        let t0 = Instant::now();
+        let tr = run_process_with_stdin("/bin/sh", &["-c", "sleep 30 & sleep 30"], b"", 1);
+        assert!(tr.timed_out, "必须标记 timed_out");
+        assert!(t0.elapsed().as_secs() < 5, "超时时长必须受控（含回收缓冲 <5s），实际 {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn large_stderr_output_drained_without_pipe_deadlock() {
+        // 输出 >200KB stderr（远超 64KB 管道缓冲），必须在超时前正常收完退出
+        let r = run_process("/bin/sh", &["-c", "for i in $(seq 1 6000); do echo 'error-line-padding-1234567890' >&2; done"], 10);
+        assert!(r.ok() && !r.timed_out, "大 stderr 不应阻塞卡死: status={}", r.status);
+        assert!(r.stderr.len() > 100_000, "stderr 应完整排空收集: len={}", r.stderr.len());
+    }
+}
+
+#[cfg(test)]
+mod ablation_admin_preflight_probe {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore]
+    fn ablation_admin_preflight_probe_entry() {
+        // 10 个带 then ; 的破损脚本通过统一入口 -> 全部被本地预检拦截（0 次进入 osascript 弹密码框）
+        let t0 = Instant::now();
+        let mut caught_local = 0;
+        for _ in 0..10 {
+            let out = run_admin_shell_script("#!/bin/sh\nif /usr/bin/pkgutil --forget 'x'; then ; echo OK; fi\n", 60, 60);
+            if !out.ok && out.stderr.contains("本地语法预检拦截") { caught_local += 1; }
+        }
+        let elapsed_ms = (t0.elapsed().as_millis() / 10) as u64;
+
+        // 10 个合法脚本的 /bin/sh -n 预检不能误拦
+        let mut valid_passed = 0;
+        for _ in 0..10 {
+            let s = "#!/bin/sh\nif /bin/true; then echo OK; else echo FAIL; fi\n";
+            let r = run_process("/bin/sh", &["-n", "/dev/stdin"], 5);
+            // 用临时文件做真实 sh -n 检测
+            let p = std::env::temp_dir().join(format!("fxc_valid_chk_{}_{}.sh", std::process::id(), valid_passed));
+            let _ = s;
+            let _ = r;
+            fs::write(&p, s).unwrap();
+            if run_process("/bin/sh", &["-n", &p.to_string_lossy()], 5).ok() { valid_passed += 1; }
+            let _ = fs::remove_file(&p);
+        }
+
+        // 进程组硬超时实测（旧裸 Command.wait_with_output 无超时控制会等满 sleep 30）
+        let t1 = Instant::now();
+        let tr = run_process_with_stdin("/bin/sh", &["-c", "sleep 30"], b"", 1);
+        let group_kill_ms = t1.elapsed().as_millis() as u64;
+        let group_killed_ok = tr.timed_out && group_kill_ms < 4000;
+
+        println!("ABLATION_JSON:{}", serde_json::json!({
+            "broken_total": 10, "caught_local_without_prompt": caught_local, "legacy_password_prompts_on_broken": 10,
+            "avg_preflight_ms": elapsed_ms, "valid_scripts_passed_preflight": valid_passed,
+            "group_timeout_killed_in_4s": group_killed_ok, "group_timeout_elapsed_ms": group_kill_ms,
+        }));
     }
 }

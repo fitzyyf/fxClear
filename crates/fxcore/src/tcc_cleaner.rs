@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::os::unix::fs::PermissionsExt;
 
 use crate::fsutil;
 use crate::macos;
@@ -314,9 +313,7 @@ pub fn parse_receipt_results(text: &str, count: usize) -> Vec<bool> {
 fn run_admin_verified_commands(cmds: &[String]) -> Result<Vec<bool>, String> {
     if cmds.is_empty() { return Ok(Vec::new()); }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let base = format!("/tmp/fxc-tcc-verify-{}-{}", std::process::id(), nanos);
-    let script_path = format!("{base}.sh");
-    let res_path = format!("{base}.res");
+    let res_path = format!("/tmp/fxc-tcc-verify-{}-{}.res", std::process::id(), nanos);
 
     let bdir = backup_dir();
     let real_home = crate::fsutil::real_login_home().to_string_lossy().into_owned();
@@ -331,26 +328,19 @@ fn run_admin_verified_commands(cmds: &[String]) -> Result<Vec<bool>, String> {
     script.push_str(&build_receipt_script(cmds, &res_path));
     script.push_str("killall tccd >/dev/null 2>&1 || true\n");
 
-    if fs::write(&res_path, b"").is_err() || fs::write(&script_path, script.as_bytes()).is_err() {
-        return Err("无法创建临时权限清理脚本".into());
-    }
-    let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
-    let osa = format!("do shell script \"/bin/sh {}\" with administrator privileges", shell_quote(&script_path));
-    let res = fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 240);
-
+    let _ = fs::write(&res_path, b"");
+    let out = fsutil::run_admin_shell_script(&script, 900, 300);
     let res_txt = fs::read_to_string(&res_path).unwrap_or_default();
-    let _ = fs::remove_file(&script_path);
     let _ = fs::remove_file(&res_path);
 
-    if !res.ok() {
-        let s = format!("{} {}", res.stderr, res.stdout);
-        if s.contains("-128") || s.to_lowercase().contains("canceled") {
-            return Err("管理员密码已取消，未清理任何权限记录".into());
-        }
-        // 非取消失败但回执文件里已有部分结果时按回执处理；完全无回执才报整体失败
-        if res_txt.trim().is_empty() {
-            return Err(format!("权限清理脚本执行失败：{}", s.trim().chars().take(180).collect::<String>()));
-        }
+    if out.cancelled {
+        return Err("管理员密码已取消，未清理任何权限记录".into());
+    }
+    if out.timed_out && res_txt.trim().is_empty() {
+        return Err("权限清理提权执行超时中止（非取消），未确认删除记录".into());
+    }
+    if !out.ok && res_txt.trim().is_empty() {
+        return Err(format!("权限清理脚本未正常执行：{}", out.stderr.trim().chars().take(180).collect::<String>()));
     }
     Ok(parse_receipt_results(&res_txt, cmds.len()))
 }

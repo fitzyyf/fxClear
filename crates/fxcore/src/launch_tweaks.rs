@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::os::unix::fs::PermissionsExt;
 
 use serde::{Deserialize, Serialize};
 
@@ -229,24 +228,19 @@ fn run_admin_shell_batch(script_lines: &[String]) -> Result<(), String> {
     if script_lines.is_empty() {
         return Ok(());
     }
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let script_path = format!("/tmp/fxc-sys-{}-{}.sh", std::process::id(), nanos);
-    let script = format!("#!/bin/sh\nset -e\n{}\n", script_lines.join("\n"));
-    fs::write(&script_path, script).map_err(|e| e.to_string())?;
-    let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
-    let osa = format!("do shell script \"/bin/sh {}\" with administrator privileges", shell_quote(&script_path));
-    let res = fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 240);
-    let _ = fs::remove_file(&script_path);
-    if res.ok() {
-        Ok(())
-    } else {
-        let err = format!("{} {}", res.stderr, res.stdout);
-        if err.contains("-128") || err.to_lowercase().contains("canceled") {
-            Err("管理员密码输入已取消，未修改任何系统项目".into())
-        } else {
-            Err(format!("系统命令执行失败：{}", err.trim().chars().take(220).collect::<String>()))
-        }
+    let body = format!("set -e\n{}\n", script_lines.join("\n"));
+    let out = fsutil::run_admin_shell_script(&body, 900, 300);
+    if out.ok {
+        return Ok(());
     }
+    if out.cancelled {
+        return Err("管理员密码输入已取消，未修改任何系统项目".into());
+    }
+    if out.timed_out {
+        return Err("启动项系统操作超时中止，未完成部分已停止（请核对当前启动项状态）".into());
+    }
+    let tail: String = out.stderr.trim().chars().take(180).collect();
+    Err(format!("系统命令执行失败（非密码取消，详情）：{tail}"))
 }
 
 pub fn set_launch_enabled(item: &LaunchItem, enable: bool) -> Result<String, String> {

@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -495,22 +494,11 @@ pub fn format_admin_failure_message(cancelled: bool, res_ok: bool, timed_out: bo
 /// 唯一的管理员脚本执行器：所有提权动作拼进同一个脚本，一次 osascript 密码框跑完，再逐条双向核验。
 fn run_admin_ops(ops: &[AdminOp], report: &mut RemovalReport) {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let base = format!("/tmp/fxc-admin-{}-{}", std::process::id(), nanos);
-    let script_path = format!("{base}.sh");
-    let result_path = format!("{base}.res");
+    let result_path = format!("/tmp/fxc-admin-{}-{}.res", std::process::id(), nanos);
 
     let script = build_admin_ops_script(ops, &result_path);
-    if fs::write(&result_path, b"").is_err() || fs::write(&script_path, script.as_bytes()).is_err() {
-        report.failed_count += ops.len();
-        report.failures.push("无法创建临时提权脚本，系统级项目未执行".into());
-        return;
-    }
-    let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
-
-    // 显式设置 AppleScript 超时 1800s（默认仅 120s，大批量清理会触发 -1712 超时误判为未授权）
-    let inner_shell = format!("/bin/sh {}", shell_quote(&script_path)).replace('\\', "\\\\").replace('"', "\\\"");
-    let apple_script = format!("with timeout of 1800 seconds\ndo shell script \"{inner_shell}\" with administrator privileges\nend timeout");
-    let res = fsutil::run_process("/usr/bin/osascript", &["-e", &apple_script], 960);
+    let _ = fs::write(&result_path, b"");
+    let out = fsutil::run_admin_shell_script(&script, 1800, 960);
 
     let results_text = fs::read_to_string(&result_path).unwrap_or_default();
     let mut ok_map: HashMap<usize, bool> = HashMap::new();
@@ -522,13 +510,10 @@ fn run_admin_ops(ops: &[AdminOp], report: &mut RemovalReport) {
             }
         }
     }
-    let _ = fs::remove_file(&script_path);
     let _ = fs::remove_file(&result_path);
 
-    let combined_err = format!("{} {}", res.stderr, res.stdout);
-    let lower_err = combined_err.to_lowercase();
-    let cancelled = !res.timed_out && (lower_err.contains("user canceled") || combined_err.contains("(-128)")
-        || (combined_err.contains("-128") && lower_err.contains("canceled")));
+    let combined_err = out.stderr.clone();
+    let cancelled = out.cancelled;
     if cancelled { report.admin_cancelled = true; }
 
     for (i, op) in ops.iter().enumerate() {
@@ -541,7 +526,7 @@ fn run_admin_ops(ops: &[AdminOp], report: &mut RemovalReport) {
             }
         } else {
             report.failed_count += 1;
-            let reason = format_admin_failure_message(cancelled, res.ok(), res.timed_out, &combined_err, &op.item_desc_for_error());
+            let reason = format_admin_failure_message(cancelled, out.ok, out.timed_out, &combined_err, &op.item_desc_for_error());
             report.failures.push(reason);
         }
     }

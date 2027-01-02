@@ -74,9 +74,7 @@ fn move_admin_to_vault(
     guard: &SafetyGuard,
 ) {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let base = format!("/tmp/fxc-vault-admin-{}-{}", std::process::id(), nanos);
-    let script_path = format!("{base}.sh");
-    let res_path = format!("{base}.res");
+    let res_path = format!("/tmp/fxc-vault-admin-{}-{}.res", std::process::id(), nanos);
 
     let mut script = String::from("#!/bin/sh\n");
     let mut allowed: Vec<&(String, String, u64)> = Vec::new();
@@ -96,13 +94,8 @@ fn move_admin_to_vault(
         return;
     }
     let _ = fs::write(&result_or_empty(&res_path), b"");
-    let _ = fs::write(&script_path, script.as_bytes());
-    let _ = fs::set_permissions(&script_path, std::os::unix::fs::PermissionsExt::from_mode(0o700));
-
-    let osa = format!("do shell script \"/bin/sh {}\" with administrator privileges", shell_quote(&script_path));
-    let _ = fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 240);
+    let out = fsutil::run_admin_shell_script(&script, 900, 300);
     let res_txt = fs::read_to_string(&res_path).unwrap_or_default();
-    let _ = fs::remove_file(&script_path);
     let _ = fs::remove_file(&res_path);
 
     for (i, t) in allowed.iter().enumerate() {
@@ -118,7 +111,7 @@ fn move_admin_to_vault(
             report.deleted_count += 1;
         } else {
             report.failed_count += 1;
-            report.failures.push(format!("系统级项目未获授权或移动失败：{}", t.0));
+            report.failures.push(fsutil::admin_outcome_failure_text(&out, &format!("保险箱搬入 {}", t.0)));
         }
     }
 }
@@ -191,7 +184,7 @@ pub fn restore_vault_batch(batch_id: &str) -> crate::models::RemovalReport {
     }
 
     if !admin_restore.is_empty() {
-        let _ = run_admin_move_batch(&admin_restore, &mut report);
+        let _restored_admin = run_admin_move_batch(&admin_restore, &mut report);
     }
 
     // 清理已还原的空批次记录
@@ -204,35 +197,34 @@ pub fn restore_vault_batch(batch_id: &str) -> crate::models::RemovalReport {
     report
 }
 
-fn run_admin_move_batch(pairs: &[(String, String)], report: &mut crate::models::RemovalReport) -> bool {
+/// 管理员批量还原 mv（返回真实双向核验还原成功的数量，绝不无条件返回成功）
+fn run_admin_move_batch(pairs: &[(String, String)], report: &mut crate::models::RemovalReport) -> usize {
+    if pairs.is_empty() { return 0; }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let base = format!("/tmp/fxc-vault-restore-{}-{}", std::process::id(), nanos);
-    let script_path = format!("{base}.sh");
-    let res_path = format!("{base}.res");
+    let res_path = format!("/tmp/fxc-vault-restore-{}-{}.res", std::process::id(), nanos);
     let mut script = String::from("#!/bin/sh\n");
     for (i, (src, dst)) in pairs.iter().enumerate() {
         script.push_str(&format!(
-            "if /bin/mv {} {} 2>/dev/null; then echo \"OK {}\" >> {}; else echo \"FAIL {}\" >> {}; fi\n",
+            "if /bin/mv {} {} >/dev/null 2>&1; then echo \"OK {}\" >> {}; else echo \"FAIL {}\" >> {}; fi\n",
             shell_quote(src), shell_quote(dst), i, shell_quote(&res_path), i, shell_quote(&res_path)
         ));
     }
     let _ = fs::write(&res_path, b"");
-    let _ = fs::write(&script_path, script.as_bytes());
-    let _ = fs::set_permissions(&script_path, std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    let osa = format!("do shell script \"/bin/sh {}\" with administrator privileges", shell_quote(&script_path));
-    let _ = fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 240);
+    let out = fsutil::run_admin_shell_script(&script, 900, 300);
     let res_txt = fs::read_to_string(&res_path).unwrap_or_default();
-    let _ = fs::remove_file(&script_path);
     let _ = fs::remove_file(&res_path);
+
+    let mut confirmed = 0usize;
     for (i, (src, dst)) in pairs.iter().enumerate() {
-        if res_txt.lines().any(|l| l.trim() == format!("OK {i}")) && fsutil::exists_no_follow(dst) {
+        if res_txt.lines().any(|l| l.trim() == format!("OK {i}")) && fsutil::exists_no_follow(dst) && !fsutil::exists_no_follow(src) {
             report.deleted_count += 1;
+            confirmed += 1;
         } else {
             report.failed_count += 1;
-            report.failures.push(format!("未获管理员授权或还原失败：{src}"));
+            report.failures.push(fsutil::admin_outcome_failure_text(&out, &format!("还原到 {}", src)));
         }
     }
-    true
+    confirmed
 }
 
 /// 彻底清空指定保险箱批次（不可恢复，进废纸篓则失败率高故直接删保险箱内文件）

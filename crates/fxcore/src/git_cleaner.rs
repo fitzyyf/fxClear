@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -210,6 +211,7 @@ fn batch_object_info(repo: &str, oids: &[String]) -> HashMap<String, (String, u6
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
         {
             Ok(c) => c,
@@ -451,27 +453,16 @@ fn save_backup_record(rec: &GitBackupRecord) -> Result<(), String> {
 
 fn write_refs_transaction(repo: &str, instructions: &str) -> Result<(), String> {
     let git = fsutil::find_executable("git").unwrap_or_else(|| git_dir_exe().to_string());
-    let mut child = Command::new(&git)
-        .arg("-C")
-        .arg(repo)
-        .arg("update-ref")
-        .arg("--stdin")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动 git update-ref 失败: {e}"))?;
-    if let Some(mut s) = child.stdin.take() {
-        let _ = s.write_all(instructions.as_bytes());
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
+    // 统一走带超时与独立进程组的 stdin 执行器，杜绝 git hook 卡死导致永久等待
+    let res = fsutil::run_process_with_stdin(&git, &["-C", repo, "update-ref", "--stdin"], instructions.as_bytes(), 20);
+    if res.ok() {
         Ok(())
+    } else if res.timed_out {
+        Err("Git 引用事务更新超时（20 秒未完成，已终止整个进程组防止挂死）".into())
     } else {
-        Err(format!("Git 引用事务更新失败：{}", String::from_utf8_lossy(&out.stderr).trim()))
+        Err(format!("Git 引用事务更新失败：{}", res.stderr.trim()))
     }
 }
-
 
 /// 收集正式引用（本地分支 refs/heads + 正式 tags + 远程跟踪分支 refs/remotes，排除符号引用如 origin/HEAD 以及我们的备份引用）
 pub fn list_formal_refs(repo: &str) -> Vec<String> {
@@ -853,6 +844,7 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("无法启动 git fast-export: {e}"))?;
 
@@ -865,6 +857,7 @@ where
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|e| {
             let _ = export_proc.kill();
@@ -903,8 +896,28 @@ where
 
     drop(import_proc.stdin.take());
 
-    let export_status = export_proc.wait();
-    let import_status = import_proc.wait();
+    // 为 export/import 等待加硬超时与进程组保护：即使 git 卡死也不会永久挂起任务线程
+    let exp_pgid = export_proc.id() as i32;
+    let imp_pgid = import_proc.id() as i32;
+    let (exp_tx, exp_rx) = std::sync::mpsc::channel();
+    let (imp_tx, imp_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = exp_tx.send(export_proc.wait()); });
+    std::thread::spawn(move || { let _ = imp_tx.send(import_proc.wait()); });
+
+    let export_status: std::io::Result<std::process::ExitStatus> = match exp_rx.recv_timeout(std::time::Duration::from_secs(180)) {
+        Ok(r) => r,
+        Err(_) => {
+            unsafe { libc::kill(-exp_pgid, libc::SIGKILL); libc::kill(-imp_pgid, libc::SIGKILL); }
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git fast-export 超时（180s）已终止进程组"))
+        }
+    };
+    let import_status: std::io::Result<std::process::ExitStatus> = match imp_rx.recv_timeout(std::time::Duration::from_secs(180)) {
+        Ok(r) => r,
+        Err(_) => {
+            unsafe { libc::kill(-imp_pgid, libc::SIGKILL); libc::kill(-exp_pgid, libc::SIGKILL); }
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git fast-import 超时（180s）已终止进程组"))
+        }
+    };
 
     let rollback_refs = |b: &GitBackupRecord| {
         let mut instr = String::new();

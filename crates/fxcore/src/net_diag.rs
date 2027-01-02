@@ -847,36 +847,38 @@ pub fn execute_network_admin_script(commands: &[String]) -> Result<String, Strin
     validate_network_admin_commands(commands)?;
 
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let base = format!("/tmp/fxc-net-admin-{}-{}", std::process::id(), nanos);
-    let script_path = format!("{base}.sh");
+    let res_path = format!("/tmp/fxc-net-admin-{}-{}.res", std::process::id(), nanos);
+    let res_q = shell_quote(&res_path);
     let mut script = String::from("#!/bin/sh\n");
-    for c in commands {
-        script.push_str(&format!("{c} || exit 1\n"));
+    for (i, c) in commands.iter().enumerate() {
+        script.push_str(&format!(
+            "if {c} >/dev/null 2>&1; then echo \"OK {i}\" >> {res_q}; else echo \"FAIL {i}\" >> {res_q}; exit 1; fi\n"
+        ));
     }
     script.push_str("echo FXC_NET_OK\n");
-    fs::write(&script_path, script).map_err(|e| format!("写临时脚本失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
-    }
+    let _ = fs::write(&res_path, b"");
 
-    let osa = format!("do shell script {} with administrator privileges", shell_quote(&format!("/bin/sh {script_path}")));
-    let res = fsutil::run_process("/usr/bin/osascript", &["-e", &osa], 120);
-    let _ = fs::remove_file(&script_path);
+    let out = fsutil::run_admin_shell_script(&script, 900, 600);
+    let res_txt = fs::read_to_string(&res_path).unwrap_or_default();
+    let _ = fs::remove_file(&res_path);
 
-    if res.timed_out {
-        return Err("管理员授权或网络修改超时（已终止本次操作）。若刚刚弹了密码框被取消或超时，请重试。".into());
+    if out.cancelled {
+        return Err("已取消管理员授权，未修改任何网络设置".into());
     }
-    if res.ok() && res.stdout.contains("FXC_NET_OK") {
+    if out.timed_out {
+        return Err("网络设置提权执行超时中止（非取消），请查看当前网络状态后重试".into());
+    }
+    let ok_count = res_txt.lines().filter(|l| l.trim().starts_with("OK ")).count();
+    if out.ok && ok_count == commands.len() {
         Ok("网络设置已修改完成".into())
     } else {
-        let tail: String = res.stderr.trim().chars().take(180).collect();
-        if tail.contains("-128") || tail.contains("User canceled") {
-            Err("已取消管理员授权，未修改任何网络设置".into())
-        } else {
-            Err(format!("网络设置修改未成功（退出码 {}{}）", res.status, if tail.is_empty() { String::new() } else { format!("：{tail}") }))
+        let fail_idx = res_txt.lines().filter_map(|l| l.trim().strip_prefix("FAIL ")).last().and_then(|s| s.parse::<usize>().ok());
+        if let Some(i) = fail_idx {
+            let failed_cmd: String = commands.get(i).map(|s| s.chars().take(70).collect()).unwrap_or_default();
+            return Err(format!("第 {} 条网络设置命令执行失败（其后未执行，已完成项请核对）：{failed_cmd}", i + 1));
         }
+        let tail: String = out.stderr.trim().chars().take(160).collect();
+        Err(format!("网络设置提权脚本未正常执行：{tail}"))
     }
 }
 

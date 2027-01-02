@@ -219,3 +219,87 @@ pub fn extra_residues_for_uninstall(app_name: &str, bundle_id: &str, cli_names: 
     let _ = bundle_id;
     items
 }
+
+// ==================== 系统 DNS resolver 残留统一批处理清理（单次密码框 + 预检 + 回读核验） ====================
+
+/// 纯函数：构造 resolver 文件批量删除脚本（供单元测试直接本地 sh -n 与真实执行验证）。
+pub fn build_resolver_rm_script(paths: &[String], res_path: &str) -> String {
+    let mut s = String::from("#!/bin/sh\n");
+    let rq = crate::safety::shell_quote(res_path);
+    for (i, p) in paths.iter().enumerate() {
+        let pq = crate::safety::shell_quote(p);
+        s.push_str(&format!(
+            "if /bin/rm -f {pq} >/dev/null 2>&1; then echo \"OK {i}\" >> {rq}; else echo \"FAIL {i}\" >> {rq}; fi\n"
+        ));
+    }
+    s
+}
+
+/// 一次性管理员批处理清理所有系统 DNS resolver 残留文件（只弹 1 次密码框，执行后逐文件回读磁盘确认）。
+pub fn remove_resolver_files_batch(paths: &[String]) -> Result<(usize, Vec<String>), String> {
+    if paths.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let mut valid_paths: Vec<String> = Vec::new();
+    let mut errs: Vec<String> = Vec::new();
+    for p in paths {
+        if is_valid_engine_resolver_file(p) {
+            valid_paths.push(p.clone());
+        } else {
+            errs.push(format!("安全拦截非白名单路径，未动：{}", p));
+        }
+    }
+    if valid_paths.is_empty() {
+        return Ok((0, errs));
+    }
+
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let res_path = std::env::temp_dir().join(format!("fxc-resolver-rm-{}-{}.res", std::process::id(), nanos)).to_string_lossy().into_owned();
+    let script = build_resolver_rm_script(&valid_paths, &res_path);
+    let _ = std::fs::write(&res_path, b"");
+
+    let out = crate::fsutil::run_admin_shell_script(&script, 900, 240);
+    let res_txt = std::fs::read_to_string(&res_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&res_path);
+
+    if out.cancelled {
+        return Err("已取消管理员授权，系统 DNS 残留文件保留未动".into());
+    }
+
+    let mut removed = 0usize;
+    for (i, rp) in valid_paths.iter().enumerate() {
+        let receipt_ok = res_txt.lines().any(|l| l.trim() == format!("OK {i}"));
+        if receipt_ok && !crate::fsutil::exists_no_follow(rp) {
+            removed += 1;
+        } else {
+            errs.push(crate::fsutil::admin_outcome_failure_text(&out, rp));
+        }
+    }
+    Ok((removed, errs))
+}
+
+#[cfg(test)]
+mod resolver_batch_tests {
+    use super::*;
+
+    #[test]
+    fn resolver_script_syntax_check_and_local_execution_verified() {
+        let dir = std::env::temp_dir().join(format!("fxc_res_test_{}_{}", std::process::id(), crate::fsutil::now_timestamp()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.conf");
+        let f2 = dir.join("b.conf");
+        std::fs::write(&f1, b"x").unwrap();
+        std::fs::write(&f2, b"y").unwrap();
+        let paths = vec![f1.to_string_lossy().into_owned(), f2.to_string_lossy().into_owned()];
+        let res_p = dir.join("r.res").to_string_lossy().into_owned();
+        let script = build_resolver_rm_script(&paths, &res_p);
+        assert!(!script.contains("then ;"));
+        let sp = dir.join("r.sh");
+        std::fs::write(&sp, &script).unwrap();
+        assert!(crate::fsutil::run_process("/bin/sh", &["-n", &sp.to_string_lossy()], 5).ok());
+        assert!(crate::fsutil::run_process("/bin/sh", &[&sp.to_string_lossy()], 10).ok());
+        assert!(!f1.exists() && !f2.exists(), "脚本真实执行后目标文件必须已删除");
+        assert_eq!(crate::fsutil::run_process("/bin/cat", &[&res_p], 5).stdout.lines().filter(|l| l.starts_with("OK ")).count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
