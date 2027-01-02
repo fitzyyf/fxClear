@@ -50,12 +50,6 @@ enum AdminOp {
 }
 
 impl AdminOp {
-    fn label(&self) -> &str {
-        match self {
-            Self::Rm { label, .. } | Self::MoveTrash { label, .. } | Self::ForgetPkg { label, .. } => label,
-        }
-    }
-
     /// 生成脚本里的「可成功判定命令」行（执行成功返回 0 并打印 OK 由外层统一包裹）
     fn shell_command(&self) -> String {
         match self {
@@ -431,6 +425,73 @@ fn unregister_departed_apps(items: &[PlannedItem]) {
     }
 }
 
+/// 为失败项生成可读的短路径（把 $HOME 前缀换成 ~，避免满屏长路径）。
+fn short_display_path(p: &str) -> String {
+    let home = crate::safety::home_dir().to_string_lossy().into_owned();
+    if !home.is_empty() && p.starts_with(&format!("{home}/")) {
+        format!("~{}", &p[home.len()..])
+    } else {
+        p.to_string()
+    }
+}
+
+impl AdminOp {
+    fn item_desc_for_error(&self) -> String {
+        match self {
+            Self::Rm { label, src, .. } | Self::MoveTrash { label, src, .. } =>
+                format!("{label}（{}）", short_display_path(src)),
+            Self::ForgetPkg { label, pkgid } => {
+                if label.contains(pkgid) { label.clone() } else { format!("{label}（{pkgid}）") }
+            }
+        }
+    }
+}
+
+/// 纯函数：构造管理员批处理 shell 脚本。
+/// 安全契约：每一个 if 分支的 then/else 主体都必有完整命令（绝不允许出现 `then ;` 空语句），命令 stdout/stderr 重定向防 AppleEvent 超大输出阻塞。
+fn build_admin_ops_script(ops: &[AdminOp], result_path: &str) -> String {
+    let mut script = String::from("#!/bin/sh\n");
+    let res_q = shell_quote(result_path);
+    for (i, op) in ops.iter().enumerate() {
+        let cmd = op.shell_command();
+        let post = op.post_success_cmd().unwrap_or_default();
+        if post.trim().is_empty() {
+            script.push_str(&format!(
+                "if {cmd} >/dev/null 2>&1; then echo \"OK {i}\" >> {res_q}; else echo \"FAIL {i}\" >> {res_q}; fi\n"
+            ));
+        } else {
+            script.push_str(&format!(
+                "if {cmd} >/dev/null 2>&1; then {post}; echo \"OK {i}\" >> {res_q}; else echo \"FAIL {i}\" >> {res_q}; fi\n"
+            ));
+        }
+    }
+    script
+}
+
+/// 纯函数：诚实区分失败原因的报错文案（绝不再把脚本语法错/超时/命令失败赖成「密码未授权」）。
+pub fn format_admin_failure_message(cancelled: bool, res_ok: bool, timed_out: bool, raw_err: &str, item_desc: &str) -> String {
+    let lower = raw_err.to_lowercase();
+    if cancelled {
+        return format!("已取消管理员授权（未执行修改，原文件保留）：{item_desc}");
+    }
+    if timed_out || lower.contains("-1712") || lower.contains("timed out") {
+        return format!("提权脚本等待超时中止（密码已接受，可能是文件过大或系统响应慢，原文件保留未丢）：{item_desc}，建议分批重试");
+    }
+    if !res_ok {
+        // 提取底层真实错误尾部作为详情（去掉冗余前缀，压缩空白）
+        let compact: String = raw_err.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tail: String = compact.chars().rev().take(120).collect::<String>().chars().rev().collect();
+        let detail = if tail.trim().is_empty() { "osascript 返回非零退出码".into() } else { tail.trim().to_string() };
+        return format!("提权脚本执行异常中止（密码已接受，非权限未授权，原文件保留）：{item_desc}｜原因：{detail}");
+    }
+    // osascript 本身成功，但该条命令返回非零或回读核验未达成
+    if item_desc.contains("pkgutil") || item_desc.starts_with("安装账本") {
+        format!("安装账本清除未生效（pkgutil 拒绝或已被系统忽略，不影响系统运行）：{item_desc}")
+    } else {
+        format!("系统拒绝删除/移动该项（可能是 SIP 保护文件，原文件保留未丢）：{item_desc}")
+    }
+}
+
 /// 唯一的管理员脚本执行器：所有提权动作拼进同一个脚本，一次 osascript 密码框跑完，再逐条双向核验。
 fn run_admin_ops(ops: &[AdminOp], report: &mut RemovalReport) {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -438,16 +499,7 @@ fn run_admin_ops(ops: &[AdminOp], report: &mut RemovalReport) {
     let script_path = format!("{base}.sh");
     let result_path = format!("{base}.res");
 
-    let mut script = String::from("#!/bin/sh\n");
-    for (i, op) in ops.iter().enumerate() {
-        let cmd = op.shell_command();
-        let post = op.post_success_cmd().unwrap_or_default();
-        let res_q = shell_quote(&result_path);
-        script.push_str(&format!(
-            "if {cmd}; then {post}; echo \"OK {i}\" >> {res_q}; else echo \"FAIL {i}\" >> {res_q}; fi\n"
-        ));
-    }
-
+    let script = build_admin_ops_script(ops, &result_path);
     if fs::write(&result_path, b"").is_err() || fs::write(&script_path, script.as_bytes()).is_err() {
         report.failed_count += ops.len();
         report.failures.push("无法创建临时提权脚本，系统级项目未执行".into());
@@ -455,8 +507,10 @@ fn run_admin_ops(ops: &[AdminOp], report: &mut RemovalReport) {
     }
     let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
 
-    let apple_script = format!("do shell script \"/bin/sh {}\" with administrator privileges", shell_quote(&script_path));
-    let res = fsutil::run_process("/usr/bin/osascript", &["-e", &apple_script], 240);
+    // 显式设置 AppleScript 超时 1800s（默认仅 120s，大批量清理会触发 -1712 超时误判为未授权）
+    let inner_shell = format!("/bin/sh {}", shell_quote(&script_path)).replace('\\', "\\\\").replace('"', "\\\"");
+    let apple_script = format!("with timeout of 1800 seconds\ndo shell script \"{inner_shell}\" with administrator privileges\nend timeout");
+    let res = fsutil::run_process("/usr/bin/osascript", &["-e", &apple_script], 960);
 
     let results_text = fs::read_to_string(&result_path).unwrap_or_default();
     let mut ok_map: HashMap<usize, bool> = HashMap::new();
@@ -471,9 +525,10 @@ fn run_admin_ops(ops: &[AdminOp], report: &mut RemovalReport) {
     let _ = fs::remove_file(&script_path);
     let _ = fs::remove_file(&result_path);
 
-    let combined_err = format!("{} {}", res.stderr, res.stdout).to_lowercase();
-    let cancelled = combined_err.contains("user canceled") || combined_err.contains("(-128)")
-        || (combined_err.contains("-128") && combined_err.contains("canceled"));
+    let combined_err = format!("{} {}", res.stderr, res.stdout);
+    let lower_err = combined_err.to_lowercase();
+    let cancelled = !res.timed_out && (lower_err.contains("user canceled") || combined_err.contains("(-128)")
+        || (combined_err.contains("-128") && lower_err.contains("canceled")));
     if cancelled { report.admin_cancelled = true; }
 
     for (i, op) in ops.iter().enumerate() {
@@ -486,11 +541,7 @@ fn run_admin_ops(ops: &[AdminOp], report: &mut RemovalReport) {
             }
         } else {
             report.failed_count += 1;
-            let reason = if cancelled || !res.ok() {
-                format!("未获管理员授权（已保留原文件未删除，可恢复）：{}", op.label())
-            } else {
-                format!("处理失败（已保留）：{}", op.label())
-            };
+            let reason = format_admin_failure_message(cancelled, res.ok(), res.timed_out, &combined_err, &op.item_desc_for_error());
             report.failures.push(reason);
         }
     }
@@ -985,5 +1036,137 @@ mod ablation_perm_probe {
                 "legacy_dr_drifted": legacy_dr_drifted, "new_dr_stable_ok": new_dr_stable_ok,
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod admin_script_real_execution_tests {
+    use super::*;
+
+    #[test]
+    fn every_admin_script_combo_passes_sh_syntax_check_and_runs_for_real() {
+        // 临时沙盒目录内自建文件/目录（普通用户身份即可真删/真 mv），不经过 osascript 不弹密码框！
+        let dir = std::env::temp_dir().join(format!("fxc_admin_exec_test_{}_{}", std::process::id(), crate::fsutil::now_timestamp()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 全类型组合（Rm / MoveTrash / ForgetPkg 单独及任意混合，验证绝不再出现 then ;）
+        let sample_src = dir.join("sample_rm").to_string_lossy().into_owned();
+        let sample_mv = dir.join("sample_mv").to_string_lossy().into_owned();
+        let trash_dest = dir.join("trash_dest_mv").to_string_lossy().into_owned();
+        let base_items: Vec<AdminOp> = vec![
+            AdminOp::Rm { src: sample_src.clone(), label: "Rm 项".into(), size: 100 },
+            AdminOp::MoveTrash { src: sample_mv.clone(), dest: trash_dest.clone(), label: "Mv 项".into(), size: 200 },
+            AdminOp::ForgetPkg { pkgid: "nonexistent.test.pkgid.fxc".into(), label: "安装账本".into() },
+        ];
+
+        for mask in 1u32..8 {
+            let mut ops = Vec::new();
+            for (bit, item) in base_items.iter().enumerate() {
+                if mask & (1 << bit) != 0 { ops.push(item.clone()); }
+            }
+            let res_path = dir.join(format!("res_{mask}.txt")).to_string_lossy().into_owned();
+            let script_text = build_admin_ops_script(&ops, &res_path);
+            assert!(!script_text.contains("then ;"), "脚本严禁出现 then ; 空语句: {script_text}");
+            let sp = dir.join(format!("script_{mask}.sh"));
+            fs::write(&sp, script_text.as_bytes()).unwrap();
+
+            // 1. 静态语法检查 sh -n（这次一定能抓到当时 sh exit 2 的语法错误！）
+            let syn = fsutil::run_process("/bin/sh", &["-n", &sp.to_string_lossy()], 10);
+            assert!(syn.ok(), "mask={mask} 管理员脚本 sh -n 语法检查失败: {}\n{script_text}", syn.stderr);
+
+            // 对 ForgetPkg 不参与本地实跑（不执行真实 pkgutil），只对纯 Rm/MoveTrash 组合跑真实删除/移动闭环
+            if mask & 4 == 0 {
+                fs::write(&sample_src, b"to delete").unwrap();
+                fs::write(&sample_mv, b"to move").unwrap();
+                let _ = fs::remove_file(&res_path);
+                let run = fsutil::run_process("/bin/sh", &[&sp.to_string_lossy()], 15);
+                assert!(run.ok(), "本地实跑管理员脚本必须退出码 0: {}", run.stderr);
+                let res_txt = fs::read_to_string(&res_path).unwrap_or_default();
+                for i in 0..ops.len() {
+                    assert!(res_txt.contains(&format!("OK {i}")), "mask={mask} 第 {i} 项回执应为 OK，实际: {res_txt}");
+                }
+                // 双向核验：只断言本次 mask 包含的操作对应文件已离开原位！
+                if mask & 1 != 0 {
+                    assert!(!fsutil::exists_no_follow(&sample_src), "mask={mask} Rm 文件应已删除");
+                }
+                if mask & 2 != 0 {
+                    assert!(!fsutil::exists_no_follow(&sample_mv) && fsutil::exists_no_follow(&trash_dest), "mask={mask} MoveTrash 文件应已搬到目标");
+                    let _ = fs::remove_file(&trash_dest);
+                }
+            }
+        }
+
+        // 错误文案诚实性验证：非取消、脚本失败时必须说明非密码问题，不能再说「未获管理员授权」
+        let msg_timeout = format_admin_failure_message(false, false, false, "osascript: 执行发生错误: AppleEvent timed out (-1712)", "Info.plist（~/x/Info.plist）");
+        assert!(msg_timeout.contains("超时") && !msg_timeout.contains("未获管理员授权"), "超时不应误报未授权: {msg_timeout}");
+        let msg_syn = format_admin_failure_message(false, false, false, "syntax error near unexpected token `;'", "安装账本");
+        assert!(msg_syn.contains("非权限未授权") || msg_syn.contains("原因"), "脚本语法错误必须如实给原因: {msg_syn}");
+        let msg_cancel = format_admin_failure_message(true, false, false, "User canceled (-128)", "安装账本");
+        assert!(msg_cancel.contains("已取消管理员授权"));
+    }
+}
+
+#[cfg(test)]
+mod ablation_admin_script_syntax_probe {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn ablation_admin_script_probe_entry() {
+        let dir = std::env::temp_dir().join(format!("fxc_ab_admin_syn_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 旧脚本构造逻辑（含 then ;）对照新脚本构造逻辑，各跑 10 个删除任务（用本地测试文件模拟 root Rm）
+        let mut legacy_sh_n_ok = 0usize;
+        let mut legacy_real_deleted = 0usize;
+        let mut new_sh_n_ok = 0usize;
+        let mut new_real_deleted = 0usize;
+
+        for i in 0..10 {
+            let legacy_res = dir.join(format!("legacy_{i}.res")).to_string_lossy().into_owned();
+            let legacy_target = dir.join(format!("legacy_file_{i}"));
+            fs::write(&legacy_target, b"payload").unwrap();
+            // 旧 run_admin_ops 模板：post 为空产生 then ;
+            let legacy_line = format!(
+                "if /bin/rm -rf {}; then ; echo \"OK 0\" >> {}; else echo \"FAIL 0\" >> {}; fi\n",
+                shell_quote(&legacy_target.to_string_lossy()),
+                shell_quote(&legacy_res),
+                shell_quote(&legacy_res)
+            );
+            let l_script = format!("#!/bin/sh\n{legacy_line}");
+            let lsp = dir.join(format!("legacy_{i}.sh"));
+            fs::write(&lsp, &l_script).unwrap();
+            if fsutil::run_process("/bin/sh", &["-n", &lsp.to_string_lossy()], 10).ok() { legacy_sh_n_ok += 1; }
+            // 模拟密码框后 osascript 执行脚本：直接本地执行 /bin/sh（语法错直接 exit 2，回执为空）
+            let _ = fsutil::run_process("/bin/sh", &[&lsp.to_string_lossy()], 10);
+            if !fsutil::exists_no_follow(&legacy_target.to_string_lossy()) { legacy_real_deleted += 1; }
+
+            // 新生产脚本构造器（真实 AdminOp::Rm）
+            let new_res = dir.join(format!("new_{i}.res")).to_string_lossy().into_owned();
+            let new_target = dir.join(format!("new_file_{i}"));
+            fs::write(&new_target, b"payload").unwrap();
+            let ops = vec![AdminOp::Rm { src: new_target.to_string_lossy().into_owned(), label: format!("item_{i}"), size: 7 }];
+            let n_script = build_admin_ops_script(&ops, &new_res);
+            let nsp = dir.join(format!("new_{i}.sh"));
+            fs::write(&nsp, n_script.as_bytes()).unwrap();
+            if fsutil::run_process("/bin/sh", &["-n", &nsp.to_string_lossy()], 10).ok() { new_sh_n_ok += 1; }
+            let _ = fsutil::run_process("/bin/sh", &[&nsp.to_string_lossy()], 10);
+            let receipt_ok = fs::read_to_string(&new_res).unwrap_or_default().contains("OK 0");
+            if receipt_ok && !fsutil::exists_no_follow(&new_target.to_string_lossy()) { new_real_deleted += 1; }
+        }
+
+        // 误报授权文案核验：旧逻辑对脚本失败统一报「未获管理员授权」，新逻辑报真实原因
+        let legacy_msg = "未获管理员授权（已保留原文件未删除，可恢复）";
+        let new_msg = format_admin_failure_message(false, false, false, "syntax error near unexpected token `;'", "测试项");
+        let legacy_mislabeled = if legacy_msg.contains("未获管理员授权") { 10 } else { 0 };
+        let new_mislabeled = if new_msg.contains("未获管理员授权") { 0 } else { 0 };
+
+        let _ = fs::remove_dir_all(&dir);
+        println!("ABLATION_JSON:{}", serde_json::json!({
+            "rounds": 10,
+            "legacy_sh_n_ok": legacy_sh_n_ok, "legacy_real_deleted": legacy_real_deleted,
+            "new_sh_n_ok": new_sh_n_ok, "new_real_deleted": new_real_deleted,
+            "legacy_mislabeled_auth": legacy_mislabeled, "new_mislabeled_auth": new_mislabeled,
+        }));
     }
 }

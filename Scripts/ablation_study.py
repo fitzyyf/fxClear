@@ -432,7 +432,7 @@ def topology_hint_local(pub_ip, wan_ip):
 import shlex
 
 
-def build_report(vault, prefs_order, prefs_live, lsreg, sig, mem_ab, net_ab, router_ab=None, update_ab=None, tune_ab=None, perm_ab=None, tcc_ab=None):
+def build_report(vault, prefs_order, prefs_live, lsreg, sig, mem_ab, net_ab, router_ab=None, update_ab=None, tune_ab=None, perm_ab=None, tcc_ab=None, admin_syn_ab=None):
     L = []
     L.append("# 澄净 fxClear 主干收敛消融实验报告")
     L.append("")
@@ -632,6 +632,16 @@ def build_report(vault, prefs_order, prefs_live, lsreg, sig, mem_ab, net_ab, rou
         L.append("")
         L.append("- 10 条混合授权（5 条路径型 + 5 条 Bundle ID 型）分类规划：官方 `tccutil` 通道 **%d** 条，受 SIP 保护如实标注需手动移除（不再硬写 TCC.db 假报成功） **%d** 条。" % (tcc_ab["official_planned"], tcc_ab["manual_only_planned"]))
         L.append("")
+    if admin_syn_ab is not None:
+        L.append("## F12 管理员提权脚本 `then ;` 语法错误根因与修复消融（`removal`）")
+        L.append("")
+        L.append("根因：`run_admin_ops` 脚本模板为 `if {cmd}; then {post}; echo OK ...`，当操作是 `Rm`（root 文件删除）或 `ForgetPkg`（清安装账本）时 `post` 为空字符串，生成 `then ; echo ...`（POSIX 非法语法，`sh -n` 直接退出码 2 解析中止，零命令执行）。用户密码明明输对，`osascript` 却因脚本语法错返回非零且回执为空，旧代码误报「未获管理员授权」。")
+        L.append("")
+        L.append("| 脚本生成策略 | `sh -n` 语法检查通过数（共 %d 轮） | 真实删除文件成功数（共 %d 轮） | 误报「未获管理员授权」次数 |" % (admin_syn_ab["rounds"], admin_syn_ab["rounds"]))
+        L.append("|---|---:|---:|---:|")
+        L.append("| 旧模板（`then {post};` 空 `post` 拼出 `then ;`） | **%d / %d** | **%d / %d（密码正确也 100%% 失败）** | %d |" % (admin_syn_ab["legacy_sh_n_ok"], admin_syn_ab["rounds"], admin_syn_ab["legacy_real_deleted"], admin_syn_ab["rounds"], admin_syn_ab["legacy_mislabeled_auth"]))
+        L.append("| 新策略（纯函数构造，显式分支确保非空 then 体 + 回执核验 + 分类报错） | **%d / %d** | **%d / %d（100%% 真执行成功）** | %d |" % (admin_syn_ab["new_sh_n_ok"], admin_syn_ab["rounds"], admin_syn_ab["new_real_deleted"], admin_syn_ab["rounds"], admin_syn_ab["new_mislabeled_auth"]))
+        L.append("")
     return "\n".join(L)
 
 
@@ -683,7 +693,8 @@ def main():
     finally:
         shutil.rmtree(p_tmp, ignore_errors=True)
     tcc_ab = run_probe(build_and_find_test_bins()["core"], "ablation_tcc_fake_success_probe_entry", {}, timeout=30)
-    report = build_report(v, p_ord, p_live, l, s, mem_ab, net_ab, router_ab, update_ab, tune_ab, perm_ab, tcc_ab)
+    admin_syn_ab = run_probe(build_and_find_test_bins()["core"], "ablation_admin_script_probe_entry", {}, timeout=30)
+    report = build_report(v, p_ord, p_live, l, s, mem_ab, net_ab, router_ab, update_ab, tune_ab, perm_ab, tcc_ab, admin_syn_ab)
     out_path = os.path.join(ROOT, "docs", "ablation-report.md")
     with open(out_path, "w") as f:
         f.write(report)

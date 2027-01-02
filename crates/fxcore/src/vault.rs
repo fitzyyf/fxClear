@@ -512,3 +512,27 @@ mod vault_ownership_tests {
         assert!(line.contains(r"a'\''b c"), "单引号与空格路径必须正确 shell_quote: {line}");
     }
 }
+
+#[cfg(test)]
+mod vault_admin_script_syntax_tests {
+    use super::*;
+
+    #[test]
+    fn vault_admin_scripts_pass_sh_syntax_check() {
+        let dir = std::env::temp_dir().join(format!("fxc_vault_syn_{}_{}", std::process::id(), crate::fsutil::now_timestamp()));
+        fs::create_dir_all(&dir).unwrap();
+        let res_p = dir.join("v.res").to_string_lossy().into_owned();
+        let src = dir.join("a'b").to_string_lossy().into_owned();
+        let dst = dir.join("moved dst").to_string_lossy().into_owned();
+
+        // move_admin_to_vault 使用的 mv+chown 命令
+        let line1 = vault_admin_mv_shell(&src, &dst, unsafe { libc::getuid() }, unsafe { libc::getgid() }, 0, &res_p);
+        let body = format!("#!/bin/sh\n{line1}\n");
+        let p1 = dir.join("s1.sh");
+        fs::write(&p1, &body).unwrap();
+        let r1 = crate::fsutil::run_process("/bin/sh", &["-n", &p1.to_string_lossy()], 10);
+        assert!(r1.ok(), "vault mv+chown 脚本语法错误: {}", r1.stderr);
+        assert!(!body.contains("then ;"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
